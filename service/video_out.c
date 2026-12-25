@@ -30,6 +30,7 @@
 #include <unistd.h>
 
 #include "fpvos_enlarge.h"
+#include "fpvos_sps.h"
 #include "fpvos_panel.h"
 #include "panel_out.h"
 #include "tg_contract.h"
@@ -179,6 +180,8 @@ struct fpvos_video_out {
     void *todo;           /* decoded, waiting */
     void *big_frame[N_BIG_BUFS], *big_va[N_BIG_BUFS];
     int big_busy[N_BIG_BUFS];
+    uint32_t big_freed[N_BIG_BUFS], big_frees; /* when each came back, in order of coming back */
+    atomic_uint out_of_order; /* returns that also took older pictures back */
 
     /* the panel locked to the camera; under mu but for `panel`, which is the refresh thread's */
     panel_out panel;
@@ -190,6 +193,7 @@ struct fpvos_video_out {
     uint32_t captured_n;
     struct { void *fb; uint64_t pts, ready; double capture; } waiting[N_WAITING]; /* oldest first */
     int waiting_n;
+    int codec, started;   /* the decoder: 0 not yet set up, 1 running, -1 failed */
     atomic_int stop;
     atomic_uint decoded, pushed, skipped, errors;
     atomic_uint early;    /* skipped before the display got them */
@@ -292,7 +296,7 @@ static int hal_load_once(void) {
 static void lease_line(char out[LEASE_LEN + 1], int alpha, int keys) {
     int n = snprintf(out, LEASE_LEN, "%d alpha=%03d", (int)getpid(), alpha);
     if (keys == FPVOS_KEYS_OK)
-        n += snprintf(out + n, (size_t)(LEASE_LEN - n), " keys=%d", TG_KEY_OK_CODE);
+        n += snprintf(out + n, (size_t)(LEASE_LEN - n), " keys=%d,%d", TG_KEY_OK_CODE, TG_KEY_BACK_CODE);
     else if (keys == FPVOS_KEYS_MENU)
         n += snprintf(out + n, (size_t)(LEASE_LEN - n), " keys=%d,%d,%d,%d,%d,%d", TG_KEY_OK_CODE, TG_KEY_BACK_CODE,
                       TG_KEY_UP_CODE, TG_KEY_DOWN_CODE, TG_KEY_LEFT_CODE, TG_KEY_RIGHT_CODE);
@@ -304,7 +308,9 @@ static void lease_line(char out[LEASE_LEN + 1], int alpha, int keys) {
 /* lease_mu is held. An open menu hides the UI, which would otherwise draw over it. */
 static int lease_write(fpvos_video_out *v, int ui_shown, int keys) {
     char msg[LEASE_LEN + 1];
-    lease_line(msg, ui_shown && keys != FPVOS_KEYS_MENU ? 255 : 0, keys);
+    /* unseen is an alpha of 1: core.display takes every button from a UI at 0 */
+    const int alpha = keys == FPVOS_KEYS_MENU || ui_shown == FPVOS_UI_HIDDEN ? 0 : ui_shown == FPVOS_UI_SHOWN ? 255 : 1;
+    lease_line(msg, alpha, keys);
     if (pwrite(v->hide_fd, msg, LEASE_LEN, 0) != LEASE_LEN) return -1;
     v->ui_shown = ui_shown;
     v->keys = keys;
@@ -337,10 +343,10 @@ static int gui_hide_begin(void) {
     return -1;
 }
 
-void fpvos_video_show_ui(fpvos_video_out *v, int show) {
+void fpvos_video_show_ui(fpvos_video_out *v, int show) { /* FPVOS_UI_* */
     if (!v || v->hide_fd < 0) return;
     pthread_mutex_lock(&v->lease_mu);
-    if (v->ui_shown != !!show) (void)lease_write(v, !!show, v->keys);
+    if (v->ui_shown != show) (void)lease_write(v, show, v->keys);
     pthread_mutex_unlock(&v->lease_mu);
 }
 
@@ -425,6 +431,7 @@ static void release_shown(fpvos_video_out *v, void *fb) {
         if (v->big_frame[i] != fb) continue;
         pthread_mutex_lock(&v->mu);
         v->big_busy[i] = 0;
+        v->big_freed[i] = ++v->big_frees;
         pthread_cond_broadcast(&v->big_cv);
         pthread_mutex_unlock(&v->mu);
         return;
@@ -507,6 +514,7 @@ static int on_disp_pop(void *inst, int8_t plane, void *fb, void *user) {
         }
     }
     pthread_mutex_unlock(&v->mu);
+    if (nrel > 1) atomic_fetch_add(&v->out_of_order, 1u);
 
     for (int i = 0; i < nrel; i++) release_shown(v, rel[i]);
     return 0;
@@ -761,7 +769,8 @@ static void *enlarge_worker(void *arg) {
     pthread_mutex_lock(&v->mu);
     while (!atomic_load(&v->stop)) {
         int b = -1;
-        for (int i = 0; v->todo && i < N_BIG_BUFS && b < 0; i++) if (!v->big_busy[i]) b = i;
+        /* The longest free: one that only just came back may still be on the panel, and writing into it tears the picture */
+        for (int i = 0; v->todo && i < N_BIG_BUFS; i++) if (!v->big_busy[i] && (b < 0 || v->big_freed[i] < v->big_freed[b])) b = i;
         if (b < 0) {
             pthread_cond_wait(&v->big_cv, &v->mu);
             continue;
@@ -867,6 +876,81 @@ static int start_helper(fpvos_video_out *v, void *(*run)(void *)) {
     return r;
 }
 
+/* The decoder and the layer's place, for pictures of v->w x v->h. 1280x720 is enlarged to the whole panel. */
+static int decoder_start(fpvos_video_out *v) {
+    const int width = v->w, height = v->h;
+    v->big = width == FPVOS_ENLARGE_FROM_W && height == FPVOS_ENLARGE_FROM_H && v->big_limit && fpvos_enlarge_open(&v->enlarge, g_hal_lib) == 0;
+    const int show_w = v->big ? FPVOS_ENLARGE_TO_W : width, show_h = v->big ? FPVOS_ENLARGE_TO_H : height;
+    if (place(v, show_w, show_h) != 0) {
+        fprintf(stderr, "video_out: VIDEO0 blending setup failed\n");
+        return -1;
+    }
+
+    vdec_open_cfg_t oc;
+    memset(&oc, 0, sizeof oc);
+    oc.codec = (v->codec == FPVOS_CODEC_HEVC) ? 1u : 0u;
+    oc.one = 1u;
+    oc.strm_empty_cb = (void *)(uintptr_t)cb_strm_empty;
+    oc.frame_start_cb = (void *)(uintptr_t)cb_frame_start;
+    oc.frame_full_cb = (void *)(uintptr_t)cb_frame_full;
+    oc.error_cb = (void *)(uintptr_t)cb_error;
+    for (int i = 0; i < 4; i++) oc.user[i] = v;
+    if (H.device_open("/dev/vdec0", &oc, &v->vdec) != 0) {
+        fprintf(stderr, "video_out: /dev/vdec0 open failed\n");
+        return -1;
+    }
+
+    /* LCDC VIDEO0 requires 256-byte NV12 stride alignment. */
+    const int align = 256;
+    int w16 = align_up(width, 16), h16 = align_up(height, 16);
+    v->stride = align_up(w16, align);
+    long pg = sysconf(_SC_PAGESIZE);
+    uint32_t fsize = (uint32_t)align_up((v->stride * h16 * 3) / 2 + (int)pg, (int)pg);
+
+    for (int i = 0; i < N_STRM_BUFS; i++) {
+        void *s = calloc(1, STRM_DESC_SZ);
+        if (!s || H.mem_alloc(v->ion, (void **)((uint8_t *)s + STRM_MEM), STRM_BUF_SZ, 0x80, 0, 0) != 0 ||
+            H.mem_map(PTR(s, STRM_MEM), &v->strm_va[i]) != 0 || !v->strm_va[i]) {
+            free(s);
+            return -1;
+        }
+        U32(s, STRM_W) = (uint32_t)width;
+        U32(s, STRM_H) = (uint32_t)height;
+        v->strm[i] = s;
+    }
+
+    for (int i = 0; i < N_FRAME_BUFS; i++) {
+        if (!(v->frame[i] = make_frame(v, width, height, v->stride, fsize, &v->frame_va[i]))) return -1;
+    }
+    if (v->big) {
+        const int stride = align_up(show_w, align), size = stride * show_h * 3 / 2;
+        for (int i = 0; i < N_BIG_BUFS; i++) {
+            void *f = v->big_frame[i] = make_frame(v, show_w, show_h, stride, (uint32_t)align_up(size, (int)pg), &v->big_va[i]);
+            if (!f) return -1;
+            U32(f, FRM_VALID_A) = (uint32_t)(stride * show_h);
+            U32(f, FRM_VALID_B) = (uint32_t)(stride * show_h / 2);
+        }
+    }
+
+    v->pool = (vdec_pool_t){ v->frame, v->strm, N_FRAME_BUFS, N_STRM_BUFS };
+    vdec_start_cfg_t sc;
+    memset(&sc, 0, sizeof sc);
+    sc.pool = &v->pool;
+    sc.stride_align = (uint32_t)align;
+    sc.no_reorder = 1u;
+    if (H.device_start(v->vdec, &sc) != 0) {
+        fprintf(stderr, "video_out: /dev/vdec0 start failed\n");
+        return -1;
+    }
+    for (int i = 0; i < N_FRAME_BUFS; i++) {
+        if (give_frame_to_vdec(v, v->frame[i]) != 0) return -1;
+    }
+    if (pthread_create(&v->ret_thread, NULL, return_worker, v) != 0) return -1;
+    v->ret_started = 1;
+    if (v->big && start_helper(v, enlarge_worker) != 0) return -1;
+    return 0;
+}
+
 fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui) {
     if (width <= 0 || height <= 0 || hal_load_once() < 0) return NULL;
     fpvos_video_out *v = calloc(1, sizeof *v);
@@ -879,6 +963,7 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
     pthread_mutex_init(&v->lease_mu, NULL);
     v->w = width;
     v->h = height;
+    v->codec = codec;
     pthread_mutex_init(&v->mu, NULL);
     pthread_cond_init(&v->strm_cv, NULL);
     pthread_cond_init(&v->ret_cv, NULL);
@@ -886,8 +971,6 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
     atomic_init(&v->stop, 0);
     const char *limit = getenv("FPVOS_ENLARGE"); /* bench: so many pictures, then as if the engine failed; 0: none */
     v->big_limit = limit ? (uint32_t)strtoul(limit, NULL, 0) : UINT32_MAX;
-    v->big = !TG_S2DSP_BOARD_N3 && width == FPVOS_ENLARGE_FROM_W && height == FPVOS_ENLARGE_FROM_H && v->big_limit && fpvos_enlarge_open(&v->enlarge, g_hal_lib) == 0;
-    const int show_w = v->big ? FPVOS_ENLARGE_TO_W : width, show_h = v->big ? FPVOS_ENLARGE_TO_H : height;
 
     if (hide_gui) {
         v->hide_fd = gui_hide_begin();
@@ -905,8 +988,7 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
         goto fail;
     }
 
-    if (place(v, show_w, show_h) != 0 ||
-        H.reg_pop_cb(v->disp, v->plane, on_disp_pop, v) != 0) {
+    if (H.reg_pop_cb(v->disp, v->plane, on_disp_pop, v) != 0) {
         fprintf(stderr, "video_out: VIDEO0 blending/callback setup failed\n");
         goto fail;
     }
@@ -920,68 +1002,6 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
         goto fail;
     }
 
-    vdec_open_cfg_t oc;
-    memset(&oc, 0, sizeof oc);
-    oc.codec = (codec == FPVOS_CODEC_HEVC) ? 1u : 0u;
-    oc.one = 1u;
-    oc.strm_empty_cb = (void *)(uintptr_t)cb_strm_empty;
-    oc.frame_start_cb = (void *)(uintptr_t)cb_frame_start;
-    oc.frame_full_cb = (void *)(uintptr_t)cb_frame_full;
-    oc.error_cb = (void *)(uintptr_t)cb_error;
-    for (int i = 0; i < 4; i++) oc.user[i] = v;
-    if (H.device_open("/dev/vdec0", &oc, &v->vdec) != 0) {
-        fprintf(stderr, "video_out: /dev/vdec0 open failed\n");
-        goto fail;
-    }
-
-    /* LCDC VIDEO0 requires 256-byte NV12 stride alignment. */
-    const int align = 256;
-    int w16 = align_up(width, 16), h16 = align_up(height, 16);
-    v->stride = align_up(w16, align);
-    long pg = sysconf(_SC_PAGESIZE);
-    uint32_t fsize = (uint32_t)align_up((v->stride * h16 * 3) / 2 + (int)pg, (int)pg);
-
-    for (int i = 0; i < N_STRM_BUFS; i++) {
-        void *s = calloc(1, STRM_DESC_SZ);
-        if (!s || H.mem_alloc(v->ion, (void **)((uint8_t *)s + STRM_MEM), STRM_BUF_SZ, 0x80, 0, 0) != 0 ||
-            H.mem_map(PTR(s, STRM_MEM), &v->strm_va[i]) != 0 || !v->strm_va[i]) {
-            free(s);
-            goto fail;
-        }
-        U32(s, STRM_W) = (uint32_t)width;
-        U32(s, STRM_H) = (uint32_t)height;
-        v->strm[i] = s;
-    }
-
-    for (int i = 0; i < N_FRAME_BUFS; i++) {
-        if (!(v->frame[i] = make_frame(v, width, height, v->stride, fsize, &v->frame_va[i]))) goto fail;
-    }
-    if (v->big) {
-        const int stride = align_up(show_w, align), size = stride * show_h * 3 / 2;
-        for (int i = 0; i < N_BIG_BUFS; i++) {
-            void *f = v->big_frame[i] = make_frame(v, show_w, show_h, stride, (uint32_t)align_up(size, (int)pg), &v->big_va[i]);
-            if (!f) goto fail;
-            U32(f, FRM_VALID_A) = (uint32_t)(stride * show_h);
-            U32(f, FRM_VALID_B) = (uint32_t)(stride * show_h / 2);
-        }
-    }
-
-    v->pool = (vdec_pool_t){ v->frame, v->strm, N_FRAME_BUFS, N_STRM_BUFS };
-    vdec_start_cfg_t sc;
-    memset(&sc, 0, sizeof sc);
-    sc.pool = &v->pool;
-    sc.stride_align = (uint32_t)align;
-    sc.no_reorder = 1u;
-    if (H.device_start(v->vdec, &sc) != 0) {
-        fprintf(stderr, "video_out: /dev/vdec0 start failed\n");
-        goto fail;
-    }
-    for (int i = 0; i < N_FRAME_BUFS; i++) {
-        if (give_frame_to_vdec(v, v->frame[i]) != 0) goto fail;
-    }
-    if (pthread_create(&v->ret_thread, NULL, return_worker, v) != 0) goto fail;
-    v->ret_started = 1;
-    if (v->big && start_helper(v, enlarge_worker) != 0) goto fail;
     if (H.wait_sync) (void)start_helper(v, refresh_worker);
     return v;
 
@@ -992,6 +1012,16 @@ fail:
 
 int fpvos_video_submit_au(fpvos_video_out *v, const uint8_t *au, size_t len, uint64_t pts_us) {
     if (!v || !au || len == 0u || len > STRM_BUF_SZ) return -1;
+
+    if (!v->started) { /* set the decoder up for what the air unit sends; before the stream says so, nothing decodes */
+        int w = v->w, h = v->h;
+        if (v->codec == FPVOS_CODEC_HEVC && !fpvos_hevc_size(au, len, &w, &h)) return 0;
+        v->w = w;
+        v->h = h;
+        v->started = decoder_start(v) == 0 ? 1 : -1;
+        printf("video_out: the stream is %dx%d%s\n", w, h, v->started < 0 ? ": the decoder did not start" : v->big ? ", enlarged to the whole panel" : "");
+    }
+    if (v->started < 0) return -4;
 
     struct timespec dl;
     clock_gettime(CLOCK_REALTIME, &dl);
@@ -1044,6 +1074,7 @@ void fpvos_video_close(fpvos_video_out *v) {
         printf("video_out: %u pictures enlarged: %.2f ms on average, %.2f at worst\n", v->enlarge.n, (double)v->enlarge.us_sum / v->enlarge.n / 1e3, v->enlarge.us_worst / 1e3);
 
     if (v->ret_started) pthread_join(v->ret_thread, NULL);
+    if (atomic_load(&v->out_of_order)) printf("video_out: %u display returns also took older pictures back\n", atomic_load(&v->out_of_order));
     if (v->disp) {
         if (v->over_plane >= 0) (void)H.release_plane(v->disp, v->over_plane);
         (void)H.release_plane(v->disp, v->plane);

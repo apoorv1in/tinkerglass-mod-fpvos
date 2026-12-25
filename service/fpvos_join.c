@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/sysinfo.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -78,6 +79,7 @@
 #define JOIN_LEVEL_US       5000000u /* the status is on flash: new signal bars at most this often */
 #define JOIN_MENU_IDLE_US  10000000u /* the HUD's menu closes by itself */
 #define JOIN_HUD_FRAME_US    200000u /* the HUD is drawn at most this often */
+#define JOIN_BAR_US          4000000u /* DJI's UI stays in view this long after down, if it does not say it is in use */
 #define JOIN_EPOCH_FRAMES   S2_DUPLEX_MAX_FRAMES
 #define JOIN_ANCHOR_LEAD_US 30000.0
 #define JOIN_SAY_US         10000u  /* an order that is not taken by then is sent again */
@@ -104,6 +106,7 @@ typedef struct {
     fpvos_latency    lat;           /* under au_mu */
     uint32_t         auq_most;      /* under au_mu: pictures waiting for the decoder at most, since the last status line */
     uint32_t         rxq_most;      /* under q_mu: the same of slots (1 ms each) waiting for the receiver */
+    int              fc_armed;     /* 1 armed, 0 not, -1 the flight controller does not say */
     int free_panel;                 /* --free-panel: with --video, do not lock the panel to the camera */
     ar8030_picture_mode video_set;  /* a session: the resolution setting it started with */
     int move_step, move_ch;         /* a session: seconds into a move of the air unit (0: none), and to which channel */
@@ -227,8 +230,11 @@ typedef struct {
     int              menu_have, menu_linked;
     ar8030_air_report menu_air;     /* under menu_mu: as of the last second */
     fpvos_hud_data   hud_data;      /* under menu_mu: what the HUD shows, as of the last second */
+    ar8030_osd_screen osd_screen;   /* under menu_mu: the flight controller's OSD, for the HUD */
+    uint32_t          osd_seq;      /* screens received */
     fpvos_hud       *hud;
     int              hud_done;      /* __atomic */
+    int              hud_on;        /* __atomic; our HUD is up: DJI's screen stays hidden */
     int              level;         /* signal bars in the status, and since when */
     uint64_t         level_us;
 } join_ctx;
@@ -296,10 +302,19 @@ static void join_on_damage(void *ctx) {
     join_key(c, now);
 }
 
-/* DJI's UI draws it. Turned off in the HUD's menu, it gets an empty screen instead. */
+/* Where there is no HUD, DJI's UI draws it. Turned off in the HUD's menu, it gets an empty screen instead. */
 static void join_on_osd(const ar8030_osd_screen *s, void *ctx) {
     static const ar8030_osd_screen empty;
     join_ctx *c = (join_ctx *)ctx;
+    if (!c->osd_seq) printf("join: osd: the first screen from the air unit\n");
+    if (__atomic_load_n(&c->hud_on, __ATOMIC_ACQUIRE)) { /* our HUD draws it */
+        pthread_mutex_lock(&c->menu_mu);
+        c->osd_screen = *s;
+        c->osd_seq++;
+        pthread_mutex_unlock(&c->menu_mu);
+        return;
+    }
+    c->osd_seq = 1;
     fpvos_osd_link_screen(&c->osd, __atomic_load_n(&c->menu.want[FPVOS_SET_OSD], __ATOMIC_RELAXED) ? s : &empty);
 }
 
@@ -648,13 +663,20 @@ static int join_width_seek(join_ctx *c) {
     return c->width_seek == 1;
 }
 
+/* The width the air unit's bursts come with now. The modem chooses it on the radio chip: `widths` here only says how
+ * wide it may get. */
+static int join_mhz_on_air(join_ctx *c, uint64_t now) {
+    const uint64_t came = __atomic_load_n(&c->burst_us, __ATOMIC_RELAXED);
+    return came && now < came + WIDTH_GONE_US ? (int)(__atomic_load_n(&c->burst_head[6], __ATOMIC_RELAXED) & 0xffu) : 5;
+}
+
 /* Every 50 ms. The modem chooses the width (fpvos_reply_loop.h): what it says of that, and what it needs of us for it. */
 static void join_width(join_ctx *c, uint64_t now, const fpvos_rx_stats *st, int linked) {
     const uint32_t r = __atomic_load_n(&c->width_report, __ATOMIC_RELAXED), was = c->width_was;
     const int want = (int)(r & 0xffu), from = (int)(r >> 8 & 0xffu), waits = (int)(r >> 16 & 1u), mcs = r >> 17 & 0xfu ? (int)(r >> 17 & 0xfu) - 2 : -99;
     const uint64_t came = __atomic_load_n(&c->burst_us, __ATOMIC_RELAXED);
     const int wide = came && now < came + WIDTH_GONE_US;
-    const int mhz = wide ? (int)(__atomic_load_n(&c->burst_head[6], __ATOMIC_RELAXED) & 0xffu) : 5;
+    const int mhz = join_mhz_on_air(c, now);
     const int is = c->rate.received >= 0 ? k_fpvos_rate[c->rate.received].mcs : -99;
     c->width_was = r;
     if (want && (r >> 24) != (was >> 24)) {
@@ -694,9 +716,26 @@ static void join_width_setting(join_ctx *c) {
 static void join_move(join_ctx *c, int to, int linked);
 static void join_modes(const ar8030_air_report *a);
 
+static fpvos_menu_world join_world(join_ctx *c);
+
 /* Once a second in a session: a resolution chosen since it started, and a channel to move the air unit to (run/fpvos/move,
  * from the channel list). Only a linked air unit can be told. */
 static void join_menu(join_ctx *c, int linked) {
+    /* "Record on Arm": the recorder is in DJI's UI program, which looks for this file. Left as it is while the link is
+     * lost, so a recording does not stop in the middle of a flight. */
+    if (linked) {
+        pthread_mutex_lock(&c->menu_mu);
+        const int on = c->menu.want[FPVOS_SET_REC_ARM] == 1 && join_world(c).armed;
+        pthread_mutex_unlock(&c->menu_mu);
+        char armed[320];
+        if (fpvos_run_file(armed, sizeof armed, TG_FPVOS_ARMED_FILE) == 0) {
+            if (!on) (void)unlink(armed);
+            else if (access(armed, F_OK) != 0) {
+                FILE *a = fopen(armed, "we");
+                if (a) (void)fclose(a);
+            }
+        }
+    }
     const ar8030_picture_mode want = fpvos_setting_video();
     if (c->live_tx && !c->move_step && memcmp(&want, &c->video_set, sizeof want)) {
         printf("join: another resolution is set\n");
@@ -774,6 +813,21 @@ static void join_air(join_ctx *c, int linked, uint64_t now) {
         printf("join: \"%s\"%s\n", text, fpvos_osd_link_say(&c->osd, say, value) ? "" : " (the goggles' UI does not listen)");
 }
 
+/* Armed by what the flight controller draws, for a link that carries no MSP_STATUS: its OSD says DISARMED until it
+ * arms. -1: that word has not been seen, so its absence says nothing. */
+static int osd_armed(const ar8030_osd_screen *o) {
+    static int seen;
+    int words = 0;
+    for (int r = 0; r < AR8030_OSD_ROWS; r++) {
+        char line[AR8030_OSD_COLS + 1];
+        for (int i = 0; i < AR8030_OSD_COLS; i++) line[i] = o->cell[r][i] ? (char)o->cell[r][i] : ' ';
+        line[AR8030_OSD_COLS] = 0;
+        if (strstr(line, "DISARMED") || strstr(line, "STATS") || strstr(line, "MENU")) return seen = 1, 0;
+        words |= (int)(strspn(line, " ") < AR8030_OSD_COLS);
+    }
+    return seen && words ? 1 : -1;
+}
+
 /* What the HUD's menu goes by. menu_mu is held. */
 static fpvos_menu_world join_world(join_ctx *c) {
     static uint8_t ch[FPVOS_NCH];
@@ -782,7 +836,8 @@ static fpvos_menu_world join_world(join_ctx *c) {
     const ar8030_air_report *a = &c->menu_air;
     const fpvos_menu_world w = {
         .linked = c->menu_linked, .can_send = c->live_tx, .binding = c->pairing && !c->menu_linked,
-        .armed = c->menu_linked && a->low_setting == 1 && a->low_power == 0, /* full power with low-until-armed set */
+        /* the flight controller's word; without one, full power with low-until-armed set */
+        .armed = c->menu_linked && (c->fc_armed >= 0 ? c->fc_armed : a->low_setting == 1 && a->low_power == 0),
         .channel = c->channel, .channels = ch, .mhz = mhz, .channel_count = FPVOS_NCH, .air = a,
     };
     return w;
@@ -791,10 +846,11 @@ static fpvos_menu_world join_world(join_ctx *c) {
 static void join_menu_load(join_ctx *c) {
     char path[320], text[1024];
     fpvos_menu_init(&c->menu);
+    c->fc_armed = -1;
     c->menu_air.temp_c = AR8030_NO_TEMP;
     c->menu_air.low_power = c->menu_air.low_setting = -1;
-    c->hud_data = (fpvos_hud_data){ .link_pct = -1, .kbps = -1, .latency_ms = -1, .fps = -1, .air_temp_c = AR8030_NO_TEMP,
-                                    .air_mw = -1, .channel = c->channel, .width_mhz = 5 };
+    c->hud_data = fpvos_hud_none();
+    c->hud_data.channel = c->channel, c->hud_data.width_mhz = 5;
     if (!c->session) return;
     fpvos_setting_hud(c->data_dir);
     snprintf(path, sizeof path, "%s/hud.conf", c->data_dir);
@@ -852,8 +908,16 @@ static void join_menu_tick(join_ctx *c, int linked) {
     pthread_mutex_lock(&c->rx_mu);
     const ar8030_air_report r = fpvos_rx_osd(c->rx)->air;
     pthread_mutex_unlock(&c->rx_mu);
+    pthread_mutex_lock(&c->au_mu);
+    const ar8030_picture_mode seen = c->mode_seen;
+    pthread_mutex_unlock(&c->au_mu);
     pthread_mutex_lock(&c->menu_mu);
+    const uint8_t serial_live = r.serial_frames != c->menu_air.serial_frames;
     c->menu_air = r;
+    c->menu_air.serial_live = serial_live;
+    /* no settings report: the mode is that of the pictures coming in */
+    if (linked && !r.have_settings && seen.width)
+        c->menu_air.width = seen.width, c->menu_air.height = seen.height, c->menu_air.fps = seen.fps;
     c->menu_linked = linked;
     c->menu.width_default = fpvos_setting_width();
     const fpvos_menu_world w = join_world(c);
@@ -863,24 +927,132 @@ static void join_menu_tick(join_ctx *c, int linked) {
 
 /* Once a second: the HUD's numbers. `shown` counts the pictures shown; kbps and quality are the link's. */
 static void join_hud_values(join_ctx *c, int linked, int kbps, int quality, int fps) {
+    join_latency_take(c); /* the status line takes them after this and clears them: without it there is never a figure */
     pthread_mutex_lock(&c->au_mu);
     const float ms = c->lat.last.n ? fpvos_lat_ms(&c->lat.last, FPVOS_LAT_SUM, 50u) : -1.0f;
-    pthread_mutex_unlock(&c->au_mu);
-    fpvos_hud_data d = { .link_pct = -1, .kbps = -1, .latency_ms = -1, .fps = -1, .air_temp_c = AR8030_NO_TEMP, .air_mw = -1,
-                         .channel = c->channel, .mhz = (int)(open8030_channel_freq_khz(c->channel) / 1000u),
-                         .width_mhz = c->width ? c->widths.at[c->widths.step] : 5 };
+    ar8030_osd_figures seen;
     pthread_mutex_lock(&c->menu_mu);
-    if (linked) {
-        d.link_pct = quality, d.kbps = kbps, d.fps = fps, d.latency_ms = (int)(ms + 0.5f);
-        d.air_temp_c = c->menu_air.temp_c;
-        if (c->menu_air.power) d.air_mw = c->menu_air.power == 26 ? 25 : c->menu_air.power;
+    seen = ar8030_osd_read(&c->osd_screen);
+    pthread_mutex_unlock(&c->menu_mu);
+    pthread_mutex_unlock(&c->au_mu);
+    /* the flight controller's, each group kept while it was heard in the last 3 s */
+    static uint64_t heard_us[5], armed_us, rec_us;
+    static float sag_avg;
+    const uint64_t now = join_now_us();
+    pthread_mutex_lock(&c->rx_mu);
+    const ar8030_fc f = fpvos_rx_take_fc(c->rx);
+    pthread_mutex_unlock(&c->rx_mu);
+    unsigned fresh = 0u;
+    for (int i = 0; i < 5; i++) {
+        if (f.heard >> i & 1u) heard_us[i] = now;
+        if (linked && heard_us[i] && now - heard_us[i] < 3000000u) fresh |= 1u << i;
     }
+    char rec[320];
+    const int recording = fpvos_run_file(rec, sizeof rec, TG_FPVOS_RECORDING_FILE) == 0 && access(rec, F_OK) == 0;
+    if (!recording) rec_us = 0u;
+    else if (!rec_us) rec_us = now;
+
+    fpvos_hud_data d = fpvos_hud_none();
+    d.channel = c->channel, d.mhz = (int)(open8030_channel_freq_khz(c->channel) / 1000u);
+    d.width_mhz = c->width ? join_mhz_on_air(c, now) : 5;
+    if (rec_us) d.rec_s = (int)((now - rec_us) / 1000000u);
+    if (fresh & AR8030_FC_BATT) d.pack_mv = f.pack_mv, d.cells = f.cells, d.amps_ca = f.amps_ca;
+    /* what the OSD shows wins: the same figure at the same moment on both */
+    if (linked && seen.volt_mv > 0) d.pack_mv = seen.volt_mv >= 5000 || d.cells <= 1 ? seen.volt_mv : seen.volt_mv * d.cells;
+    if (linked && seen.amps_ca >= 0) d.amps_ca = seen.amps_ca;
+    if (linked) d.rc_lq = seen.rc_lq;
+    if (d.pack_mv > 0) {
+        const float cell = d.cells > 0 ? (float)d.pack_mv / (float)d.cells : 0.0f;
+        if (cell > 2500.0f) {
+            sag_avg = sag_avg > 0 ? sag_avg + (cell - sag_avg) / 10.0f : cell; /* about 10 s, at once a second */
+            d.sag_mv = sag_avg > cell ? (int)(sag_avg - cell) : 0;
+        }
+    } else sag_avg = 0.0f;
+    if (fresh & AR8030_FC_ALT) d.have_alt = 1, d.alt_m = f.alt_dm / 10;
+    if (fresh & AR8030_FC_GPS) d.speed_kmh = f.speed_kmh;
+    if (fresh & AR8030_FC_HOME) d.dist_m = f.dist_m;
+    if (fresh & AR8030_FC_MODE) d.armed = f.armed, memcpy(d.mode, f.mode, sizeof d.mode);
+
+    pthread_mutex_lock(&c->au_mu);
+    const int seen_height = (int)c->mode_seen.height;
+    pthread_mutex_unlock(&c->au_mu);
+
+    pthread_mutex_lock(&c->menu_mu);
+    c->fc_armed = !linked ? -1 : fresh & AR8030_FC_MODE ? f.armed : osd_armed(&c->osd_screen);
+    if (linked) {
+        d.link_pct = quality, d.kbps = kbps, d.fps = fps, d.latency_ms = ms < 0 ? -1 : (int)(ms + 0.5f);
+        d.air_temp_c = c->menu_air.temp_c;
+        d.pic_h = c->menu_air.height ? c->menu_air.height : seen_height;
+        if (d.pic_h == 1044 || d.pic_h == 1088) d.pic_h = 1080;
+        if (fps > 0 && c->menu_air.fps) d.fps = c->menu_air.fps;
+        d.low_power = c->menu_air.low_power == 1;
+        const int set_mw = c->menu_air.power; /* AUTO is the level plus one */
+        d.air_auto = set_mw == 26 || set_mw == 101 || set_mw == 151 || set_mw == 201 || set_mw == 317 || set_mw == 401 || set_mw == 501;
+        if (set_mw) d.air_mw = set_mw - d.air_auto;
+        if (d.armed < 0 && c->fc_armed >= 0) d.armed = c->fc_armed; /* by its OSD */
+        if (d.armed < 0 && join_world(c).armed) d.armed = 1;       /* no word from the FC: the air unit at full power */
+    }
+    if (d.armed != 1) armed_us = 0u;
+    else if (!armed_us) armed_us = now;
+    if (armed_us) d.flight_s = (int)((now - armed_us) / 1000000u);
     c->hud_data = d;
     pthread_mutex_unlock(&c->menu_mu);
 }
 
+/* The goggles' battery, percent charged, from the last report dji_sys wrote to the system log. -1: not known. */
+static int join_goggles_battery(void) {
+    static char buf[256 * 1024 + 1];
+    FILE *f = fopen(TG_PATH_BLACKBOX_LOG, "re");
+    if (!f) return -1;
+    size_t got = 0;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        const long n = ftell(f), take = n > (long)sizeof buf - 1 ? (long)sizeof buf - 1 : n;
+        if (take > 0 && fseek(f, n - take, SEEK_SET) == 0) got = fread(buf, 1, (size_t)take, f);
+    }
+    fclose(f);
+    for (size_t i = 0; i < got; i++)
+        if (!buf[i]) buf[i] = ' ';
+    while (got && buf[got - 1] != '\n') got--; /* not a line that is still being written */
+    buf[got] = 0;
+    const char *last = NULL;
+    for (const char *q = strstr(buf, "real_soc:"); q; q = strstr(q + 1, "real_soc:")) last = q;
+    int v = 0;
+    return last && sscanf(last, "real_soc:%d", &v) == 1 && v >= 0 && v <= 100 ? v : -1;
+}
+
+/* The goggles' temperature, degrees C: the hottest of their processor chip's sensors (thousandths there). */
+static int join_goggles_temp(void) {
+    int hottest = AR8030_NO_TEMP;
+    for (int i = 0; i < 5; i++) {
+        char path[128];
+        snprintf(path, sizeof path, TG_FPVOS_SOC_TEMP_PATH, i);
+        FILE *f = fopen(path, "re");
+        if (!f) continue;
+        int v = 0;
+        if (fscanf(f, "%d", &v) == 1 && v > -40000 && v < 150000 && (hottest == AR8030_NO_TEMP || v / 1000 > hottest)) hottest = v / 1000;
+        fclose(f);
+    }
+    return hottest;
+}
+
+/* Every 10 s into the log: what this process and the whole system use, and how hot the goggles are */
+static void join_print_load(uint64_t now) {
+    static uint64_t at, cpu_at;
+    if (at && now - at < 10000000u) return;
+    struct rusage u;
+    struct sysinfo s;
+    if (getrusage(RUSAGE_SELF, &u) != 0 || sysinfo(&s) != 0) return;
+    const uint64_t cpu = (uint64_t)(u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1000000u + (uint64_t)(u.ru_utime.tv_usec + u.ru_stime.tv_usec);
+    const int temp = join_goggles_temp();
+    if (at)
+        printf("join: load: this process %u%% of one core, system load %.2f, goggles %d C\n",
+               (unsigned)((cpu - cpu_at) * 100u / (now - at)), (double)s.loads[0] / 65536.0, temp == AR8030_NO_TEMP ? -1 : temp);
+    at = now, cpu_at = cpu;
+}
+
 /* The HUD and its menu: reads the buttons, and draws the layer over the video when something changed, five times a second
- * at most. While DJI's own menu or a popup has the buttons it leaves them alone. */
+ * at most. DJI's UI is invisible but for while it is in use: its quick bar (down: record, defog, brightness), menu or a
+ * popup. Then the HUD makes way for it, the OSD stays, and the buttons are DJI's. */
 static void *join_hud_worker(void *ctx) {
     join_ctx *c = (join_ctx *)ctx;
     static const char *const dev[2] = { "/dev/input/" TG_KEY_OK_DEV, "/dev/input/" TG_KEY_UP_DEV };
@@ -893,49 +1065,84 @@ static void *join_hud_worker(void *ctx) {
     const size_t bytes = (size_t)FPVOS_HUD_W * FPVOS_HUD_H * 4u;
     uint32_t *px = malloc(bytes);
     /* what the last picture was drawn from; compared as bytes */
-    static struct { fpvos_menu menu; fpvos_hud_data data; ar8030_air_report air; int linked, can_send, binding, armed, channel; } was, is;
+    static struct { fpvos_menu menu; fpvos_hud_data data; ar8030_air_report air; int linked, can_send, binding, armed, channel, dji; uint32_t osd_seq; } was, is;
     memset(&was, 0, sizeof was);
-    int drawn = 0;
-    uint64_t drawn_at = 0u, key_at = 0u;
+    int drawn = 0, bar_busy = 0, move_us = 0; /* move_us: the HUD wants drawing again this soon, changed or not */
+    uint64_t drawn_at = 0u, key_at = 0u, temp_at = 0u, bar_until = 0u;
+    static ar8030_osd_screen osd;
+    int temp = AR8030_NO_TEMP, pct = -1;
     while (px && !__atomic_load_n(&c->hud_done, __ATOMIC_ACQUIRE)) {
-        if (poll(fd, 2, 100) < 0) usleep(100000);
+        int wait_ms = 100;
+        if (move_us && move_us < 100000) wait_ms = move_us / 1000;
+        if (poll(fd, 2, wait_ms) < 0) usleep(100000);
         const int ui_busy = access(busy, F_OK) == 0;
         const uint64_t now = join_now_us();
+        if (!temp_at || now - temp_at >= 5000000u) pct = join_goggles_battery(), temp = join_goggles_temp(), temp_at = now;
         pthread_mutex_lock(&c->menu_mu);
         const fpvos_menu_world w = join_world(c);
         for (int i = 0; i < 2; i++) {
             struct input_event e;
             while (fd[i].fd >= 0 && read(fd[i].fd, &e, sizeof e) == (ssize_t)sizeof e) {
-                if (ui_busy || !keys_ok || e.type != EV_KEY || (e.value != 1 && e.value != 2)) continue;
+                if (!keys_ok || e.type != EV_KEY || (e.value != 1 && e.value != 2)) continue;
+                if (ui_busy || bar_until) { /* the buttons are DJI's */
+                    if (bar_until) bar_until = e.code == TG_KEY_BACK_CODE && !ui_busy ? 0u : now + JOIN_BAR_US;
+                    continue;
+                }
+                if (e.code == TG_KEY_DOWN_CODE && e.value == 1 && c->menu.stage == FPVOS_MENU_CLOSED) {
+                    bar_until = now + JOIN_BAR_US; /* it has gone to DJI's UI too: show its quick bar */
+                    bar_busy = 0;
+                    continue;
+                }
                 const int k = e.code == TG_KEY_UP_CODE ? FPVOS_KEY_UP : e.code == TG_KEY_DOWN_CODE ? FPVOS_KEY_DOWN
                             : e.code == TG_KEY_LEFT_CODE ? FPVOS_KEY_LEFT : e.code == TG_KEY_RIGHT_CODE ? FPVOS_KEY_RIGHT
                             : e.code == TG_KEY_OK_CODE && e.value == 1 ? FPVOS_KEY_OK
                             : e.code == TG_KEY_BACK_CODE && e.value == 1 ? FPVOS_KEY_BACK : -1;
                 if (k < 0) continue;
+                if (k == FPVOS_KEY_BACK && c->menu.stage == FPVOS_MENU_CLOSED && !w.armed) { /* BACK with no menu: end the session */
+                    printf("join: hud: BACK: leaving\n");
+                    c->end = FPVOS_END_STOPPED;
+                    g_stop = 1;
+                    continue;
+                }
                 fpvos_menu_key(&c->menu, &w, k);
                 key_at = now;
             }
         }
-        if (c->menu.stage != FPVOS_MENU_CLOSED && now - key_at >= JOIN_MENU_IDLE_US) c->menu.stage = FPVOS_MENU_CLOSED;
+        if (ui_busy && bar_until) bar_busy = 1;
+        if (!ui_busy && (bar_busy || now >= bar_until)) bar_until = 0u, bar_busy = 0; /* closed, or never opened */
+        const int dji = ui_busy || bar_until;
+        if (dji || (c->menu.stage != FPVOS_MENU_CLOSED && now - key_at >= JOIN_MENU_IDLE_US)) c->menu.stage = FPVOS_MENU_CLOSED;
         memset(&is, 0, sizeof is);
         memcpy(&is.menu, &c->menu, sizeof is.menu);
         memcpy(&is.data, &c->hud_data, sizeof is.data);
+        is.data.goggles_temp_c = temp;
+        is.data.goggles_pct = pct;
         memcpy(&is.air, &c->menu_air, sizeof is.air);
+        memcpy(&osd, &c->osd_screen, sizeof osd);
+        is.osd_seq = c->osd_seq, is.dji = dji;
         is.linked = w.linked, is.can_send = w.can_send, is.binding = w.binding, is.armed = w.armed, is.channel = w.channel;
         pthread_mutex_unlock(&c->menu_mu);
         const int open = is.menu.stage != FPVOS_MENU_CLOSED;
-        fpvos_video_claim_keys(c->vout, ui_busy || !keys_ok ? FPVOS_KEYS_NONE : open ? FPVOS_KEYS_MENU : FPVOS_KEYS_OK);
-        if (drawn && now - drawn_at < JOIN_HUD_FRAME_US) continue;
-        if (drawn && !memcmp(&is, &was, sizeof is)) continue;
+        fpvos_video_claim_keys(c->vout, dji || !keys_ok ? FPVOS_KEYS_NONE : open ? FPVOS_KEYS_MENU : FPVOS_KEYS_OK);
+        fpvos_video_show_ui(c->vout, dji ? FPVOS_UI_SHOWN : FPVOS_UI_UNSEEN);
+        const int moving = move_us && now - drawn_at >= (uint64_t)move_us;
+        if (drawn && !moving && now - drawn_at < JOIN_HUD_FRAME_US) continue;
+        if (drawn && !moving && !memcmp(&is, &was, sizeof is)) continue;
         memcpy(&was, &is, sizeof was);
         fpvos_menu_world shows = w; /* with our copy of the report, not the one the control thread writes */
         shows.air = &is.air;
         const int theme = (int)is.menu.want[FPVOS_SET_THEME];
-        if (is.menu.want[FPVOS_SET_HUD]) fpvos_hud_draw(c->hud, px, &is.data, theme);
+        move_us = 0;
+        const int hud = is.menu.want[FPVOS_SET_HUD] && !dji;
+        if (hud) move_us = fpvos_hud_draw(c->hud, px, &is.data, theme, now);
         else memset(px, 0, bytes);
-        fpvos_hud_menu(c->hud, px, &is.menu, &shows, theme);
+        if (is.menu.want[FPVOS_SET_OSD] && w.linked) fpvos_hud_osd(hud ? c->hud : NULL, c->hud, is.menu.want[FPVOS_SET_OSD], px, &osd);
+        if (is.menu.want[FPVOS_SET_CROSSHAIR] == 1 && !dji) fpvos_hud_crosshair(px);
+        if (!dji) fpvos_hud_menu(c->hud, px, &is.menu, &shows, theme);
         if (fpvos_video_overlay_show(c->vout, px) != 0 && !drawn) {
             printf("join: hud: the screen layer takes no picture\n");
+            __atomic_store_n(&c->hud_on, 0, __ATOMIC_RELEASE);
+            fpvos_video_show_ui(c->vout, FPVOS_UI_SHOWN);
             break;
         }
         drawn = 1;
@@ -958,11 +1165,22 @@ static int join_hud_start(join_ctx *c, pthread_t *thr) {
         printf("join: hud: no fonts: no HUD\n");
         return 0;
     }
-    if (fpvos_video_overlay_open(c->vout) != 0) {
+    int layer = fpvos_video_overlay_open(c->vout);
+    for (int i = 0; layer != 0 && i < 10; i++) { /* a service that was just stopped may still hold it */
+        usleep(100000);
+        layer = fpvos_video_overlay_open(c->vout);
+    }
+    if (layer != 0) {
         printf("join: hud: no screen layer: no HUD\n");
         return 0;
     }
-    return pthread_create(thr, NULL, join_hud_worker, c) == 0;
+    __atomic_store_n(&c->hud_on, 1, __ATOMIC_RELEASE); /* before the thread, which takes it back if it cannot draw */
+    if (pthread_create(thr, NULL, join_hud_worker, c) != 0) {
+        __atomic_store_n(&c->hud_on, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
+    fpvos_video_show_ui(c->vout, FPVOS_UI_UNSEEN);
+    return 1;
 }
 
 /* Once a second. Too many of its blocks failed: have the DSP send samples again and record them, once a run. They are
@@ -1850,7 +2068,8 @@ static void *join_ctl_worker(void *arg) {
             k->osd_bad = bad;
             /* a session shows DJI's UI all the time, without its O4 parts (preload/stock_osd.c): its menus work */
             const int osd = fpvos_osd_link_tick(&c->osd, kbps, quality);
-            fpvos_video_show_ui(c->vout, osd || c->session);
+            /* with a HUD its thread says when DJI's UI shows: else DJI's battery is over it */
+            if (!__atomic_load_n(&c->hud_on, __ATOMIC_ACQUIRE)) fpvos_video_show_ui(c->vout, osd || c->session);
             if (c->session) {
                 const int level = (quality + 24) / 25;
                 if (level != c->level && now - c->level_us >= JOIN_LEVEL_US) {
@@ -1866,6 +2085,7 @@ static void *join_ctl_worker(void *arg) {
                 else if (unpaired) join_status(c, "amber", JOIN_PRESS, "Pairing", -1);
                 else join_status(c, "amber", "Linking", "Linking", -1);
                 fpvos_session_log_cap();
+                join_print_load(now);
                 join_width_setting(c);
                 join_air(c, !login && !unpaired, now);
                 join_menu(c, !login && !unpaired);
@@ -2073,6 +2293,7 @@ int cmd_join(int argc, char **argv) {
         join_menu_load(c);
         c->video_set = fpvos_setting_video();
         if (fpvos_run_file(path, sizeof path, TG_FPVOS_MOVE_FILE) == 0) (void)unlink(path); /* meant for an earlier one */
+        if (fpvos_run_file(path, sizeof path, TG_FPVOS_ARMED_FILE) == 0) (void)unlink(path);
     }
     c->channel = ch;
     c->end = FPVOS_END_STOPPED;
@@ -2229,7 +2450,7 @@ int cmd_join(int argc, char **argv) {
     uint32_t lock_slots = 0u;
     const int lock_tries = c->session ? JOIN_LOCK_TRIES_SESSION : JOIN_LOCK_TRIES;
     if (c->session && tuned) {
-        fpvos_video_show_ui(c->vout, 1);
+        if (!__atomic_load_n(&c->hud_on, __ATOMIC_ACQUIRE)) fpvos_video_show_ui(c->vout, FPVOS_UI_SHOWN);
         if (bind) join_status(c, "amber", JOIN_PRESS, "Pairing", -1);
         else join_status(c, "amber", "Waiting for the air unit", "Waiting", -1);
     }

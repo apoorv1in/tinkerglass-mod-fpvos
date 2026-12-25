@@ -16,5 +16,15 @@ the session follow tinkerglass-org/tinkerglass-mod-analog (MacieGx, yi5, LAP87
 and contributors) and earlynerd/tinkerglass-mod-open-ofdm (both
 AGPL-3.0-or-later).
 
+The menu icon (assets/icon.rgba) and the Select Aircraft row's picture (assets/tile.rgba) are made from the fpvOS
+wordmark of gehee/fpvOS (GPL-3.0), on its own dark background.
+
+The FPVOS OSD style's glyphs (assets/osd_fpvos.bin, GPL-3.0) are drawn by tools/hud/osd_fpvos from the vector
+glyphs of gehee/fpvOS (kestrel-gnd msp/betaflight_glyphs.cpp) and Chakra Petch SemiBold (SIL OFL,
+service/hud_font/OFL.txt).
+
+The OSD font (include/osd_font_bf.h, GPL-3.0-only) is betaflight-configurator's default.mcm as a C table, made by
+tools/make_osd_font.py of earlynerd/tinkerglass-mod-open-ofdm.
+
 Not affiliated with, authorized, or endorsed by DJI, Artosyn, Caddx, BETAFPV,
 or Skyzone.

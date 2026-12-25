@@ -10,7 +10,10 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <string.h>
+#include <time.h>
 #include "fpvos_sym.h"
+#include "fpvos_rec_arm.h"
 #include "osd.h"
 
 enum { BY_QUICK_BAR = 1, BY_MOTOR_UP = 4, BY_MOTOR_OFF = 5, BY_SESSION_END = 100 };
@@ -23,20 +26,63 @@ static volatile int g_ours;     /* started during the session */
 static int state(void) { return R.get ? R.state(R.get()) : IDLE; }
 int record_runs(void) { const int s = state(); return s == STARTING || s == RECORDING; }
 
+/* With no O4 aircraft DJI's recorder is left at 50 pictures a second, and the panel gives it 60: its files then play a
+ * fifth too slow and unevenly. It is set to 60 for a recording of ours and back afterwards. media_rec_param as
+ * libMediaRecorderClient sends it: the service takes the fields the mask names (from OpenOFDM, record.c). */
+typedef struct { uint32_t mask, id; uint8_t pad0[0x28]; uint32_t fps_num, fps_den; uint8_t pad1[600 - 0x38]; } rec_param_t;
+_Static_assert(sizeof(rec_param_t) == 600, "media_rec_param");
+#define PARAM_FPS   (1u << 6)
+#define RECORDER_ID 1u
+#define BACK_ROUNDS 20 /* guard rounds idle before DJI's rate is given back */
+
+static int (*g_param_get)(void *, rec_param_t *), (*g_param_set)(void *, rec_param_t *);
+static volatile int g_rate_ours, g_idle_rounds;
+
+static int rate(int (*ask)(void *, rec_param_t *), uint32_t *num, uint32_t *den)
+{
+    void *handle = clip_recorder_handle();
+    if (!handle || !ask) return -1;
+    rec_param_t p;
+    memset(&p, 0, sizeof p);
+    p.mask = PARAM_FPS; p.id = RECORDER_ID; p.fps_num = *num; p.fps_den = *den;
+    const int r = ask(handle, &p);
+    if (!r) { *num = p.fps_num; *den = p.fps_den; }
+    return r;
+}
+
+static void rate_set(uint32_t from, uint32_t to, int ours)
+{
+    uint32_t num = 0, den = 0;
+    if (rate(g_param_get, &num, &den) || num != from << 16 || den != 1u << 16) {
+        TG_LOG(H, TG_INFO, "recording: rate left as it is (%u/%u)", num, den);
+        return;
+    }
+    num = to << 16;
+    const int r = rate(g_param_set, &num, &den);
+    if (!r) g_rate_ours = ours;
+    TG_LOG(H, r ? TG_WARN : TG_INFO, "recording: rate %u, was %u: %d", to, from, r);
+}
+
 static int go(int want, int by)
 {
     const int s = state();
     if (s == STOPPING) return -1;
+    if (want && s == IDLE) { g_idle_rounds = 0; rate_set(50u, 60u, 1); }
     const int r = want ? R.start(R.get()) : R.stop(R.get());
     if (r == 0) g_ours = want;
     TG_LOG(H, r ? TG_WARN : TG_INFO, "recording: %s (by %d, was %d): %d", want ? "start" : "stop", by, s, r);
     return r;
 }
 
+static fpvos_rec_arm g_arm; /* the guard thread's; record_press() only takes its claim away */
+
 static int record_press(int trigger, int long_press)
 {
     if (!R.get || !stock_osd_in_session()) return 0;
-    if (!long_press && trigger != BY_MOTOR_UP && trigger != BY_MOTOR_OFF) go(!record_runs(), trigger);
+    if (!long_press && trigger != BY_MOTOR_UP && trigger != BY_MOTOR_OFF) {
+        fpvos_rec_arm_by_hand(&g_arm);
+        go(!record_runs(), trigger);
+    }
     return 1;
 }
 
@@ -72,9 +118,24 @@ __attribute__((visibility("default"))) void DuQuickBarRecordCaptureItem_onTap(vo
     else if (real) real(self, sender);
 }
 
-void record_step(int on)
+int record_on(void) { return R.get && record_runs(); }
+
+void record_step(int on, int armed)
 {
-    if (on || !R.get || !g_ours) return;
+    if (!R.get) return;
+    if (state() != IDLE) g_idle_rounds = 0;
+    else if (g_rate_ours && (++g_idle_rounds >= BACK_ROUNDS || !on)) { g_rate_ours = 0; rate_set(60u, 50u, 0); }
+    if (on) {
+        struct timespec t;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        const uint32_t ms = (uint32_t)t.tv_sec * 1000u + (uint32_t)(t.tv_nsec / 1000000);
+        const int act = fpvos_rec_arm_step(&g_arm, armed, record_runs(), ms);
+        if (act == FPVOS_REC_START) go(1, BY_MOTOR_UP);
+        else if (act == FPVOS_REC_STOP) go(0, BY_MOTOR_OFF);
+        return;
+    }
+    memset(&g_arm, 0, sizeof g_arm);
+    if (!g_ours) return;
     if (!record_runs() || go(0, BY_SESSION_END) == 0) g_ours = 0;     /* else again next round */
 }
 
@@ -85,6 +146,8 @@ void record_start(const tg_host *host)
     *(void **)&R.start = tg_sym("_ZN13RecordManager11startRecordEv");
     *(void **)&R.stop = tg_sym("_ZN13RecordManager10stopRecordEv");
     *(void **)&R.state = tg_sym("_ZN13RecordManager11getRecStateEv");
+    *(void **)&g_param_get = tg_sym("media_recorder_get_param");
+    *(void **)&g_param_set = tg_sym("media_recorder_set_param");
     if (get && R.start && R.stop && R.state) *(void **)&R.get = get;
     else TG_LOG(H, TG_WARN, "no recording during a session: missing symbols");
 }

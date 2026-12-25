@@ -78,7 +78,13 @@ adb -d shell 'for d in /sys/bus/usb/devices/*; do [ -f $d/idVendor ] && echo "$(
 adb -d shell uptime
 cd <tinkerglass> && ./tg status && ./tg doctor
 ./tg logs --mod=fpvos --since=session                 # once the mod is installed
+<this repo>/tools/pull_logs.sh                        # the radio session's logs, into ../logs with IDs removed
 ```
+
+The radio session writes `/data/tinkerglass/run/fpvos/fpvos.log`: a line a second on the link (bursts, misses,
+pictures shown and dropped, decode errors, bitrate, latency), one every 10 s on load and goggles temperature, and the
+size of the incoming picture. A file holds 1 MB at most; `.log.1` is its older part, `.log.prev` and `.log.prev.1`
+are the session before. Four files, 4 MB at most.
 
 | USB ID inside the goggles | The radio is |
 |---|---|

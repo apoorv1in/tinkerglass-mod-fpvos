@@ -6,7 +6,7 @@ $fonts = [Drawing.Text.PrivateFontCollection]::new()
 $fonts.AddFontFile((Resolve-Path (Join-Path $dir 'ChakraPetch-SemiBold.ttf')).Path)
 $family = $fonts.Families[0]
 $style = [Drawing.FontStyle]::Regular
-foreach ($s in @(@('small', 30), @('mid', 44), @('big', 76))) {
+foreach ($s in @(@('small', 30), @('mid', 44), @('label', 12), @('note', 17), @('row', 18), @('unit', 25), @('state', 38), @('big', 56))) {
     $name, $px = $s
     $em = $family.GetEmHeight($style)
     $ascent = [int][Math]::Ceiling($px * $family.GetCellAscent($style) / $em)
@@ -16,9 +16,9 @@ foreach ($s in @(@('small', 30), @('mid', 44), @('big', 76))) {
     $fmt.FormatFlags = $fmt.FormatFlags -bor [Drawing.StringFormatFlags]::MeasureTrailingSpaces
     $table = [IO.MemoryStream]::new(); $tw = [IO.BinaryWriter]::new($table)
     $data = [IO.MemoryStream]::new()
-    $chars = @(32..126) + @(0xB0)
+    $chars = @(32..126) + @(0x95, 0xB0)
     foreach ($cp in $chars) {
-        $ch = [string][char]$cp
+        $ch = [string][char]$(if ($cp -eq 0x95) { 0x2022 } else { $cp })   # 0x95: the bullet, as in Windows-1252
         $size = $px * 3
         $bmp = [Drawing.Bitmap]::new($size, $size)
         $g = [Drawing.Graphics]::FromImage($bmp)

@@ -2004,6 +2004,12 @@ const ar8030_osd_parser *fpvos_rx_osd(const fpvos_rx *rx) {
     return rx ? &rx->osd : NULL;
 }
 
+ar8030_fc fpvos_rx_take_fc(fpvos_rx *rx) {
+    const ar8030_fc fc = rx->osd.fc;
+    rx->osd.fc.heard = 0u;
+    return fc;
+}
+
 ar8030_picture_mode fpvos_rx_picture_mode(const fpvos_rx *rx) {
     return rx && rx->vstream_ok ? rx->vstream.mode : (ar8030_picture_mode){ 0 };
 }

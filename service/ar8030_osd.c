@@ -46,27 +46,87 @@ static int msp_restart(ar8030_osd_parser *p, uint8_t v) {
     return 0;
 }
 
+static int le16s(const uint8_t *d) { return (int16_t)(uint16_t)(d[0] | (unsigned)d[1] << 8); }
+
+/* the flight mode from MSP_STATUS's flags, which are bits by position in the list MSP_BOXIDS answers with */
+static void fc_mode(ar8030_fc *fc) {
+    if (!fc->have_flags || !fc->n_boxes) return;
+    int angle = 0, horizon = 0, failsafe = 0, rescue = 0;
+    for (int i = 0; i < fc->n_boxes; i++) {
+        if (!(fc->flags >> i & 1u)) continue;
+        angle |= fc->box[i] == 1, horizon |= fc->box[i] == 2, failsafe |= fc->box[i] == 27, rescue |= fc->box[i] == 46;
+    }
+    memcpy(fc->mode, rescue ? "RESC" : failsafe ? "FAIL" : angle ? "ANGL" : horizon ? "HOR\0" : "ACRO", 5u);
+}
+
+static void take_fc(ar8030_fc *fc, unsigned func, const uint8_t *d, size_t n) {
+    if (func == 130u && n >= 11u) { /* MSP_BATTERY_STATE */
+        const int cv = d[9] | d[10] << 8;
+        fc->cells = d[0];
+        fc->pack_mv = cv ? cv * 10 : d[3] * 100;
+        fc->amps_ca = le16s(d + 6);
+        fc->heard |= AR8030_FC_BATT;
+    } else if (func == 109u && n >= 4u) { /* MSP_ALTITUDE, cm */
+        const int32_t cm = (int32_t)((uint32_t)d[0] | (uint32_t)d[1] << 8 | (uint32_t)d[2] << 16 | (uint32_t)d[3] << 24);
+        fc->alt_dm = cm / 10;
+        fc->heard |= AR8030_FC_ALT;
+    } else if (func == 106u && n >= 14u) { /* MSP_RAW_GPS, speed in cm/s */
+        fc->sats = d[1];
+        fc->speed_kmh = (d[12] | d[13] << 8) * 36 / 1000;
+        fc->heard |= AR8030_FC_GPS;
+    } else if (func == 107u && n >= 4u) { /* MSP_COMP_GPS: distance home, m */
+        fc->dist_m = d[0] | d[1] << 8;
+        fc->heard |= AR8030_FC_HOME;
+    } else if (func == 119u && n) { /* MSP_BOXIDS */
+        fc->n_boxes = (uint8_t)(n < sizeof fc->box ? n : sizeof fc->box);
+        memcpy(fc->box, d, fc->n_boxes);
+        fc_mode(fc);
+    } else if ((func == 101u || func == 150u) && n >= 10u) { /* MSP_STATUS; the first box is ARM */
+        fc->flags = (uint32_t)d[6] | (uint32_t)d[7] << 8 | (uint32_t)d[8] << 16 | (uint32_t)d[9] << 24;
+        fc->have_flags = 1;
+        fc->armed = (int)(fc->flags & 1u);
+        fc->heard |= AR8030_FC_MODE;
+        fc_mode(fc);
+    }
+}
+
+/* MSP v2 ($X) and v1 ($M). Returns 1 when a screen came of it. */
 static int msp_feed_byte(ar8030_osd_parser *p, uint8_t v) {
     if (p->msp_len >= sizeof p->msp_buf) return msp_restart(p, v);
     p->msp_buf[p->msp_len++] = v;
     size_t n = p->msp_len;
 
     if ((n == 1u && v != '$') ||
-        (n == 2u && v != 'X') ||
+        (n == 2u && v != 'X' && v != 'M') ||
         (n == 3u && v != '>' && v != '<')) {
         return msp_restart(p, v);
     }
-    if (n < 8u) return 0;
+    if (n < 6u) return 0;
 
+    if (p->msp_buf[1] == 'M') { /* size, function, payload, XOR of those */
+        const size_t size = p->msp_buf[3];
+        if (n < 6u + size) return 0;
+        uint8_t sum = 0u;
+        for (size_t i = 3u; i + 1u < n; i++) sum ^= p->msp_buf[i];
+        if (sum == p->msp_buf[n - 1u] && p->msp_buf[2] == '>') take_fc(&p->fc, p->msp_buf[4], p->msp_buf + 5u, size);
+        if (sum == p->msp_buf[n - 1u]) p->air.serial_frames++;
+        p->msp_len = 0u;
+        return 0;
+    }
+    if (n < 8u) return 0;
     size_t size = (size_t)p->msp_buf[6] | ((size_t)p->msp_buf[7] << 8);
     if (size > AR8030_MSP_MAX_SIZE) return msp_restart(p, v);
     if (n < 9u + size) return 0;
 
     uint8_t crc = 0u;
     for (size_t i = 3u; i + 1u < n; i++) crc = crc8_dvb_s2(crc, p->msp_buf[i]);
-    uint16_t func = (uint16_t)((uint16_t)p->msp_buf[4] | ((uint16_t)p->msp_buf[5] << 8));
-    int ok = (crc == p->msp_buf[n - 1u]) && (func == 182u) &&
-             apply_osd_frame(p, p->msp_buf + 8u, size);
+    const unsigned func = (unsigned)p->msp_buf[4] | ((unsigned)p->msp_buf[5] << 8);
+    int ok = 0;
+    if (crc == p->msp_buf[n - 1u]) {
+        p->air.serial_frames++;
+        if (func == 182u) ok = apply_osd_frame(p, p->msp_buf + 8u, size);
+        else if (p->msp_buf[2] == '>') take_fc(&p->fc, func, p->msp_buf + 8u, size);
+    }
     p->msp_len = 0u;
     return ok;
 }
@@ -130,7 +190,7 @@ static void take_info(ar8030_osd_parser *p) {
     a->have_info = 1;
     a->flags = a->strips = 0u;
     a->camera = 0u;
-    a->model[0] = a->os[0] = a->version[0] = a->radio_fw[0] = a->sensor[0] = a->modes[0] = a->fov[0] = 0;
+    a->model[0] = a->os[0] = a->version[0] = a->radio_fw[0] = a->sensor[0] = a->radio[0] = a->kernel[0] = a->modes[0] = a->fov[0] = 0;
     while (s < end) {
         const char *eol = memchr(s, '\n', (size_t)(end - s));
         if (!eol) eol = end;
@@ -140,6 +200,8 @@ static void take_info(ar8030_osd_parser *p) {
         else if ((v = value_of(s, eol, "ver"))) copy_value(a->version, sizeof a->version, v, eol, NULL);
         else if ((v = value_of(s, eol, "radiofw"))) copy_value(a->radio_fw, sizeof a->radio_fw, v, eol, NULL);
         else if ((v = value_of(s, eol, "sensor"))) copy_value(a->sensor, sizeof a->sensor, v, eol, NULL);
+        else if ((v = value_of(s, eol, "radio"))) copy_value(a->radio, sizeof a->radio, v, eol, NULL);
+        else if ((v = value_of(s, eol, "kernel"))) copy_value(a->kernel, sizeof a->kernel, v, eol, NULL);
         else if ((v = value_of(s, eol, "fov"))) copy_value(a->fov, sizeof a->fov, v, eol, NULL);
         else if ((v = value_of(s, eol, "board"))) a->board = v < eol && eol - v >= 3 ? (uint16_t)((v[0] - '0') * 100 + (v[1] - '0') * 10 + (v[2] - '0')) : 0u;
         else if ((v = value_of(s, eol, "strips"))) { /* "N/M" */
@@ -176,7 +238,9 @@ static void take_settings(ar8030_air_report *a, const uint8_t *pl, size_t len) {
     a->contrast = (uint8_t)(b[47] >> 4);
     for (size_t i = 50u; i + 2u < len; i += pl[i]) {
         if (pl[i] < 3u || i + pl[i] > len) break;
+        if (pl[i + 1u] == 0x11u) a->have_prj = 1, a->prj = pl[i + 2u];
         if (pl[i + 1u] == 0x11u && pl[i + 2u] == 7u) a->board = 472u;
+        if (pl[i + 1u] == 0x14u) a->have_rf_hw = 1, a->rf_hw = pl[i + 2u];
     }
 }
 
@@ -233,7 +297,13 @@ int ar8030_osd_push(ar8030_osd_parser *p, const uint8_t *d, size_t n) {
             i += 7u + len;
         } else if (type == 4u && len >= 16u && i + 22u <= n) {
             p->air.low_setting = (int8_t)(d[i + 21u] & 1u);
-            p->air.features = d[i + 7u] == 'K' && d[i + 8u] == 'A' ? d[i + 10u] : 0u;
+            const uint8_t *v = d + i + 6u; /* v[0]: the command */
+            const int ka = v[1] == 'K' && v[2] == 'A';
+            p->air.features = ka ? v[4] : 0u;
+            p->air.have_version = 1;
+            p->air.hw = v[5];
+            for (size_t k = 0u; k < 3u; k++) p->air.sw[k] = (uint16_t)(v[9u + 2u * k] | v[10u + 2u * k] << 8);
+            p->air.chipid = ka ? 0u : (uint32_t)v[1] | (uint32_t)v[2] << 8 | (uint32_t)v[3] << 16 | (uint32_t)v[4] << 24;
             i += 7u + len;
         } else if (type == 3u && len >= 50u && i + 6u + len <= n) {
             take_settings(&p->air, d + i + 6u, len);
@@ -244,6 +314,7 @@ int ar8030_osd_push(ar8030_osd_parser *p, const uint8_t *d, size_t n) {
             i += 7u;
             i += info_add(p, d + i, n - i);
         } else if (type == 2u && i + 7u + len <= n) {
+            p->air.serial_bytes += (uint32_t)len;
             for (size_t k = 0u; k < len; k++) fresh |= msp_feed_byte(p, d[i + 7u + k]);
             i += 7u + len;
         } else {
@@ -289,4 +360,39 @@ int ar8030_build_air_cmd(uint8_t seq, uint8_t command,
     out[body_len + 2u] = (uint8_t)((crc >> 16) & 0xffu);
     out[body_len + 3u] = (uint8_t)((crc >> 24) & 0xffu);
     return (int)total;
+}
+
+/* the number that ends just left of `end`, in hundredths; -1: none there */
+static int osd_number(const uint8_t *row, int end) {
+    int i = end;
+    while (i > 0 && ((row[i - 1] >= '0' && row[i - 1] <= '9') || row[i - 1] == '.')) i--;
+    int v = 0, places = -1, digits = 0;
+    for (; i < end; i++) {
+        if (row[i] == '.') places = 0;
+        else if (places < 2 && v < 1000000) v = v * 10 + (row[i] - '0'), digits++, places += places >= 0;
+    }
+    for (int k = places < 0 ? 0 : places; k < 2; k++) v *= 10;
+    return digits ? v : -1;
+}
+
+ar8030_osd_figures ar8030_osd_read(const ar8030_osd_screen *s) {
+    ar8030_osd_figures f = { -1, -1, -1 };
+    for (int r = 0; r < AR8030_OSD_ROWS; r++) {
+        const uint8_t *row = s->cell[r];
+        for (int c = 0; c < AR8030_OSD_COLS; c++) {
+            if (row[c] == 0x06u) { /* volts */
+                const int v = osd_number(row, c);
+                if (v >= 0 && v * 10 > f.volt_mv) f.volt_mv = v * 10;
+            } else if (row[c] == 0x9au) { /* amps */
+                const int v = osd_number(row, c);
+                if (v >= 0) f.amps_ca = v;
+            } else if (row[c] == 0x7bu) { /* link quality: "99", or "rfmode:99" */
+                int v = -1;
+                for (int i = c + 1; i < AR8030_OSD_COLS && ((row[i] >= '0' && row[i] <= '9') || row[i] == ':'); i++)
+                    v = row[i] == ':' ? -1 : (v < 0 ? 0 : v < 1000 ? v * 10 : v) + (row[i] - '0');
+                if (v >= 0) f.rc_lq = v;
+            }
+        }
+    }
+    return f;
 }

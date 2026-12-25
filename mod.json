@@ -47,7 +47,15 @@
     "assets/hud_small.tgf",
     "assets/hud_mid.tgf",
     "assets/hud_big.tgf",
-    "assets/hud_font_OFL.txt"
+    "assets/osd_fpvos.bin",
+    "assets/hud_label.tgf",
+    "assets/hud_note.tgf",
+    "assets/hud_row.tgf",
+    "assets/hud_unit.tgf",
+    "assets/hud_state.tgf",
+    "assets/hud_font_OFL.txt",
+    "assets/icon.rgba",
+    "assets/tile.rgba"
   ],
   "build": {
     "preload": {
@@ -157,6 +165,7 @@
     {
       "label": "fpvOS",
       "subtitle": "Channel of the air unit",
+      "icon": "assets/icon.rgba",
       "run": "channels",
       "page_label": "Channels",
       "priority": 210
@@ -164,6 +173,7 @@
     {
       "label": "Pair fpvOS",
       "subtitle": "On CH 15. Choose this, then press the air unit's pairing button",
+      "icon": "assets/icon.rgba",
       "run": "channels",
       "args": ["--pair"],
       "page_label": "Pair",

@@ -2,7 +2,8 @@
  * fpvos_menu.h — the in-flight menu: which rows there are, what they show and what the buttons do.
  *
  * Behaves as the menu of kestrel-gnd (github.com/gehee/kestrel-gnd, GPL-3.0), the fpvOS receiver: two sides (goggles, air
- * unit), rows only for what the air unit says it has, values as it reports them. The code is new.
+ * unit), values as the air unit reports them. All of its tabs and rows are listed; the ones with nothing behind them here
+ * are greyed out. The code is new.
  *
  * Pure logic with no drawing, I/O or clock, for the host test. The caller locks.
  *
@@ -16,20 +17,22 @@
 
 #include "ar8030_osd.h"
 
-#define FPVOS_MENU_ROWS    24
+#define FPVOS_MENU_ROWS    32
 #define FPVOS_MENU_CHOICES 40
 #define FPVOS_MENU_ACTS    24
 #define FPVOS_MENU_UNSET   INT32_MIN
+#define FPVOS_MENU_SIDE_TABS 5
 
 typedef enum { FPVOS_KEY_UP, FPVOS_KEY_DOWN, FPVOS_KEY_LEFT, FPVOS_KEY_RIGHT, FPVOS_KEY_OK, FPVOS_KEY_BACK } fpvos_btn;
 typedef enum { FPVOS_MENU_CLOSED, FPVOS_MENU_PICK, FPVOS_MENU_BROWSE, FPVOS_MENU_EDIT } fpvos_menu_stage;
-typedef enum { FPVOS_TAB_HUD, FPVOS_TAB_DISPLAY, FPVOS_TAB_VIDEO, FPVOS_TAB_RADIO, FPVOS_TAB_INFO } fpvos_menu_tab;
+typedef enum { /* goggles */ FPVOS_TAB_HUD, FPVOS_TAB_DISPLAY, FPVOS_TAB_DVR, FPVOS_TAB_ALERTS, FPVOS_TAB_SYSTEM,
+               /* air unit */ FPVOS_TAB_VIDEO, FPVOS_TAB_RADIO, FPVOS_TAB_SERIAL, FPVOS_TAB_INFO } fpvos_menu_tab;
 
 /* The rows that hold a choice. The first FPVOS_SET_KEPT are kept on the goggles and sent again. Mode, power and standby
  * are kept too, once chosen: they then count before tinkerglass's settings. */
 typedef enum {
     /* goggles */
-    FPVOS_SET_HUD, FPVOS_SET_OSD, FPVOS_SET_THEME, FPVOS_SET_WIDTH,
+    FPVOS_SET_HUD, FPVOS_SET_OSD, FPVOS_SET_THEME, FPVOS_SET_WIDTH, FPVOS_SET_REC_ARM, FPVOS_SET_CROSSHAIR,
     /* camera and encoder: sent once, kept here and sent again to an air unit that reports another value */
     FPVOS_SET_MAX_KBPS, FPVOS_SET_STRIPS, FPVOS_SET_MAX_EXP, FPVOS_SET_ANTIFLICKER, FPVOS_SET_ROTATE, FPVOS_SET_SCENE,
     FPVOS_SET_EV, FPVOS_SET_WB, FPVOS_SET_SAT, FPVOS_SET_CONTRAST, FPVOS_SET_SHARP, FPVOS_SET_DNR, FPVOS_SET_FOCUS,
@@ -85,7 +88,7 @@ typedef struct {
 
 void fpvos_menu_init(fpvos_menu *m);
 /* The tabs of a side as they are now. Returns how many. */
-int  fpvos_menu_tabs(const fpvos_menu *m, const fpvos_menu_world *w, int side, int out[4]);
+int  fpvos_menu_tabs(const fpvos_menu *m, const fpvos_menu_world *w, int side, int out[FPVOS_MENU_SIDE_TABS]);
 int  fpvos_menu_rows(const fpvos_menu *m, const fpvos_menu_world *w, int tab, fpvos_menu_row out[FPVOS_MENU_ROWS]);
 void fpvos_menu_list(const fpvos_menu *m, const fpvos_menu_world *w, int id, fpvos_menu_choices *out);
 const char *fpvos_menu_tab_name(int tab);

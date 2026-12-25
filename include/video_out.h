@@ -24,16 +24,19 @@ extern "C" {
 typedef struct fpvos_video_out fpvos_video_out;
 
 /* Open VC8000D hardware decoder + VIDEO0 display plane (VOP0) and acquire the
- * core.display gui_hide lease so the picture is visible beneath the UI. 1280x720 is enlarged to the whole panel.
+ * core.display gui_hide lease so the picture is visible beneath the UI. The decoder is set up with the first access unit that has the stream's
+ * own size in it (`width`, `height` count only for H.264); 1280x720 is enlarged to the whole panel.
  * hide_gui: 0 no lease. While the UI shows it gets all the buttons.
  * Returns NULL on failure (e.g. non-goggles host or display unavailable). */
 fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui);
 
-/* Show DJI's UI over the picture (it draws the OSD), or hide it again as after opening. */
-void fpvos_video_show_ui(fpvos_video_out *v, int show);
+/* DJI's UI over the picture: hidden (no button reaches it), shown, or unseen: invisible, but with the buttons the lease
+ * does not keep, so that down still opens its quick bar. */
+enum { FPVOS_UI_HIDDEN, FPVOS_UI_SHOWN, FPVOS_UI_UNSEEN };
+void fpvos_video_show_ui(fpvos_video_out *v, int ui);
 
-/* The buttons the lease keeps from DJI's UI: none, OK (which opens the menu), or all six for an open menu, which also
- * hides the UI. */
+/* The buttons the lease keeps from DJI's UI: none, OK (which opens the menu) and back, or all six for an open menu, which
+ * also hides the UI. */
 enum { FPVOS_KEYS_NONE, FPVOS_KEYS_OK, FPVOS_KEYS_MENU };
 void fpvos_video_claim_keys(fpvos_video_out *v, int keys);
 

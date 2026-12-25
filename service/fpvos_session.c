@@ -19,6 +19,9 @@
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 #include "fpvos_view_internal.h"
 #include "fpvos_channels.h"
@@ -41,6 +44,41 @@ int fpvos_run_file(char *out, size_t cap, const char *name) {
     return n > 0 && (size_t)n < cap ? 0 : -1;
 }
 
+/* ---- the HUD's screen layer ---- */
+
+/* On the N3 DJI's arhome service holds gfx1, the layer the HUD draws on: it is stopped for the session and started
+ * again after it, as tinkerglass's PC Display does. A supervisor that is killed leaves it stopped until a restart. */
+#if TG_S2DSP_BOARD_N3 && defined(__ANDROID__)
+static int g_arhome_stopped;
+
+static void arhome_pause(void) {
+    char v[PROP_VALUE_MAX] = "";
+    const char *off = getenv("FPVOS_HUD");
+    if (off && !strcmp(off, "0")) return;
+    if (__system_property_get(TG_FPVOS_ARHOME_PROP, v) <= 0 || strcmp(v, "1")) return; /* not ours to start again */
+    if (__system_property_get(TG_FPVOS_ARHOME_SVC, v) <= 0 || strcmp(v, "running")) return;
+    if (__system_property_set(TG_FPVOS_ARHOME_PROP, "0") != 0) {
+        printf("session: cannot stop dji_arhome: no HUD\n");
+        return;
+    }
+    g_arhome_stopped = 1;
+    for (int i = 0; i < 50; i++) {
+        if (__system_property_get(TG_FPVOS_ARHOME_SVC, v) > 0 && !strcmp(v, "stopped")) return;
+        usleep(100000);
+    }
+    printf("session: dji_arhome did not stop: the HUD may be missing\n");
+}
+
+static void arhome_resume(void) {
+    if (!g_arhome_stopped) return;
+    if (__system_property_set(TG_FPVOS_ARHOME_PROP, "1") != 0) printf("session: cannot start dji_arhome: restart the goggles\n");
+    else g_arhome_stopped = 0;
+}
+#else
+static void arhome_pause(void) {}
+static void arhome_resume(void) {}
+#endif
+
 /* ---- who has the radio ---- */
 
 int fpvos_radio_claim(const char **why) {
@@ -49,6 +87,8 @@ int fpvos_radio_claim(const char **why) {
     snprintf(path, sizeof path, "%s/%s", fpvos_run_root(), TG_FPVOS_OPEN_OFDM_LOCK);
     if (fpvos_lock_held(TG_PATH_ANALOG_DIR "/" TG_FPVOS_ANALOG_LOCK)) { *why = "Analog has the radio"; return -1; }
     if (fpvos_lock_held(path)) { *why = "OpenOFDM has the radio"; return -1; }
+    snprintf(path, sizeof path, "%s/%s", fpvos_run_root(), TG_FPVOS_RAVEN_LOCK);
+    if (fpvos_lock_held(path) || fpvos_lock_held(TG_FPVOS_RAVEN_STANDALONE_LOCK)) { *why = "Raven has the radio"; return -1; }
     if (fpvos_run_file(path, sizeof path, TG_FPVOS_FLYING_FILE) != 0) return -1;
     if (access(path, F_OK) == 0) { *why = "An O4 aircraft is armed"; return -1; }
 
@@ -64,6 +104,11 @@ int fpvos_radio_claim(const char **why) {
     close(fd);
     *why = "fpvOS already runs";
     return -1;
+}
+
+int fpvos_radio_claimed(void) {
+    char path[320];
+    return fpvos_run_file(path, sizeof path, TG_FPVOS_LOCK_FILE) == 0 && fpvos_lock_held(path);
 }
 
 static int boot_id(char *out, size_t cap) {
@@ -122,15 +167,40 @@ void fpvos_session_status(const char *tone, const char *value, const char *detai
     status_write(1, tone, value, detail, shortv, level);
 }
 
+/* fpvos.log to fpvos.log.1 */
+static void log_copy(void) {
+    char path[320], old[324], buf[4096];
+    if (fpvos_run_file(path, sizeof path, TG_FPVOS_LOG_FILE) != 0) return;
+    snprintf(old, sizeof old, "%s.1", path);
+    const int in = open(path, O_RDONLY | O_CLOEXEC);
+    const int out = in < 0 ? -1 : open(old, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    ssize_t n;
+    while (out >= 0 && (n = read(in, buf, sizeof buf)) > 0)
+        if (write(out, buf, (size_t)n) != n) break;
+    if (out >= 0) close(out);
+    if (in >= 0) close(in);
+}
+
 void fpvos_session_log_cap(void) {
     struct stat st;
     if (g_status_on && fstat(STDOUT_FILENO, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > TG_FPVOS_LOG_MAX_BYTES)
+    {
+        log_copy(); /* a copy, not a rename: the other processes of the session keep this file open */
         (void)ftruncate(STDOUT_FILENO, 0);
+    }
 }
 
 static void log_open(void) {
     char path[320];
     if (fpvos_run_file(path, sizeof path, TG_FPVOS_LOG_FILE) != 0) return;
+    /* The last session's log is kept, with its own older part: a fault is often looked at after a restart. With the
+     * two of this session that is four files of TG_FPVOS_LOG_MAX_BYTES at most. */
+    char old[336], prev[336];
+    snprintf(prev, sizeof prev, "%s.prev", path);
+    (void)rename(path, prev);
+    snprintf(old, sizeof old, "%s.1", path);
+    snprintf(prev, sizeof prev, "%s.prev.1", path);
+    if (rename(old, prev) != 0) (void)unlink(prev);
     const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
     if (fd < 0) return;
     (void)dup2(fd, STDOUT_FILENO);
@@ -314,6 +384,7 @@ int cmd_session(int argc, char **argv) {
 
     fpvos_session_policy policy = { 0 };
     const char *detail = name;
+    arhome_pause();
     int code = FPVOS_END_STOPPED, again = 1;
     while (again && !g_stop) {
         fpvos_session_status("amber", "Starting", detail, "Starting", -1);
@@ -346,6 +417,8 @@ int cmd_session(int argc, char **argv) {
         printf("session: the receiver ended with %d: %s%s\n", code, code ? detail : "stopped", again ? ", again" : "");
         fpvos_session_log_cap();
     }
+
+    arhome_resume();
 
     /* A child that crashed or was killed left our firmware on the radio */
     int stuck = radio_taken() && fpvos_radio_stock() != 0;

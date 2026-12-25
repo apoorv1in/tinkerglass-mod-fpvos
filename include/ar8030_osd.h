@@ -86,13 +86,21 @@ typedef struct {
     uint8_t  no_picture; /* counts reads of the encoder that brought nothing */
     uint8_t  not_sent;   /* counts packets its radio did not take, 0..15 */
     uint8_t  features;   /* kestrel-air's feature bits, from its version message */
+    /* from its version message, as stock shows them */
+    uint8_t  have_version;
+    uint8_t  hw;        /* board-ID version, 0: not said */
+    uint16_t sw[3];     /* the stock firmware's version */
+    uint32_t chipid;    /* 0: kestrel-air does not give one */
+    /* from its settings report */
+    uint8_t  have_rf_hw, rf_hw;
+    uint8_t  have_prj, prj; /* the model number */
     /* from its info message */
     uint8_t  have_info;
     uint8_t  flags;      /* AR8030_AIR_* */
     uint8_t  strips;     /* the most strips a picture it sends, 0: not said */
     uint16_t camera;     /* AR8030_CAM_*: the settings it applies */
     uint16_t board;      /* 472: Lite+, 482: Lite, 0: not said */
-    char     model[32], os[24], version[24], radio_fw[16], sensor[24];
+    char     model[32], os[24], version[24], radio_fw[16], sensor[24], radio[24], kernel[32];
     char     modes[256]; /* the video modes it runs, "1920x1080@60,...", 4:3 ones too; empty: not said */
     char     fov[192];   /* "1920x1080@60:73,...": the share of the sensor's width each mode takes */
     /* its settings report */
@@ -101,17 +109,46 @@ typedef struct {
     uint8_t  scene, saturation, sharpness, angle, focus, dnr, contrast, fps;
     int16_t  awb;        /* 0: auto, kelvin, -1: locked */
     uint16_t width, height;
+    /* the flight controller's serial data as the air unit sends it on */
+    uint32_t serial_frames, serial_bytes;
+    uint8_t  serial_live; /* the reader's: frames came since it last looked */
     uint64_t count;
 } ar8030_air_report;
+
+/* What the flight controller answers to the air unit's MSP polls, where the air unit sends that on. */
+#define AR8030_FC_BATT  1u
+#define AR8030_FC_ALT   2u
+#define AR8030_FC_GPS   4u
+#define AR8030_FC_HOME  8u
+#define AR8030_FC_MODE  16u /* and whether it is armed */
+typedef struct {
+    unsigned heard;          /* AR8030_FC_*: came since the reader last cleared this */
+    int      cells, pack_mv, amps_ca; /* MSP_BATTERY_STATE; amps in 0.01 A */
+    int      alt_dm, speed_kmh, sats, dist_m;
+    int      armed;
+    char     mode[5];        /* "ACRO", "ANGL", ...; empty: not known yet */
+    uint32_t flags;
+    uint8_t  have_flags, n_boxes, box[32];
+} ar8030_fc;
 
 typedef struct {
     ar8030_osd_screen screen;
     ar8030_air_report air;
+    ar8030_fc         fc;
     uint8_t           msp_buf[9 + AR8030_MSP_MAX_SIZE];
     size_t            msp_len;
     char              info[1024];  /* an info message so far: it can be longer than a packet */
     size_t            info_len, info_want;
 } ar8030_osd_parser;
+
+/* The figures the flight controller has on its OSD, by the Betaflight symbol next to each: what the HUD shows of them
+ * then changes with the OSD, not with the polls of the same values. -1: not on the screen. */
+typedef struct {
+    int volt_mv; /* the highest voltage shown: the pack's, where that is on screen, else a cell's */
+    int amps_ca; /* 0.01 A */
+    int rc_lq;   /* the radio control's link quality, percent */
+} ar8030_osd_figures;
+ar8030_osd_figures ar8030_osd_read(const ar8030_osd_screen *s);
 
 void     ar8030_osd_init(ar8030_osd_parser *p);
 /* Returns 1 if one or more complete 53x20 OSD screens were decoded. */

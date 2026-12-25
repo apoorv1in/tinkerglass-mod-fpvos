@@ -73,6 +73,12 @@ jobs:
           /tmp/fpvos_panel_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_width_test.c -o /tmp/fpvos_width_test
           /tmp/fpvos_width_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_sps_test.c -o /tmp/fpvos_sps_test
+          /tmp/fpvos_sps_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_rec_arm_test.c -o /tmp/fpvos_rec_arm_test
+          /tmp/fpvos_rec_arm_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_bridge_cmd_test.c -o /tmp/fpvos_bridge_cmd_test
+          /tmp/fpvos_bridge_cmd_test
           cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude test/fpvos_combine_test.c -o /tmp/fpvos_combine_test -lm
           /tmp/fpvos_combine_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_rx_gain_test.c -o /tmp/fpvos_rx_gain_test -lm

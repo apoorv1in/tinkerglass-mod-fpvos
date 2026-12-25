@@ -177,8 +177,66 @@ static void test_info(void) {
     assert(!strcmp(p.air.modes, "1920x1080@60,1280x720@90"));
 }
 
+/* the flight controller's answers, MSP v1 in one packet of the air unit's MSP stream */
+static void fc_say(ar8030_osd_parser *p, uint8_t func, const uint8_t *d, uint8_t n) {
+    uint8_t m[7 + 6 + 64] = { 0xfe, 0xa5, 0, 0, 0, 0, 2, '$', 'M', '>' };
+    const size_t len = 6u + n;
+    assert(n <= 64);
+    m[4] = (uint8_t)(len << 4), m[5] = (uint8_t)(len >> 4);
+    m[10] = n, m[11] = func;
+    memcpy(m + 12, d, n);
+    uint8_t sum = n ^ func;
+    for (int i = 0; i < n; i++) sum ^= d[i];
+    m[12 + n] = sum;
+    (void)ar8030_osd_push(p, m, 13u + n);
+}
+
+static void test_fc(void) {
+    static ar8030_osd_parser p;
+    ar8030_osd_init(&p);
+    const uint8_t batt[11] = { 4, 0, 0, 154, 0, 0, 0xfe, 0x01, 0, 0x04, 0x06 }; /* 5.10 A, 15.40 V */
+    fc_say(&p, 130, batt, sizeof batt);
+    assert(p.fc.heard == AR8030_FC_BATT && p.fc.cells == 4 && p.fc.pack_mv == 15400 && p.fc.amps_ca == 510);
+
+    const uint8_t boxes[3] = { 0, 1, 2 }; /* ARM, ANGLE, HORIZON */
+    uint8_t status[11] = { 0 };
+    fc_say(&p, 119, boxes, sizeof boxes);
+    status[6] = 1;
+    fc_say(&p, 101, status, sizeof status);
+    assert(p.fc.armed == 1 && strcmp(p.fc.mode, "ACRO") == 0);
+    status[6] = 2;
+    fc_say(&p, 101, status, sizeof status);
+    assert(p.fc.armed == 0 && strcmp(p.fc.mode, "ANGL") == 0);
+
+    const uint8_t home[5] = { 171, 0, 0, 0, 1 }, alt[6] = { 0xb0, 0x04, 0, 0, 0, 0 };
+    fc_say(&p, 107, home, sizeof home);
+    fc_say(&p, 109, alt, sizeof alt);
+    assert(p.fc.dist_m == 171 && p.fc.alt_dm == 120);
+    assert(p.fc.heard == (AR8030_FC_BATT | AR8030_FC_MODE | AR8030_FC_HOME | AR8030_FC_ALT));
+}
+
+static void say(ar8030_osd_screen *s, int r, int c, const char *text) {
+    for (; *text; text++) s->cell[r][c++] = (uint8_t)*text;
+}
+
+static void test_figures(void) {
+    static ar8030_osd_screen s;
+    ar8030_osd_figures f = ar8030_osd_read(&s);
+    assert(f.volt_mv == -1 && f.amps_ca == -1 && f.rc_lq == -1);
+    say(&s, 1, 2, "3.80\x06");
+    say(&s, 2, 2, "7.61\x06");
+    say(&s, 3, 3, "1.29\x9a");
+    say(&s, 4, 40, "\x7b" "2:100");
+    f = ar8030_osd_read(&s);
+    assert(f.volt_mv == 7610 && f.amps_ca == 129 && f.rc_lq == 100);
+    say(&s, 4, 40, "\x7b" "87   ");
+    assert(ar8030_osd_read(&s).rc_lq == 87);
+}
+
 int main(void) {
+    test_figures();
     test_info();
+    test_fc();
     test_feed();
     test_link();
     printf("fpvos_osd_test: ok\n");

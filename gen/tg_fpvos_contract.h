@@ -8,6 +8,8 @@
 #define TG_FPVOS_LOCK_FILE "view.lock"
 #define TG_FPVOS_RADIO_FILE "radio"
 #define TG_FPVOS_FLYING_FILE "flying"
+#define TG_FPVOS_ARMED_FILE "armed"
+#define TG_FPVOS_RECORDING_FILE "recording"
 #define TG_FPVOS_LEAVE_FILE "leave"
 #define TG_FPVOS_CONF_FILE "fpvos.conf"
 #define TG_FPVOS_SETTINGS_FILE "fpvos.conf"
@@ -18,8 +20,13 @@
 #define TG_FPVOS_VIDEO_KEY "video_mode"
 #define TG_FPVOS_MOVE_FILE "move"
 #define TG_FPVOS_ANALOG_LOCK "service.lock"
+#define TG_FPVOS_SOC_TEMP_PATH "/sys/devices/platform/soc/f8100000.apb/f8046000.omc/temp%d"
+#define TG_FPVOS_ARHOME_PROP "dji.arhome_service"
+#define TG_FPVOS_ARHOME_SVC "init.svc.dji_arhome"
 #define TG_FPVOS_OPEN_OFDM_LOCK "open_ofdm/view.lock"
-#define TG_FPVOS_LOG_MAX_BYTES 262144
+#define TG_FPVOS_RAVEN_LOCK "twotoz_analog/view.lock"
+#define TG_FPVOS_RAVEN_STANDALONE_LOCK "/data/raven/run/session.lock"
+#define TG_FPVOS_LOG_MAX_BYTES 1048576
 #define TG_FPVOS_OPEN8030_MAC_MAGIC 88
 #define TG_FPVOS_OPEN8030_CMD_MAGIC 74
 #define TG_FPVOS_OPEN8030_CHANNEL_COUNT 42

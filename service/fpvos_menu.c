@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "fpvos_hud.h"
 #include "fpvos_menu.h"
 
 #define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
@@ -26,9 +27,11 @@ typedef struct {
 
 static const setting_t SETTINGS[] = {
     { FPVOS_SET_HUD, "HUD", "hud", 0, 0, 0 },
-    { FPVOS_SET_OSD, "Flight controller OSD", "osd", 0, 0, 0 },
+    { FPVOS_SET_OSD, "Flight controller OSD", "osd_style", 0, 0, 0 },
     { FPVOS_SET_THEME, "Theme", "theme", 0, 0, 0 },
     { FPVOS_SET_WIDTH, "Max Bandwidth", "width", 0, 0, 0 },
+    { FPVOS_SET_REC_ARM, "Record on Arm", "rec_on_arm", 0, 0, 0 },
+    { FPVOS_SET_CROSSHAIR, "Center Crosshair", "crosshair", 0, 0, 0 },
     { FPVOS_SET_MAX_KBPS, "Max Bitrate", "max_kbps", 0x40u, 4, 0 },
     { FPVOS_SET_STRIPS, "Strips", "strips", 0x44u, 1, 0 },
     { FPVOS_SET_MAX_EXP, "Max Exposure", "max_exp", 0x43u, 4, 0 },
@@ -56,6 +59,7 @@ static const char *const R_NO_REPORT = "Waiting for the air unit's settings.";
 static const char *const R_NOT_HERE = "Not on this air unit.";
 static const char *const R_NO_TX = "Transmit is off in this build.";
 static const char *const R_ONE_MODE = "This air unit has this mode only.";
+static const char *const R_LATER = "Not available yet.";
 
 static const setting_t *setting_of(int id) {
     for (int i = 0; i < COUNT(SETTINGS); i++)
@@ -187,27 +191,28 @@ static void add_levels(fpvos_menu_choices *c) {
     }
 }
 
-/* The value in force, as far as known: the air unit's report, else what was last asked. FPVOS_MENU_UNSET: not known. */
+/* The value in force, as far as known. The camera's settings are the air unit's: only its report says them. The others:
+ * the report, else what was last asked. FPVOS_MENU_UNSET: not known. */
 static int32_t value_now(const fpvos_menu *m, const fpvos_menu_world *w, int id) {
     const ar8030_air_report *a = w->air;
-    const int rep = a->have_settings;
+    const int rep = w->linked && a->have_settings;
     switch (id) {
-    case FPVOS_SET_HUD: case FPVOS_SET_OSD: case FPVOS_SET_THEME: return m->want[id];
+    case FPVOS_SET_HUD: case FPVOS_SET_OSD: case FPVOS_SET_THEME: case FPVOS_SET_REC_ARM: case FPVOS_SET_CROSSHAIR: return m->want[id];
     case FPVOS_SET_WIDTH: return m->want[id] != FPVOS_MENU_UNSET ? m->want[id] : m->width_default;
-    case FPVOS_SET_ROTATE: return rep ? a->angle != 0 : m->want[id];
-    case FPVOS_SET_SCENE: return rep ? a->scene : m->want[id];
-    case FPVOS_SET_EV: return rep ? a->ev_x10 : m->want[id];
-    case FPVOS_SET_WB: return rep ? a->awb : m->want[id];
-    case FPVOS_SET_SAT: return rep ? a->saturation : m->want[id];
-    case FPVOS_SET_CONTRAST: return rep ? a->contrast : m->want[id];
-    case FPVOS_SET_SHARP: return rep ? a->sharpness : m->want[id];
-    case FPVOS_SET_FOCUS: return rep ? a->focus : m->want[id];
-    case FPVOS_SET_DNR: return !rep ? m->want[id] : a->dnr == 0 || (a->dnr >= 2 && a->dnr <= 4) ? a->dnr : 5;
+    case FPVOS_SET_ROTATE: return rep ? a->angle != 0 : FPVOS_MENU_UNSET;
+    case FPVOS_SET_SCENE: return rep ? a->scene : FPVOS_MENU_UNSET;
+    case FPVOS_SET_EV: return rep ? a->ev_x10 : FPVOS_MENU_UNSET;
+    case FPVOS_SET_WB: return rep ? a->awb : FPVOS_MENU_UNSET;
+    case FPVOS_SET_SAT: return rep ? a->saturation : FPVOS_MENU_UNSET;
+    case FPVOS_SET_CONTRAST: return rep ? a->contrast : FPVOS_MENU_UNSET;
+    case FPVOS_SET_SHARP: return rep ? a->sharpness : FPVOS_MENU_UNSET;
+    case FPVOS_SET_FOCUS: return rep ? a->focus : FPVOS_MENU_UNSET;
+    case FPVOS_SET_DNR: return !rep ? FPVOS_MENU_UNSET : a->dnr == 0 || (a->dnr >= 2 && a->dnr <= 4) ? a->dnr : 5;
     case FPVOS_SET_MODE: {
         const mode_t_ now = { a->width, a->height, a->fps };
-        return rep && a->width ? mode_value(&now) : FPVOS_MENU_UNSET;
+        return w->linked && a->width ? mode_value(&now) : FPVOS_MENU_UNSET;
     }
-    case FPVOS_SET_ASPECT: return rep && a->width ? a->width * 3 == a->height * 4 : FPVOS_MENU_UNSET;
+    case FPVOS_SET_ASPECT: return w->linked && a->width ? a->width * 3 == a->height * 4 : FPVOS_MENU_UNSET;
     case FPVOS_SET_PWR_MODE: return a->power ? pwr_auto(power_now(m, a)) : FPVOS_MENU_UNSET;
     case FPVOS_SET_PWR: return a->power ? pwr_top(power_now(m, a)) : FPVOS_MENU_UNSET;
     case FPVOS_SET_STANDBY: return a->low_setting >= 0 ? a->low_setting : FPVOS_MENU_UNSET;
@@ -219,13 +224,15 @@ static int32_t value_now(const fpvos_menu *m, const fpvos_menu_world *w, int id)
 
 void fpvos_menu_list(const fpvos_menu *m, const fpvos_menu_world *w, int id, fpvos_menu_choices *c) {
     static const char *const off_on[] = { "OFF", "ON" };
+    static const char *const osd_styles[] = { "OFF", "HD", "HD SMALL", "CLASSIC", "FPVOS" };
     static const char *const themes[] = { "Default", "Green", "Amber", "Cyan", "Magenta" };
     const ar8030_air_report *a = w->air;
     char t[24];
     c->n = 0;
     c->current = -1;
     switch (id) {
-    case FPVOS_SET_HUD: case FPVOS_SET_OSD: case FPVOS_SET_STANDBY: add_table(c, NULL, off_on, 2); break;
+    case FPVOS_SET_HUD: case FPVOS_SET_REC_ARM: case FPVOS_SET_CROSSHAIR: case FPVOS_SET_STANDBY: add_table(c, NULL, off_on, 2); break;
+    case FPVOS_SET_OSD: add_table(c, NULL, osd_styles, COUNT(osd_styles)); break;
     case FPVOS_SET_THEME: add_table(c, NULL, themes, COUNT(themes)); break;
     case FPVOS_SET_WIDTH: {
         static const int32_t v[] = { 5, 10, 20, 40 };
@@ -282,7 +289,7 @@ void fpvos_menu_list(const fpvos_menu *m, const fpvos_menu_world *w, int id, fpv
     case FPVOS_SET_MODE: {
         mode_t_ all[FPVOS_MENU_CHOICES];
         const int n = air_modes(a, all, FPVOS_MENU_CHOICES);
-        const int four_three = a->have_settings && a->width * 3 == a->height * 4 && a->width;
+        const int four_three = a->width && a->width * 3 == a->height * 4;
         const int32_t now = value_now(m, w, id);
         int listed = 0;
         qsort(all, (size_t)n, sizeof all[0], mode_order);
@@ -363,6 +370,27 @@ static fpvos_menu_row *control(const fpvos_menu *m, const fpvos_menu_world *w, f
     return r;
 }
 
+/* A row that cannot be used: greyed, with why */
+static void greyed(fpvos_menu_row *out, int *n, const char *name, const char *why) {
+    fpvos_menu_row *r = row_new(out, n, name);
+    snprintf(r->value, sizeof r->value, "--");
+    r->disabled = 1;
+    r->reason = why;
+}
+
+/* rows fpvOS has and this receiver does not yet; a name starting with '#' is a heading */
+static void later(fpvos_menu_row *out, int *n, const char *const *names, int count) {
+    for (int i = 0; i < count; i++) {
+        if (names[i][0] == '#') row_new(out, n, names[i] + 1)->heading = 1;
+        else greyed(out, n, names[i], R_LATER);
+    }
+}
+#define LATER(...)                                                      \
+    do {                                                                \
+        static const char *const names_[] = { __VA_ARGS__ };            \
+        later(out, n, names_, COUNT(names_));                           \
+    } while (0)
+
 static const char *cam_reason(const fpvos_menu_world *w, uint16_t bit) {
     const ar8030_air_report *a = w->air;
     if (!w->linked) return R_NO_LINK;
@@ -374,12 +402,12 @@ static void video_rows(const fpvos_menu *m, const fpvos_menu_world *w, fpvos_men
     const ar8030_air_report *a = w->air;
     fpvos_menu_choices c;
     fpvos_menu_list(m, w, FPVOS_SET_MODE, &c);
-    control(m, w, out, n, FPVOS_SET_MODE, !w->linked ? R_NO_LINK : !a->have_settings ? R_NO_REPORT : c.n <= 1 ? R_ONE_MODE : NULL);
+    control(m, w, out, n, FPVOS_SET_MODE, !w->linked ? R_NO_LINK : !a->have_settings && !a->width ? R_NO_REPORT : c.n <= 1 ? R_ONE_MODE : NULL);
     mode_t_ all[FPVOS_MENU_CHOICES];
     const int count = air_modes(a, all, FPVOS_MENU_CHOICES);
     int four_three = 0;
     for (int i = 0; i < count; i++) four_three |= is_4x3(&all[i]);
-    if (w->linked && four_three) control(m, w, out, n, FPVOS_SET_ASPECT, a->have_settings ? NULL : R_NO_REPORT);
+    control(m, w, out, n, FPVOS_SET_ASPECT, !w->linked ? R_NO_LINK : !a->have_settings && !a->width ? R_NO_REPORT : !four_three ? R_NOT_HERE : NULL);
     if (w->linked && a->fov[0] && a->width) { /* "WxH@fps:percent" of the sensor's width each mode takes */
         char key[32];
         snprintf(key, sizeof key, "%ux%u@%u:", a->width, a->height, a->fps);
@@ -389,84 +417,176 @@ static void video_rows(const fpvos_menu *m, const fpvos_menu_world *w, fpvos_men
         char t[8] = "";
         if (share > 0) snprintf(t, sizeof t, "%d%%", share > 100 ? 100 : share);
         reading(out, n, "Field of View", t);
+    } else {
+        greyed(out, n, "Field of View", w->linked ? R_NOT_HERE : R_NO_LINK);
     }
     control(m, w, out, n, FPVOS_SET_MAX_KBPS, !w->linked ? R_NO_LINK : !a->have_info ? R_NO_REPORT : NULL);
-    if (w->linked && a->strips > 1) control(m, w, out, n, FPVOS_SET_STRIPS, NULL);
-    if (w->linked && a->flags & AR8030_AIR_MAXEXP) control(m, w, out, n, FPVOS_SET_MAX_EXP, NULL);
-    if (w->linked && a->flags & AR8030_AIR_ANTIFLICKER) control(m, w, out, n, FPVOS_SET_ANTIFLICKER, NULL);
-    for (int id = FPVOS_SET_ROTATE; id <= FPVOS_SET_FOCUS; id++) {
-        const uint16_t bit = setting_of(id)->cam;
-        /* no Scene row where the air unit says it has none */
-        if (id == FPVOS_SET_SCENE && a->camera && !(a->camera & AR8030_CAM_SCENE)) continue;
-        control(m, w, out, n, id, cam_reason(w, bit));
-    }
+    control(m, w, out, n, FPVOS_SET_STRIPS, !w->linked ? R_NO_LINK : a->strips > 1 ? NULL : R_NOT_HERE);
+    control(m, w, out, n, FPVOS_SET_MAX_EXP, !w->linked ? R_NO_LINK : a->flags & AR8030_AIR_MAXEXP ? NULL : R_NOT_HERE);
+    control(m, w, out, n, FPVOS_SET_ANTIFLICKER, !w->linked ? R_NO_LINK : a->flags & AR8030_AIR_ANTIFLICKER ? NULL : R_NOT_HERE);
+    for (int id = FPVOS_SET_ROTATE; id <= FPVOS_SET_FOCUS; id++) control(m, w, out, n, id, cam_reason(w, setting_of(id)->cam));
 }
 
 static void radio_rows(const fpvos_menu *m, const fpvos_menu_world *w, fpvos_menu_row *out, int *n) {
+    const ar8030_air_report *a = w->air;
+    const char *power = !w->linked ? R_NO_LINK : a->power && a->have_info ? NULL : R_NO_REPORT;
     if (!w->linked) {
         fpvos_menu_row *r = row_new(out, n, "Bind");
         r->id = FPVOS_SET_BIND;
         r->action = 1;
         snprintf(r->value, sizeof r->value, "%s", w->binding ? "PAIRING" : "OK: BIND");
         if (!w->can_send) { r->disabled = 1; r->action = 0; r->reason = R_NO_TX; }
-        control(m, w, out, n, FPVOS_SET_WIDTH, NULL);
-        return;
     }
-    const ar8030_air_report *a = w->air;
-    control(m, w, out, n, FPVOS_SET_CHANNEL, w->can_send ? NULL : R_NO_TX);
-    control(m, w, out, n, FPVOS_SET_PWR_MODE, a->power && a->have_info ? NULL : R_NO_REPORT);
-    control(m, w, out, n, FPVOS_SET_PWR, a->power && a->have_info ? NULL : R_NO_REPORT);
+    control(m, w, out, n, FPVOS_SET_CHANNEL, !w->linked ? R_NO_LINK : w->can_send ? NULL : R_NO_TX);
+    LATER("Channel Hop");
+    control(m, w, out, n, FPVOS_SET_PWR_MODE, power);
+    control(m, w, out, n, FPVOS_SET_PWR, power);
+    LATER("Max MCS");
     control(m, w, out, n, FPVOS_SET_WIDTH, NULL);
-    control(m, w, out, n, FPVOS_SET_STANDBY, a->low_setting >= 0 ? NULL : R_NO_REPORT);
+    reading(out, n, "VRX Radio Firmware", "OPEN8030"); /* the only one there is here */
+    LATER("Link Profile");
+    control(m, w, out, n, FPVOS_SET_STANDBY, !w->linked ? R_NO_LINK : a->low_setting >= 0 ? NULL : R_NO_REPORT);
+}
+
+/* The serial's prefix by model number, as stock shows it */
+static const char *sn_prefix(int prj) {
+    static const char *const names[] = { "Avatar_", "AvatarSE_", "AvatarMini_", "L_Sky_", "H_Sky_", "G_Sky_", "H_Sky_", "H_Sky_", "GR_Sky_" };
+    return prj == 100 ? "P1_Sky_" : prj >= 0 && prj < COUNT(names) ? names[prj] : "AvatarX_";
+}
+
+static int air_prj(const ar8030_air_report *a) {
+    if (strstr(a->model, "P1 Air")) return 100;
+    if (a->have_prj) return a->prj;
+    return a->board == 472u ? 7 : a->board == 482u ? 4 : 0;
+}
+
+/* What the air unit has on, one row each */
+static void capability_rows(const ar8030_air_report *a, fpvos_menu_row *out, int *n) {
+    static const struct {
+        uint8_t feature, flag;
+        const char *name;
+    } caps[] = {
+        { 0x01, 0, "Air Timing" },     { 0x08, 0, "Radio Clock" },   { 0x02, 0, "Intra Refresh" },
+        { 0x04, 0, "Camera IMU" },     { 0x20, 0, "FC IMU" },        { 0x10, 0, "Bandwidth Cap" },
+        { 0x40, 0, "864p120" },        { 0, AR8030_AIR_864P144, "864p144" },
+        { 0, AR8030_AIR_1080P120, "1080p120" },                      { 0, AR8030_AIR_720P90, "720p90" },
+        { 0, AR8030_AIR_50FPS, "50 fps" },                           { 0x80, 0, "TX Power Levels" },
+        { 0, AR8030_AIR_PWR400, "TX Power 400mW" },                  { 0, AR8030_AIR_MAXEXP, "Exposure Cap" },
+        { 0, AR8030_AIR_ANTIFLICKER, "Anti-Flicker" },
+    };
+    int any = 0;
+    for (int i = 0; i < COUNT(caps); i++) {
+        if (!(a->features & caps[i].feature) && !(a->have_info && a->flags & caps[i].flag)) continue;
+        if (!any++) row_new(out, n, "CAPABILITIES")->heading = 1;
+        reading(out, n, caps[i].name, "YES");
+    }
+    if (!any) reading(out, n, "Capabilities", "");
 }
 
 static void info_rows(const fpvos_menu_world *w, fpvos_menu_row *out, int *n) {
     const ar8030_air_report *a = w->air;
+    const int info = w->linked && a->have_info;
     char t[48] = "";
     row_new(out, n, "AIR UNIT")->heading = 1;
     reading(out, n, "Model", w->linked ? a->model : "");
     if (w->linked && a->temp_c != AR8030_NO_TEMP) snprintf(t, sizeof t, "%d C", a->temp_c);
     reading(out, n, "Temperature", t);
-    if (!w->linked || !a->have_info) return;
+    const int ver = w->linked && a->have_version && a->hw;
+    char hw[24] = "", sn[32] = "", sw[32] = "";
+    if (ver && a->have_rf_hw) snprintf(hw, sizeof hw, "%d.%d-%d.%d", a->hw >> 4, a->hw & 15, a->rf_hw >> 4, a->rf_hw & 15);
+    const int prj = w->linked ? air_prj(a) : 0;
+    if (ver && prj > 0 && !(prj == 100 && !a->chipid)) snprintf(sn, sizeof sn, "%s%06X", sn_prefix(prj), (unsigned)(a->chipid & 0xffffffu));
+    if (ver) snprintf(sw, sizeof sw, "%u.%u.%u", a->sw[0], a->sw[1], a->sw[2]);
+    reading(out, n, "HW Version", hw);
+    reading(out, n, "SN", sn);
+    reading(out, n, "SW Version", sw);
     row_new(out, n, "FPVOS")->heading = 1;
-    reading(out, n, "fpvOS", a->os);
-    reading(out, n, "kestrel-air", a->version);
-    reading(out, n, "Radio Firmware", a->radio_fw);
-    reading(out, n, "Camera", a->sensor);
+    reading(out, n, "fpvOS", info ? a->os : "");
+    reading(out, n, "kestrel-air", info ? a->version : "");
+    char driver[40] = "";
+    if (info && a->radio[0]) snprintf(driver, sizeof driver, "ar_libre %s", a->radio);
+    reading(out, n, "Radio Driver", driver);
+    reading(out, n, "Radio Firmware", info ? a->radio_fw : "");
+    reading(out, n, "Kernel", info ? a->kernel : "");
+    reading(out, n, "Camera", info ? a->sensor : "");
+    if (w->linked) capability_rows(a, out, n);
+    else reading(out, n, "Capabilities", "");
+}
+
+/* the goggles' tabs, and SERIAL */
+static void other_rows(const fpvos_menu *m, const fpvos_menu_world *w, int tab, fpvos_menu_row *out, int *n) {
+    switch (tab) {
+    case FPVOS_TAB_HUD:
+        control(m, w, out, n, FPVOS_SET_HUD, NULL);
+        control(m, w, out, n, FPVOS_SET_OSD, NULL);
+        control(m, w, out, n, FPVOS_SET_CROSSHAIR, NULL);
+        LATER("Canopy Voltage", "Clock", "Dynamic HUD", "Trick Score", "Trick Library");
+        break;
+    case FPVOS_TAB_DISPLAY:
+        control(m, w, out, n, FPVOS_SET_THEME, NULL);
+        LATER("Background Video", "Picture Size", "UI Scaling", "HUD Height", "HUD Inset", "No Signal", "#ADVANCED",
+              "Calibrate Screen", "Screen Mode", "Refresh Sync", "Sync Margin", "Frame Mode");
+        break;
+    case FPVOS_TAB_DVR:
+        LATER("Source");
+        control(m, w, out, n, FPVOS_SET_REC_ARM, NULL);
+        LATER("Gallery", "Folder", "Space Left", "USB Storage", "Format DVR", "When Signal Lost");
+        break;
+    case FPVOS_TAB_ALERTS:
+        LATER("#AIR UNIT", "Battery", "#GOGGLES", "Battery", "Battery Type", "Battery Cells", "Voltage Offset",
+              "#OTHER", "Link", "Recording", "Key Press", "Pairing Tones", "Startup Tone");
+        break;
+    case FPVOS_TAB_SYSTEM:
+        LATER("WiFi AP", "Debug", "#WHERE YOU FLY", "Amateur Licence", "Area", "Country", "Timezone");
+        row_new(out, n, "INFO")->heading = 1;
+        reading(out, n, "Build", __DATE__);
+#ifdef TG_BUILD_VERSION
+        reading(out, n, "Version", TG_BUILD_VERSION);
+#else
+        reading(out, n, "Version", "");
+#endif
+        reading(out, n, "Decoder", "H.265 hardware");
+        break;
+    case FPVOS_TAB_SERIAL: {
+        const ar8030_air_report *a = w->air;
+        char frames[24] = "", data[24] = "";
+        if (w->linked) {
+            snprintf(frames, sizeof frames, "%u", (unsigned)a->serial_frames);
+            snprintf(data, sizeof data, "%u KB", (unsigned)(a->serial_bytes / 1024u));
+        }
+        row_new(out, n, "FLIGHT CONTROLLER")->heading = 1;
+        reading(out, n, "Receiving", !w->linked ? "" : a->serial_live ? "YES" : "NO");
+        reading(out, n, "Frames", frames);
+        reading(out, n, "Data", data);
+        break;
+    }
+    default: break;
+    }
 }
 
 int fpvos_menu_rows(const fpvos_menu *m, const fpvos_menu_world *w, int tab, fpvos_menu_row out[FPVOS_MENU_ROWS]) {
     int n = 0;
     switch (tab) {
-    case FPVOS_TAB_HUD:
-        control(m, w, out, &n, FPVOS_SET_HUD, NULL);
-        control(m, w, out, &n, FPVOS_SET_OSD, NULL);
-        break;
-    case FPVOS_TAB_DISPLAY: control(m, w, out, &n, FPVOS_SET_THEME, NULL); break;
     case FPVOS_TAB_VIDEO: video_rows(m, w, out, &n); break;
     case FPVOS_TAB_RADIO: radio_rows(m, w, out, &n); break;
     case FPVOS_TAB_INFO: info_rows(w, out, &n); break;
-    default: break;
+    default: other_rows(m, w, tab, out, &n); break;
     }
     return n;
 }
 
-int fpvos_menu_tabs(const fpvos_menu *m, const fpvos_menu_world *w, int side, int out[4]) {
+int fpvos_menu_tabs(const fpvos_menu *m, const fpvos_menu_world *w, int side, int out[FPVOS_MENU_SIDE_TABS]) {
     (void)m;
-    int n = 0;
-    if (!side) {
-        out[n++] = FPVOS_TAB_HUD;
-        out[n++] = FPVOS_TAB_DISPLAY;
-        return n;
-    }
-    if (w->linked) out[n++] = FPVOS_TAB_VIDEO;
-    out[n++] = FPVOS_TAB_RADIO;
-    out[n++] = FPVOS_TAB_INFO;
+    (void)w;
+    static const int goggles[] = { FPVOS_TAB_HUD, FPVOS_TAB_DISPLAY, FPVOS_TAB_DVR, FPVOS_TAB_ALERTS, FPVOS_TAB_SYSTEM };
+    static const int air[] = { FPVOS_TAB_VIDEO, FPVOS_TAB_RADIO, FPVOS_TAB_SERIAL, FPVOS_TAB_INFO };
+    const int n = side ? COUNT(air) : COUNT(goggles);
+    for (int i = 0; i < n; i++) out[i] = side ? air[i] : goggles[i];
     return n;
 }
 
 const char *fpvos_menu_tab_name(int tab) {
-    static const char *const names[] = { "HUD", "DISPLAY", "VIDEO", "RADIO", "INFO" };
+    static const char *const names[] = { "HUD", "DISPLAY", "DVR", "ALERTS", "SYSTEM", "VIDEO", "RADIO", "SERIAL", "INFO" };
     return tab >= 0 && tab < COUNT(names) ? names[tab] : "";
 }
 
@@ -523,6 +643,10 @@ static int32_t shape_mode(const fpvos_menu_world *w, int four_three) {
 
 static void choose(fpvos_menu *m, const fpvos_menu_world *w, int id, int32_t value) {
     const fpvos_menu_act save = { .type = FPVOS_ACT_SAVE };
+    if (setting_of(id)->cam) { /* the air unit keeps it; the row shows what it reports */
+        send_value(m, id, value);
+        return;
+    }
     if (id < FPVOS_SET_KEPT) {
         m->want[id] = value;
         act(m, &save);
@@ -572,7 +696,7 @@ static int row_step(const fpvos_menu_row *rows, int n, int from, int step) {
 }
 
 /* The tab shown on this side: the one kept, or the side's first if it is gone */
-static int shown_tab(fpvos_menu *m, const fpvos_menu_world *w, int *index, int tabs[4], int *count) {
+static int shown_tab(fpvos_menu *m, const fpvos_menu_world *w, int *index, int tabs[FPVOS_MENU_SIDE_TABS], int *count) {
     *count = fpvos_menu_tabs(m, w, m->side, tabs);
     for (*index = 0; *index < *count; (*index)++)
         if (tabs[*index] == m->tab[m->side]) return tabs[*index];
@@ -591,7 +715,9 @@ void fpvos_menu_key(fpvos_menu *m, const fpvos_menu_world *w, fpvos_btn key) {
         else if (key == FPVOS_KEY_RIGHT) m->side = 1;
         else if (key == FPVOS_KEY_BACK) m->stage = FPVOS_MENU_CLOSED;
         else if (key == FPVOS_KEY_OK) {
-            int index, tabs[4], count;
+            /* with nothing linked the air unit's side opens where Bind is */
+            if (m->side && !w->linked && m->tab[1] == FPVOS_TAB_VIDEO) m->tab[1] = FPVOS_TAB_RADIO;
+            int index, tabs[FPVOS_MENU_SIDE_TABS], count;
             fpvos_menu_row rows[FPVOS_MENU_ROWS];
             const int tab = shown_tab(m, w, &index, tabs, &count);
             const int n = fpvos_menu_rows(m, w, tab, rows);
@@ -600,7 +726,7 @@ void fpvos_menu_key(fpvos_menu *m, const fpvos_menu_world *w, fpvos_btn key) {
         }
         return;
     }
-    int index, tabs[4], count;
+    int index, tabs[FPVOS_MENU_SIDE_TABS], count;
     fpvos_menu_row rows[FPVOS_MENU_ROWS];
     int tab = shown_tab(m, w, &index, tabs, &count);
     int n = fpvos_menu_rows(m, w, tab, rows);
@@ -661,16 +787,10 @@ void fpvos_menu_tick(fpvos_menu *m, const fpvos_menu_world *w) {
     for (int id = FPVOS_SET_MAX_KBPS; id < FPVOS_SET_KEPT; id++) {
         const int32_t want = m->want[id];
         if (want == FPVOS_MENU_UNSET) continue;
-        fpvos_menu_row rows[1];
-        int n = 0;
-        const uint16_t bit = setting_of(id)->cam;
-        if (bit && (a->camera & bit) != bit) continue;
+        if (setting_of(id)->cam) continue; /* reported: the air unit's own stands */
         if (id == FPVOS_SET_STRIPS && a->strips < 2) continue;
         if (id == FPVOS_SET_MAX_EXP && !(a->flags & AR8030_AIR_MAXEXP)) continue;
         if (id == FPVOS_SET_ANTIFLICKER && !(a->flags & AR8030_AIR_ANTIFLICKER)) continue;
-        control(m, w, rows, &n, id, NULL);
-        /* the camera's settings are reported: send only what differs. The encoder's are not. */
-        if (bit && value_now(m, w, id) == want) continue;
         send_value(m, id, want);
     }
 }
@@ -681,7 +801,9 @@ void fpvos_menu_init(fpvos_menu *m) {
     memset(m, 0, sizeof *m);
     for (int i = 0; i < FPVOS_SET_COUNT; i++) m->want[i] = FPVOS_MENU_UNSET;
     m->want[FPVOS_SET_HUD] = 1;
-    m->want[FPVOS_SET_OSD] = 1;
+    m->want[FPVOS_SET_OSD] = FPVOS_OSD_FPVOS;
+    m->want[FPVOS_SET_REC_ARM] = 0;
+    m->want[FPVOS_SET_CROSSHAIR] = 0;
     m->want[FPVOS_SET_THEME] = 0;
     m->side = 1;
     m->tab[1] = FPVOS_TAB_VIDEO;
@@ -693,7 +815,7 @@ int fpvos_menu_save(const fpvos_menu *m, char *out, size_t cap) {
     if (!cap) return -1;
     out[0] = 0;
     for (int id = 0; id < FPVOS_SET_COUNT; id++) {
-        if (m->want[id] == FPVOS_MENU_UNSET || !*setting_of(id)->key) continue;
+        if (m->want[id] == FPVOS_MENU_UNSET || !*setting_of(id)->key || setting_of(id)->cam) continue;
         const int n = snprintf(out + used, cap - used, "%s=%d\n", setting_of(id)->key, (int)m->want[id]);
         if (n < 0 || (size_t)n >= cap - used) return -1;
         used += (size_t)n;

@@ -46,6 +46,13 @@ every air-unit setting do nothing. They worked on the goggles only with a transm
 | Builds for N3 and G3 | Done | Both packages build |
 | Update `n3.md`, `status.md`, `n3-ui-plan.md` | Pending | |
 
+## Menu tabs and main menu
+
+| Item | Status | Note |
+|---|---|---|
+| Every fpvOS tab and row, greyed where not available | Built | Goggles: HUD, Display, DVR, Alerts, System. Air unit: Video, Radio, Serial, Info |
+| fpvOS tile with the icon on the goggles' main menu | Built | Added by the preload; the manifest's entries only show inside tinkerglass. Not seen on the goggles yet |
+
 ## DVR (recording)
 
 The goggles record what the display shows with their own recorder. The mod already starts it from the Record button in
@@ -56,8 +63,10 @@ the shortcut bar, on the N3 too, and stops it with the session. That has never b
 | Record from the shortcut bar during a session | Built | Try on the goggles: REC sign, a file on the card, closed at session end |
 | Does the recording hold the video, the HUD and the OSD | Needs OK | Not known until a file is looked at |
 | DVR tab in the menu with a Record row | Pending | The menu runs in the receiver, the recorder in DJI's UI program: needs a message between them |
-| Record on Arm | Pending | Start on arming, stop a few seconds after disarming |
-| REC sign and recording time in the HUD | Pending | |
+| Record on Arm | Built | DVR tab. Starts on arming, stops 3 s after disarming; a recording made with Record is left alone. Arming is read from the air unit, which shows it only with "Low power while disarmed" on. Not tried on the goggles |
+| REC sign and recording time in the HUD | Built | Not seen on the goggles |
+| Center crosshair, HUD tab (off by default) | Built | PC picture only |
+| VTX menu shows the air unit's own camera settings | Built | They are no longer re-sent from the goggles. Max bitrate, strips, max exposure and anti-flicker are not reported, so the saved ones are re-sent. Video mode and power as before. Not tried with the P1 |
 | Space left and folder | Pending | |
 | Warnings: card full or missing, recording failed | Pending | |
 | What to do when the signal is lost | Pending | |
@@ -92,3 +101,11 @@ They come after the menu and HUD above work on the goggles. A row stays hidden u
 | Alerts tab: battery, link and recording warnings on the HUD | Pending | |
 | System tab: clock, country, time zone, version, build, debug | Pending | Country decides the allowed channels |
 | Serial tab: flight controller data received, frames, rate | Pending | |
+
+## Added 2026-12-25
+
+| Item | Status | Note |
+|---|---|---|
+| Radio distance on the HUD, without GPS | Pending, research | fpvOS gets it from the AR8030 baseband's time-of-flight ranging (kestrel-gnd `radio/ar8030_link_rf.cpp`; Open8030 `src/rf_device.c`): 1.5 m a count, less the radios' own delay. Our radio firmware does not measure it. Needs, in order: decode the air unit's downlink header (we only compare some of its bits to find the rate); find out the exchange, which the AR8030 does in hardware; send the two ranging numbers in our replies (we send "none"); calibrate at known distances |
+| Log the raw ranging numbers | Pending | Possible only once the header is decoded |
+| Bottom of the 720p picture shifts sideways | Built | The stretcher now reuses the buffer free longest. Cause not proven. Check `display returns also took older pictures back` in the log. Not tried on the goggles |

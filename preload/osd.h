@@ -32,10 +32,13 @@ int  stock_osd_in_session(void);
 /* record.c: the goggles' recorder during a session. step(): every round */
 void record_start(const tg_host *host);
 int  record_runs(void);
-void record_step(int on);
+void record_step(int on, int armed);
+int record_on(void); /* a recording runs */
+/* the menu's Record: starts or stops, as the Record button */
 
 /* clip_poll.c: DJI's question for the last background clip, answered from memory during a session */
 void clip_poll_start(const tg_host *host);
+void *clip_recorder_handle(void); /* NULL until DJI has asked it something */
 
 /* aircraft.c: the FPVOS row in Select Aircraft */
 void aircraft_start(const tg_host *host);

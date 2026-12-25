@@ -154,6 +154,8 @@ const ar8030_rhythm_tracker *fpvos_rx_rhythm(const fpvos_rx *rx);
  * also after a pause longer than the timer's 1.024 s wrap. Returns 0, or -1 before the first slot. */
 int fpvos_rx_unwrap_now(const fpvos_rx *rx, uint32_t lin, int64_t *tick64);
 const ar8030_osd_parser     *fpvos_rx_osd(const fpvos_rx *rx);
+/* The flight controller's readings, their `heard` bits since the last call. */
+ar8030_fc                  fpvos_rx_take_fc(fpvos_rx *rx);
 /* In on_au: when the air unit captured and sent that picture. NULL if it does not say. */
 const ar8030_air_times      *fpvos_rx_air_times(const fpvos_rx *rx);
 /* In on_au: that picture's size and rate, zeros if not known */

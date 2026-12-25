@@ -18,7 +18,7 @@ and debugging: [n3-debug.md](n3-debug.md).
 ## Running it
 
 From the goggles: FPVOS in Select Aircraft starts the last channel; Mods > fpvOS has the channel list and, next to it, Pair. Another
-aircraft in Select Aircraft ends it; BACK does not. It needs the assets below in `/data/tinkerglass/data/fpvos`
+aircraft in Select Aircraft ends it. BACK does not on the G3; on the N3, with the HUD's menu closed, it does (not tried yet). It needs the assets below in `/data/tinkerglass/data/fpvos`
 and a paired air unit.
 
 AP and L1C run our own firmware only, since 2026-12-25. The way back to DJI's with our hooks (`ap_bridge.c`, `l1c_bridge.c`,

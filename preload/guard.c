@@ -106,15 +106,18 @@ static void flying_step(const char *path) {
 
 static void *guard_thread(void *arg) {
     (void)arg;
-    char radio[256], lock[256], flying[256], status[256];
+    char radio[256], lock[256], flying[256], armed[256], status[256], recording[320];
     if (file(radio, sizeof radio, TG_FPVOS_RADIO_FILE) || file(lock, sizeof lock, TG_FPVOS_LOCK_FILE) ||
-        file(flying, sizeof flying, TG_FPVOS_FLYING_FILE) || file(status, sizeof status, TG_HOME_STATUS)) return NULL;
+        file(flying, sizeof flying, TG_FPVOS_FLYING_FILE) || file(armed, sizeof armed, TG_FPVOS_ARMED_FILE) ||
+        file(recording, sizeof recording, TG_FPVOS_RECORDING_FILE) ||
+        file(status, sizeof status, TG_HOME_STATUS)) return NULL;
     (void)unlink(flying);
     if (!fpvos_lock_held(lock)) (void)unlink(status); /* why an earlier session failed */
-    int ui = 0, blind = 0;
+    int ui = 0, blind = 0, recorded = 0;
+    (void)unlink(recording);
     for (;;) {
-        /* DJI's UI is left alone where its offsets are not checked (N3): no OSD or recorder. The look for
-         * an armed aircraft needs no offset, only functions by name, and runs there too, as does the restore below. */
+        /* The OSD and recorder can be turned off per platform (TG_OSD_UI_ENABLED). The look for an armed
+         * aircraft needs no offset, only functions by name, and runs without them, as does the restore below. */
         if (!ui && stock_osd_start(H) == 0) {
             ui = 1;
             if (TG_OSD_UI_ENABLED) record_start(H);
@@ -125,7 +128,16 @@ static void *guard_thread(void *arg) {
         stock_osd_session(on);
         if (ui) stock_osd_watch();
         if (ui && TG_OSD_UI_ENABLED) {
-            record_step(on);
+            record_step(on, on && access(armed, F_OK) == 0);
+            const int now_recording = on && record_on(); /* for the HUD: DJI's own mark is not seen */
+            if (now_recording != recorded) {
+                recorded = now_recording;
+                if (!recorded) (void)unlink(recording);
+                else {
+                    const int fd = open(recording, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+                    if (fd >= 0) close(fd);
+                }
+            }
         }
         flying_step(flying);
         restore_step(radio, lock);

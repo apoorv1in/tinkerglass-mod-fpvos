@@ -60,6 +60,10 @@ static int clip_ask(clip_get_t real, void *handle, void *param, int64_t now)
     return 0;
 }
 
+static void *g_recorder; /* the media service's handle to its recorder, as RecordManager hands it in */
+
+void *clip_recorder_handle(void) { return __atomic_load_n(&g_recorder, __ATOMIC_ACQUIRE); }
+
 __attribute__((visibility("default")))
 int media_recorder_get_param(void *handle, void *param)
 {
@@ -70,6 +74,11 @@ int media_recorder_get_param(void *handle, void *param)
         real = (clip_get_t)tg_sym_next("media_recorder_get_param", NULL);
         if (!real) return -1;
         __atomic_store_n(&found, real, __ATOMIC_RELEASE);
+    }
+    uint32_t head[2];
+    if (param) {
+        memcpy(head, param, sizeof head);
+        if (head[0] == CLIP_MASK && head[1] == CLIP_RECORDER) __atomic_store_n(&g_recorder, handle, __ATOMIC_RELEASE);
     }
     clock_gettime(CLOCK_MONOTONIC, &t);
     return clip_ask(real, handle, param, (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000);

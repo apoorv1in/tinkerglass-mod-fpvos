@@ -91,10 +91,14 @@ static fpvos_menu_act take_send(void) {
 static void test_unlinked(void) {
     start();
     w.can_send = 1;
-    int tabs[4];
-    assert(fpvos_menu_tabs(&m, &w, 1, tabs) == 2 && tabs[0] == FPVOS_TAB_RADIO);
+    int tabs[FPVOS_MENU_SIDE_TABS];
+    assert(fpvos_menu_tabs(&m, &w, 0, tabs) == 5 && fpvos_menu_tabs(&m, &w, 1, tabs) == 4);
     assert(find(FPVOS_TAB_RADIO, "Bind")->action);
-    assert(!find(FPVOS_TAB_RADIO, "TX Power"));
+    assert(find(FPVOS_TAB_RADIO, "TX Power")->disabled && find(FPVOS_TAB_VIDEO, "Video Mode")->disabled);
+    key(FPVOS_KEY_DOWN, 1); /* with no menu, down is DJI's: its quick bar */
+    assert(m.stage == FPVOS_MENU_CLOSED);
+    key(FPVOS_KEY_OK, 2); /* the air unit's side opens on RADIO */
+    assert(m.tab[1] == FPVOS_TAB_RADIO);
     go(0, "Bind");
     key(FPVOS_KEY_OK, 1);
     assert(take_send().type == FPVOS_ACT_BIND);
@@ -106,16 +110,16 @@ static void test_rows(void) {
     start();
     w.linked = w.can_send = 1;
     assert(find(FPVOS_TAB_VIDEO, "Video Mode")->disabled);
-    assert(!find(FPVOS_TAB_VIDEO, "Strips"));
+    assert(find(FPVOS_TAB_VIDEO, "Strips")->disabled);
     p1();
     assert(p.air.have_info && p.air.have_settings && p.air.strips == 4);
     assert(!strcmp(find(FPVOS_TAB_VIDEO, "Video Mode")->value, "1080p60"));
     assert(!strcmp(find(FPVOS_TAB_VIDEO, "Field of View")->value, "100%"));
-    assert(!find(FPVOS_TAB_VIDEO, "Scene"));              /* the P1 has none */
+    assert(find(FPVOS_TAB_VIDEO, "Scene")->disabled);       /* the P1 has none */
     assert(find(FPVOS_TAB_VIDEO, "Focus Mode")->disabled); /* not listed */
     assert(find(FPVOS_TAB_VIDEO, "EV")->editable);
     assert(find(FPVOS_TAB_VIDEO, "Aspect Ratio") && find(FPVOS_TAB_VIDEO, "Strips") && find(FPVOS_TAB_VIDEO, "Max Exposure"));
-    assert(!find(FPVOS_TAB_VIDEO, "Anti-Flicker"));
+    assert(find(FPVOS_TAB_VIDEO, "Anti-Flicker")->disabled);
     assert(!strcmp(find(FPVOS_TAB_VIDEO, "3D DNR")->value, "High"));
 
     fpvos_menu_choices c;
@@ -126,6 +130,46 @@ static void test_rows(void) {
     assert(c.n == 4 && !strcmp(c.label[0], "25mW") && !strcmp(c.label[3], "200mW") && c.current == 0);
     fpvos_menu_list(&m, &w, FPVOS_SET_WB, &c);
     assert(c.n == 33 && c.value[32] == -1);
+
+    /* every tab has rows that fit, and what is not there is greyed, never changeable */
+    for (int side = 0; side < 2; side++) {
+        int tabs[FPVOS_MENU_SIDE_TABS];
+        const int n_tabs = fpvos_menu_tabs(&m, &w, side, tabs);
+        for (int i = 0; i < n_tabs; i++) {
+            fpvos_menu_row rows[FPVOS_MENU_ROWS];
+            const int n = fpvos_menu_rows(&m, &w, tabs[i], rows);
+            assert(n > 0 && n < FPVOS_MENU_ROWS);
+            for (int k = 0; k < n; k++) assert(!rows[k].disabled || (!rows[k].editable && !rows[k].action && rows[k].reason));
+        }
+    }
+    assert(find(FPVOS_TAB_DVR, "Record on Arm")->editable && !strcmp(find(FPVOS_TAB_DVR, "Record on Arm")->value, "OFF"));
+    assert(find(FPVOS_TAB_DVR, "Gallery")->disabled && find(FPVOS_TAB_SYSTEM, "Country")->disabled);
+}
+
+/* what the air unit says of itself, on the INFO, SERIAL and SYSTEM tabs */
+static void test_info_rows(void) {
+    start();
+    w.linked = w.can_send = 1;
+    assert(!strcmp(find(FPVOS_TAB_INFO, "HW Version")->value, "--") && !strcmp(find(FPVOS_TAB_INFO, "SN")->value, "--"));
+    /* a stock version message (after the command byte: chip ID, hw, -, -, -, three LE16), then its settings */
+    static const uint8_t version[20] = { 0x56, 0x34, 0x12, 0x00, 0x21, 0, 0, 0, 1, 0, 2, 0, 3, 0 };
+    uint8_t set[60] = { 0 };
+    set[49] = 3, set[50] = 0x11, set[51] = 7; /* {length, tag, value} at byte 50 of the message */
+    set[52] = 3, set[53] = 0x14, set[54] = 0x13;
+    message(4u, version, sizeof version);
+    message(3u, set, sizeof set);
+    assert(!strcmp(find(FPVOS_TAB_INFO, "HW Version")->value, "2.1-1.3"));
+    assert(!strcmp(find(FPVOS_TAB_INFO, "SN")->value, "H_Sky_123456"));
+    assert(!strcmp(find(FPVOS_TAB_INFO, "SW Version")->value, "1.2.3"));
+    static const char info[] = "radio=1.4\nkernel=4.9\nmaxexp=1\n";
+    message(0x50u, (const uint8_t *)info, sizeof info - 1u);
+    assert(!strcmp(find(FPVOS_TAB_INFO, "Radio Driver")->value, "ar_libre 1.4"));
+    assert(!strcmp(find(FPVOS_TAB_INFO, "Kernel")->value, "4.9"));
+    assert(find(FPVOS_TAB_INFO, "Exposure Cap") && !find(FPVOS_TAB_INFO, "Capabilities"));
+    assert(!strcmp(find(FPVOS_TAB_SERIAL, "Receiving")->value, "NO"));
+    p.air.serial_live = 1;
+    assert(!strcmp(find(FPVOS_TAB_SERIAL, "Receiving")->value, "YES"));
+    assert(find(FPVOS_TAB_SYSTEM, "Build")->value[0] != '-');
 }
 
 static void test_send(void) {
@@ -185,15 +229,16 @@ static void test_kept(void) {
     char text[256];
     start();
     fpvos_menu_load(&m, "theme=2\nev=3\nsaturation=4\nfocus=1\njunk=9\nwidth=x\n");
-    assert(m.want[FPVOS_SET_THEME] == 2 && m.want[FPVOS_SET_EV] == 3 && m.want[FPVOS_SET_WIDTH] == FPVOS_MENU_UNSET);
-    assert(fpvos_menu_save(&m, text, sizeof text) > 0 && strstr(text, "ev=3\n"));
+    assert(m.want[FPVOS_SET_THEME] == 2 && m.want[FPVOS_SET_WIDTH] == FPVOS_MENU_UNSET);
+    fpvos_menu_load(&m, "crosshair=1\nmax_kbps=8000\n");
+    assert(m.want[FPVOS_SET_CROSSHAIR] == 1);
+    assert(fpvos_menu_save(&m, text, sizeof text) > 0 && strstr(text, "crosshair=1\n") && !strstr(text, "ev="));
     assert(fpvos_menu_save(&m, text, 8u) < 0);
     w.linked = w.can_send = 1;
     p1();
-    fpvos_menu_tick(&m, &w); /* to the newly linked air unit, what it can do and reports otherwise: not its focus */
+    fpvos_menu_tick(&m, &w); /* to the newly linked air unit, what it does not report: none of its camera's */
     fpvos_menu_act a = take_send();
-    assert(a.cmd == 0x02u && a.data[0] == 3);
-    assert(take_send().cmd == 0x03u);
+    assert(a.cmd == 0x40u && a.data[0] == 0x40 && a.data[1] == 0x1f);
     assert(!fpvos_menu_take(&m, &a));
     fpvos_menu_tick(&m, &w);
     assert(!fpvos_menu_take(&m, &a));
@@ -202,6 +247,7 @@ static void test_kept(void) {
 int main(void) {
     test_unlinked();
     test_rows();
+    test_info_rows();
     test_send();
     test_kept();
     printf("fpvos_menu_test: ok\n");
