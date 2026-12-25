@@ -29,9 +29,15 @@
 #define FPVOS_GAIN_MAX_UP          2u       /* a step up too far costs more than a slow recovery */
 
 /* Bench, in DUPLEX_OP_RXGAIN a0: what a wide link has to get over (join: FPVOS_GAP) */
-#define FPVOS_RXGAIN_BLIND         0x01000000u /* no burst is the air unit's */
+#define FPVOS_RXGAIN_BLIND         0x01000000u /* no burst is the air unit's; bits [7:0]: only so many, 0: until told otherwise */
 #define FPVOS_RXGAIN_MUTE          0x02000000u /* no replies */
 #define FPVOS_RXGAIN_SHIFT         0x04000000u /* once: the next burst is looked for 1 ms too late, as if the air unit had moved */
+#define FPVOS_RXGAIN_NO_AGAIN      0x08000000u /* a reply also for a burst that could not be read (fpvos_again.h) */
+#define FPVOS_RXGAIN_NO_SWAY       0x10000000u /* one carrier for the whole burst (fpvos_sway) */
+#define FPVOS_RXGAIN_HURT0         0x20000000u /* every FPVOS_RXGAIN_HURT_EVERY bursts the first half counts as unreadable, though it was read: */
+#define FPVOS_RXGAIN_HURT1         0x40000000u /* the second; both. The bridge then counts whether its packet comes again (S2_FIQ_HURT_OFF) */
+#define FPVOS_RXGAIN_HURT_EVERY    61u
+#define FPVOS_RXGAIN_HURT_WAIT     10u         /* blocks */
 
 typedef struct {
     uint32_t down;              /* 2 dB steps below the stock gain */

@@ -89,17 +89,19 @@ static inline uint32_t fpvos_burst_cells(uint32_t rate, uint32_t pair) {
 #define FPVOS_BURST_SLOT      8192
 #define FPVOS_BURST_SLOT_TLM  7936
 #define FPVOS_BURST_MARK      0x42000000u /* in the head's word 6, | the link's MHz */
-/* The order (DUPLEX_OP_WIDE): a0 = this | MHz, 0 = back to 5 MHz and its program; a1 = how many ticks (122.88 MHz, signed) later than at
- * 5 MHz the replies follow the bursts. The bridge changes over once the air unit has. */
+/* The order: this | MHz, 0 = back to 5 MHz and its program. The bridge changes over once the air unit has. With it goes how many
+ * ticks (122.88 MHz, signed) later than at 5 MHz the replies follow the bursts. */
 #define FPVOS_BURST_ORDER     0x100u
 #define FPVOS_BURST_ORDER_NOW 0x200u /* bench: at once */
 #define FPVOS_BURST_ORDER_LEAVE 0x400u /* back to 5 MHz, once the air unit has gone there. An order for 20 MHz at 40, or for 40 at 20, is
                                         * carried out in the same way: these have one program */
-#define FPVOS_BURST_ORDER_FOLLOW 0x800u /* with any of these: the channel follows the pilots, where the program can do it */
+/* The bridge gives itself these orders (fpvos_reply_loop.h). From the host comes only, once for each width: a0 = this | MHz, a1 as above */
+#define FPVOS_BURST_ORDER_SHIFT 0x1000u
 
-/* Job 2's a1 for `n` symbols from k on, on a link of `mhz`. The program for 10 MHz cannot do it. */
-static inline uint32_t fpvos_burst_follows(uint32_t order, uint32_t mhz) { return (order & FPVOS_BURST_ORDER_FOLLOW) && mhz >= 20u; }
-static inline uint32_t fpvos_burst_windows(uint32_t order, uint32_t mhz, uint32_t k, uint32_t n) { return k | n << 8 | fpvos_burst_follows(order, mhz) << 16; }
+/* The channel follows the pilots within a burst on a link of `mhz`: the program for 20 and 40 MHz does it, that for 10 MHz cannot. */
+static inline uint32_t fpvos_burst_follows(uint32_t mhz) { return mhz >= 20u; }
+/* Job 2's a1 for `n` symbols from k on */
+static inline uint32_t fpvos_burst_windows(uint32_t k, uint32_t n) { return k | n << 8; }
 
 /* Symbol 0 has the even tones only. Its signs are two shift registers' sum, whose distance is the air unit's: `id` is the XOR of its
  * 4 address bytes, 0 while it has no link. Its value is turned by 33.6 degrees against the pilots. Row place t (0 .. 432 m - 1);
@@ -119,6 +121,10 @@ static inline int fpvos_burst_sym0(const uint8_t *u, const uint8_t *v, int m, in
 #define FPVOS_BURST_ID_BUILT  0x0f /* in the image as it is built; the host puts the air unit's there before it asks for a width */
 #define FPVOS_BURST_SYM0_RE   27287
 #define FPVOS_BURST_SYM0_IM   18143
+/* The two header symbols after it are turned by the same angle, 1/2^32 of a turn: so in 191 recorded bursts at 10, 20 and 40 MHz. (The 5 MHz
+ * link's program has a table of its own; there neither is turned.) Left in until 2026-12-25: they then fitted symbol 0 only just, and not at
+ * all if the carrier was 300 to 600 Hz higher than thought. */
+#define FPVOS_BURST_SYM0_TURN 401099233u
 
 /* The shift for samples of this power (the mean of I^2 + Q^2, the louder antenna's): as far up as five times their size fits, turned
  * and through the transform's first stage; a sample at the converter's end (2047) fits at 3. */
@@ -141,7 +147,7 @@ static inline void fpvos_burst_turns(int32_t step, const int32_t w[FPVOS_BURST_A
             to[FPVOS_BURST_COARSE + 32u * a + c] = ((uint32_t)x & 0xffffu) | (uint32_t)y << 16;
         }
     }
-    for (uint32_t k = 0u; k < 3u; k++) to[FPVOS_BURST_LEAD + k] = fpvos_turn16((uint32_t)step * k * symbol, 16384);
+    for (uint32_t k = 0u; k < 3u; k++) to[FPVOS_BURST_LEAD + k] = fpvos_turn16((uint32_t)step * k * symbol + (k ? FPVOS_BURST_SYM0_TURN : 0u), 16384);
 }
 
 #endif

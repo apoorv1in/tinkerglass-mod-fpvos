@@ -88,7 +88,8 @@ typedef struct {
     uint64_t beacons_ok;
     uint64_t mac_pkts;
     uint64_t mac_missing, mac_late, mac_resent; /* by sequence number: skipped (also with every burst received and no
-                                                   video missing), came after a newer one, came again */
+                                                   video missing), came after a newer one was used, came again for nothing */
+    uint64_t mac_mended;        /* sent again after a damaged or lost one, and used in its place */
     uint64_t video_bytes;
     uint64_t video_frames;
     uint64_t osd_screens;
@@ -123,6 +124,8 @@ void fpvos_rx_flush(fpvos_rx *rx);
 
 /* Query cumulative RX pipeline statistics and latest OSD/air telemetry. */
 void fpvos_rx_get_stats(const fpvos_rx *rx, fpvos_rx_stats *out);
+/* What fpvos_order.h noted of damaged blocks and copies since *said, as text for the log; returns its length, 0: nothing */
+size_t fpvos_rx_order_notes(const fpvos_rx *rx, uint32_t *said, char *out, size_t size);
 /* Whether slots may come resampled (S2_FIQ_DDC_BYTES): the DSP's mixer is fixed at the usual 480 kHz. */
 int fpvos_rx_takes_resampled(const fpvos_rx *rx);
 /* Let the DSP transform the symbols once the rhythm is locked. What it has to be told comes from fpvos_rx_next_order(), to

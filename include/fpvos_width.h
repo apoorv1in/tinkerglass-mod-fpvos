@@ -18,6 +18,7 @@
  * (1 % of the half bursts, with the 57 passes there is time for in one at 20 MHz. At 40 MHz it is 42, and MCS 6 fails below 10.2, MCS 8 below 12.2.)
  * Twice the width is 3 dB less signal in each tone.
  *
+ * It runs on the modem (fpvos_reply_loop.h), which sees the bursts and changes over with the air unit.
  * Pure logic with no I/O or clock, for the host test.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -25,8 +26,13 @@
 #ifndef FPVOS_WIDTH_H
 #define FPVOS_WIDTH_H
 
+#include <stddef.h>
 #include <stdint.h>
+#ifndef FPVOS_RATE_BARE     /* the modem's bridge has no C library: it leaves out what reads text */
 #include <string.h>
+#else
+void *memset(void *dst, int c, size_t n);
+#endif
 
 #define FPVOS_WIDTH_STEPS      3
 #define FPVOS_WIDTH_UP_US      1000000u  /* with enough in reserve for so long: up */
@@ -121,6 +127,7 @@ static inline uint64_t fpvos_width_pairs2(int mhz, int mcs) {
     return m * (mcs == 10 ? 12u : mcs >= 6 ? 8u : mcs >= 3 ? 4u : mcs == 0 || m == 1u ? 2u : 1u);
 }
 
+#define FPVOS_WIDTH_UP40       50u       /* 1/100 passes a pair at MCS 8 up to which 40 MHz are tried: 8 a half burst */
 /* 1/100 passes a pair up to which there is enough for the next step, and the rate to begin with there; -1: any number will do, 0: none.
  * 20 MHz are 6 dB, and then MCS 3 has 2.5 left; 10 MHz are 3 */
 static inline int fpvos_width_up(const fpvos_width *w, int mcs, int *first) {
@@ -130,7 +137,9 @@ static inline int fpvos_width_up(const fpvos_width *w, int mcs, int *first) {
         *first = w->at[1] == 10 ? 5 : 3;
         return mcs == 6 ? 200 : mcs == 8 ? 240 : mcs == 10 ? -1 : 0;
     }
-    return mcs == 8 ? 90 : 0;           /* 20 to 40 MHz: 3 dB and 4 */
+    /* 20 to 40 MHz: 3 dB. With 0.9 it went up at 12 to 15 passes a half burst and came back four times in 30 s, a keyframe and lost
+     * blocks each time (2026-12-25, the air unit at 25 mW); a strong signal has 0.1 to 0.5 */
+    return mcs == 8 ? FPVOS_WIDTH_UP40 : 0;
 }
 #define FPVOS_WIDTH_ENOUGH0    140u      /* 1/100 passes at MCS -1 up to which MCS 0 holds */
 #define FPVOS_WIDTH_DOWN40     160u      /* 1/100 passes at MCS 8 from which on 40 MHz are too much: 2.5 dB are left */
@@ -261,11 +270,13 @@ static inline int fpvos_width_owes(fpvos_width_owed *o, uint64_t now, int linked
  * replies stay. At 40 the time there is for the burst is 1,400 us shorter, and symbol 0, from which we count, comes 89 us sooner in it. */
 static inline int fpvos_width_shift(int mhz) { return mhz == 40 ? 40 - 1400 + 89 : mhz == 20 ? 40 : 0; }
 
+#ifndef FPVOS_RATE_BARE
 /* The setting: "20 MHz" as in mod.json; 0: it is none of them */
 static inline int fpvos_width_parse(const char *v) {
     int mhz = 0;
     while (*v >= '0' && *v <= '9' && mhz < 100) mhz = 10 * mhz + *v++ - '0';
     return fpvos_width_ok(mhz) && (!*v || *v == '\n' || *v == '\r' || !strncmp(v, " MHz", 4)) ? mhz : 0;
 }
+#endif
 
 #endif /* FPVOS_WIDTH_H */

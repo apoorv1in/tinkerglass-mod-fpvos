@@ -60,7 +60,7 @@ static const fpvos_menu_row *find(int tab, const char *name) {
     return NULL;
 }
 
-static void key(fpvos_key k, int times) {
+static void key(fpvos_btn k, int times) {
     while (times--) fpvos_menu_key(&m, &w, k);
 }
 

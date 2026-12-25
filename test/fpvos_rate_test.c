@@ -14,8 +14,12 @@ static struct {
     int      rate, wanted, limit; /* above `limit` a third of the blocks fails */
     int      deaf, silent, moves, held;
     int      honest;  /* the passes at `limit` show that it is the limit; else 3/4 of what the next rate may have */
+    int      plenty;  /* the passes at `limit` show plenty in reserve though the next rate does not hold */
     uint64_t passes;
     unsigned acc;
+    int      wide;    /* in 5 MHz, 0: 1 */
+    int      spots;   /* above `limit` only one block in so many looks (50 ms each) fails, not a third */
+    unsigned looks, seen_at; /* bit i: rate i was on the air */
 } A;
 
 static void begin(fpvos_rate *r, const char *arg, int rate, int limit) {
@@ -32,11 +36,13 @@ static void run(fpvos_rate *r, double seconds, int linked) {
         if (A.when && A.now >= A.when) { A.moves += A.rate != A.wanted; A.rate = A.wanted; A.when = 0u; }
         for (int i = 0; i < 15 && !A.silent; i++) {
             A.n[k_fpvos_rate[A.rate].stat]++;
-            if (A.rate > A.limit && ++A.acc % 3u == 0u) A.bad[k_fpvos_rate[A.rate].stat]++;
+            if (A.rate > A.limit && !A.spots && ++A.acc % 3u == 0u) A.bad[k_fpvos_rate[A.rate].stat]++;
         }
+        A.seen_at |= 1u << A.rate;
+        if (A.spots && A.rate > A.limit && ++A.looks % (unsigned)A.spots == 0u) A.bad[k_fpvos_rate[A.rate].stat]++;
         if (A.held) { fpvos_rate_hold(r, A.now, A.n, A.bad); continue; }
-        if (A.rate >= A.limit && !A.silent) A.passes += (A.honest ? 200u : k_fpvos_reserve[A.rate].up * 3u / 4u) * k_fpvos_reserve[A.rate].pairs2 * 15u / 200u;
-        fpvos_rate_width(r, A.now, r->wide, A.passes);
+        if (A.rate >= A.limit && !A.silent) A.passes += (A.honest ? 200u : k_fpvos_reserve[A.rate].up * (A.plenty ? 1u : 3u) / 4u) * k_fpvos_reserve[A.rate].pairs2 * 15u / 200u * (A.wide ? (unsigned)A.wide : 1u);
+        fpvos_rate_width(r, A.now, A.wide ? (uint32_t)A.wide : r->wide, A.passes);
         const int ask = fpvos_rate_step(r, A.now, A.n, A.bad, linked);
         assert(ask <= r->max);
         if (ask >= 0 && !A.deaf) { A.wanted = ask; A.when = A.now + 100000u; }
@@ -90,6 +96,13 @@ int main(void) {
     begin(&r, "auto", 0, 5); /* MCS 10 is too much though the passes hardly show it: tried again ever more rarely */
     run(&r, 300, 1);
     assert(A.rate == 5 && A.moves >= 7 && A.moves <= 5 + 2 * 14);
+    begin(&r, "auto", 0, 3); /* short disturbances: they say plenty. Once more after 1 s, then 2, 4 and 8, not at once each time */
+    A.plenty = 1;
+    run(&r, 100, 1);
+    assert(A.rate == 3 && A.moves >= 3 + 2 * 8 && A.moves <= 3 + 2 * 16);
+    A.limit = 6; /* over: back within the 8 s, and that is forgotten */
+    run(&r, 14, 1);
+    assert(A.rate == 6 && !r.soon[4]);
     begin(&r, "auto", 0, 5); /* they do: never tried */
     A.honest = 1;
     run(&r, 300, 1);
@@ -102,6 +115,28 @@ int main(void) {
     assert(A.rate == 2);
     run(&r, 30, 1);
     assert(A.rate == 2 && A.moves == 1);
+
+    /* a wide link: up to MCS 8, past MCS 5 both ways */
+    begin(&r, "auto", 2, 5);
+    A.wide = 4;
+    A.honest = 1;
+    run(&r, 10, 1);
+    assert(A.rate == 5 && !(A.seen_at & 1u << 3) && A.moves == 2);
+    assert(fpvos_rate_watch(&r, 1) == 5 && fpvos_rate_lower(&r, 4) == 2);
+    A.limit = 2;
+    run(&r, 2, 1);
+    assert(A.rate == 2 && !(A.seen_at & 1u << 3));
+    r.target = 4;
+    assert(fpvos_rate_fell(&r, 4, A.now) == 1 && r.target == 2); /* the modem, too */
+    /* MCS 8 loses a single block each 0.6 s, too few for a window: down after three, and it is not tried again and again */
+    begin(&r, "auto", 4, 4);
+    A.wide = 4;
+    A.spots = 12;
+    run(&r, 100, 1);
+    assert(A.moves >= 2 && A.moves <= 12);
+    A.limit = 5; /* it holds again: found within its longest wait */
+    run(&r, 34, 1);
+    assert(A.rate == 5);
 
     /* the modem has gone down by itself: we follow, ask no more for the higher rate at once, and try it again later */
     begin(&r, "auto", 6, 6);
@@ -183,6 +218,18 @@ int main(void) {
     assert(!fpvos_gap_over(&g, 18u, 0u) && !fpvos_gap_over(&g, 36u, 7u) && !fpvos_gap_over(&g, 54u, 7u));
     assert(!fpvos_gap_over(&g, 72u, 12u) && !fpvos_gap_over(&g, 90u, 16u) && !fpvos_gap_over(&g, 90u, 16u) && !fpvos_gap_over(&g, 108u, 17u));
     assert(fpvos_gap_over(&g, 126u, 17u) && !fpvos_gap_over(&g, 144u, 17u));
+
+    /* a damaged picture: a keyframe is asked for at once, again until one has come, and not for each picture lost */
+    fpvos_key k = { 0 };
+    assert(!fpvos_key_due(&k, 1000000u) && fpvos_key_whole(&k, 1000000u) == 0u);
+    fpvos_key_broken(&k, 1000000u);
+    assert(fpvos_key_due(&k, 1000000u) && !fpvos_key_due(&k, 1000001u));
+    fpvos_key_broken(&k, 1020000u);
+    assert(!fpvos_key_due(&k, 1149999u) && fpvos_key_due(&k, 1150000u) && fpvos_key_due(&k, 1300000u));
+    assert(!fpvos_key_due(&k, 1450000u) && fpvos_key_due(&k, 1800000u)); /* three in vain: less often */
+    assert(fpvos_key_whole(&k, 1880000u) == 880000u && !fpvos_key_due(&k, 9000000u));
+    fpvos_key_broken(&k, 1890000u); /* it was damaged itself, or the next one is */
+    assert(!fpvos_key_due(&k, 1890000u) && fpvos_key_due(&k, 1950000u));
 
     assert(fpvos_rate_quality(0, 0) == 0 && fpvos_rate_quality(300, 0) == 100 && fpvos_rate_quality(100, 1) == 80);
     assert(fpvos_rate_quality(100, 5) == 55 && fpvos_rate_quality(100, 100) == 1);

@@ -58,7 +58,7 @@ fpvos_view join --assets=DIR --live-tx --seconds=16 --width=auto:20   # as the m
 - Without `--live-tx` nothing is transmitted. The other defaults are what the menu uses, but for the width.
 - `--ant=1` is the default: on the bench antennas 0 and 2 clip the converter. It is what the search for the rhythm from samples listens to; once
   the DSP runs, antennas 0 and 1 are added up. `--no-both` keeps to the one.
-- At 20 and 40 MHz the channel follows the pilots within a burst ("Open items"; not tried on the goggles yet). `--no-follow` keeps the header's.
+- At 20 and 40 MHz the channel follows the pilots within a burst ("Open items"; flown at 20 MHz, not at 40). There is no switch for it.
 - The modem looks for the air unit itself, and again after a loss, once `pair` names it and unless pairing. An air unit switched
   on later is first found from samples, then the modem takes over. `--no-seek` leaves that to the ARM.
 - `--ul-us=3285`, the default, puts most replies on air at about +3307 us. The real start is ~20 us later than the option says,
@@ -165,8 +165,7 @@ of one antenna in 6 slots (`S2_FIQ_WIDE`; word 11 on: filter settings and gain s
 unit's last OSD screen at the end, which has its temperature.
 
 `FPVOS_GAIN_RAMP=MS` turns the receive gain down by 2 dB every MS from 9 s on, to the lowest there is, for 1 s, and prints the
-correction passes a half burst at each step. `FPVOS_FALL_AT=N` sets the modem's limit for its step down in quarters of a pass a
-pair (12 without it, 10 at MCS 10; at most 31). `passes=` in the status line is the last second's average a half burst.
+correction passes a half burst at each step. `passes=` in the status line is the last second's average a half burst.
 
 ## Things to know before changing the receiver
 
@@ -247,8 +246,24 @@ ones' complement (a negative message is 1 lower; `ar8030_ldpc.c` does the same) 
 | 2/3 | 14,355 | 10,395 |
 
 The images are 32 bytes smaller (10 MHz and 40 MHz, 5 MHz) or as before. With as many passes as before the result is the same: simulated within 0.02 dB, 58 recordings at 5 MHz with the same output.
-**`BURST_PASS_US` in `ap_fpvos.c` is still 27**, so a wide half burst gets no more passes yet: a pass has fewer packets but nearly as many memory accesses, which make packets longer on the chip.
-About 20 us is expected; measure it, then set it. If so, 75 passes fit at 20 MHz and 55 at 40, and 5 % of the half bursts are lost at 0.6 dB less at MCS 6 and 0.4 at MCS 8 (20 MHz), 1.3 and 0.8 (40 MHz).
+**`BURST_PASS_US` in `ap_fpvos.c` is 23 now** (27 before), so a wide half burst may take about a sixth more passes. It is an estimate, not a measurement: the old pass took 21.6 us at rate 1/2 and 23.2 at 3/4 on the goggles
+and its check 1; by the packets it has left the new one should take 18 to 19, so 23 keeps the old reserve of about 3. A pass has nearly as many memory accesses as before, which make packets longer on the chip: if `over=` in the `join: wide:` line counts up on a weak signal, it is too low.
+**Measured 2026-12-25** (20 s at 40 MHz, MCS 6 and 8; the `join: wide:` line now has the correction jobs of the last second, their time and passes): a job of two pairs takes 23.9 us and 17.6 for
+each pass, as the bridge sees it. `BURST_PASS_US` is 20 since, `BURST_PAIR_US` stays 12. If so, 75 passes fit at 20 MHz and 55 at 40, and 5 % of the half bursts are lost at 0.6 dB less at MCS 6 and 0.4 at MCS 8 (20 MHz), 1.3 and 0.8 (40 MHz).
+
+**Faster symbols** (2026-12-25, numbers from the simulator; flown twice at 20 MHz without an overrun, not timed there): the decoder already has a vector operation in every packet, but 36 % of the symbol jobs' packets
+were empty, most in loops that took one vector a pass. The wide program's rows now go through the units one vector behind the other (`piped()` in `build_fpvos_burst.py`),
+the header smooths the channel in two passes instead of six, and a pair's tables and columns are fetched in longer passes. All 18 cases bit for bit as before; the 5 MHz image is unchanged.
+
+| packets, 20 and 40 MHz | before | now |
+|---|---|---|
+| a data symbol | 27,161 | 22,149 |
+| the header's last symbol | 62,737 | 42,643 |
+| the same with three tries | 145,775 | 95,323 |
+| a half burst of 16 pairs, 31 passes | 448,863 | 432,703 |
+
+That is about 170,000 of a 40 MHz burst's 1.6 million, which some ten more passes would fit into: `BURST_HALF_US` and `BURST_FOLLOW_US` in `ap_fpvos.c` are as before (`BURST_PASS_US`: above), so the symbols' part is not handed out yet: measure first.
+`--no-follow` is gone with it: the 20/40 MHz program always follows the pilots. Left to do, by size: the header's sums, the pilots' sum, the nodes and the division in `emit_follow()`, `emit_pack`.
 
 ## Open items, in order
 
@@ -395,11 +410,59 @@ About 20 us is expected; measure it, then set it. If so, 75 passes fit at 20 MHz
     - The gain goes up while bursts stay away, by 16 dB at most. Each gap is in the log (`join: gap:`): how long, how far the bursts have moved, how loud it was where they should have been.
     - Tried on the goggles: `FPVOS_GAP=shift:400:9` (bench; the place is 1 ms off, 4 times): back after 72 to 83 ms, one login. Not tried: `blind` and `mute` of the same switch, the encoder's
       new start, a flight. `FPVOS_FADE` does nothing to an air unit close by: it is still received at the lowest gain.
+    **Its second flight: short freezes, then the picture comes back from the top down** (2026-12-25; found and changed on the Mac, not on the goggles yet):
+    - *Why bursts were lost: our mistake.* The header check turned only one of three symbols back by 33.6 degrees (architecture.md, "The header's angle"). Of the recorded 20 MHz bursts it took
+      97 to 100 % with the carrier 200 Hz off or less, none with it 300 to 600 Hz higher. After all 19 gaps in the flight's log the carrier was 297 to 586 Hz higher, never lower. Now all of them
+      are taken from 1,200 Hz below to 1,200 above.
+    - *Why the carrier moves* is likely vibration, not proven: on the ground it drifts with the temperature, in flight it jumps by 1 to 3 kHz from second to second and a half burst takes 17 passes
+      instead of 0.2. It is now followed within a burst. Recordings with a sway of 1,000 Hz, 250 times a second, put on them, 20 MHz: 428 of 7,488 code words wrong before, none now.
+      In the simulator (20 dB, four motors) 1,105 of 2,646 blocks were lost before, none now; with 1,600 Hz 1,777 and 78. Fading alone costs the same as before.
+    - *Why 21 ms became 0.6 to 1 s.* Only a check every 0.5 s asked for a whole picture. Now it is asked for as soon as one is damaged or missing, and again after 0.15 s (`fpvos_key`).
+    - A burst that cannot be read is to come again (`fpvos_again.h`). A safety net, it covers what is known 3.5 ms after the burst's begin, about half in the simulator.
+    - On the goggles first: a still link, no worse than before; `FPVOS_GAP=blind3:20` with and without `FPVOS_NO_AGAIN=1` (does the air unit send again?); `FPVOS_NO_SWAY=1` for one carrier a burst;
+      `longest=` and `over=` for the bridge's own time. Then a flight: `join: gap:` and `join: pictures whole again` lines.
+    **Its third flight: broken blocks, mostly after landing** (2026-12-25, 92e9c24 on the goggles; the change below is not on the goggles yet):
+    - No burst was lost and no gap came; a damaged picture was whole again after 67 to 186 ms. The 100 of them in 104 s were single blocks that failed.
+    - *In the air* 23 of 12,132 blocks failed (0.19 %, 0.12 % in the flight before). *On the ground* 332 of 22,358: the signal was some 25 dB weaker than in earlier sessions, and the link went up a rate and
+      back down again and again, 51 of 78 steps up taken back within 3 s, most with a broken picture. The passes at the lower rate said "plenty", which skipped the wait after a failure.
+      Now a rate that fails within 0.8 s of the step up has to wait 1, 2, 4, then 8 s. With that session's losses in a closed loop: 212 broken pictures in 100 s before, 116 now.
+    - *Resent blocks were thrown away: our mistake.* The air unit does send again when the reply is spoilt: 161 spoilt replies, some 240 packets that came twice, next to none in seconds
+      without a failed block. But a damaged packet counted as received, so its good copy was dropped, and one with an unreadable header came after the stream had gone on (`late=`, 22).
+      Now what follows waits for it (`fpvos_order.h`). On the goggles look at `mended=` against `bad=`: how many it saves is not known. Replies are spoilt only for what is known 3.5 ms after
+      the burst's begin, so mostly for first halves; whether a later reply can ask for an earlier block (Open8030 speaks of request ids) is open.
+    - Not the carrier tracking: recordings with noise added fail alike with the build before it (1,286 and 1,324 of 7,488 code words at 14 dB, 0 and 2 at 18).
+    **Its fourth flight: clean on the ground, still broken blocks in the air** (2026-12-25, fc2b17d; the changes below are not on the goggles yet):
+    - *On the ground* 2 of 16,306 blocks failed and no picture was broken (135 in 100 s before). *In the air* 87 of 25,312 failed (0.34 %), 32 pictures in 71 s, 25 of them in 26 s far away.
+    - *The rate was tried again and again:* 45 changes in 71 s, and next to every step up to MCS 8 or 5 cost a picture. The passes cannot tell whether the next rate holds: at MCS 6 they are 16 to 21
+      a half burst either way, and the limit is 27. That is not the end of the time either (there is room for some 57): the failures are short disturbances, so more passes would help little.
+      So the memory of failures decides now (architecture.md, "On a wide link"). In a closed loop with that flight's losses, broken pictures in 100 s: where MCS 8 nearly holds 77 before, 38 now;
+      far away 91 and 33; after landing as in the third flight 116 and 48; strong signal 8 and 8. It costs 0.1 to 1.4 Mbit/s with a weak signal, nothing with a strong one. The loop has losses that do not depend on
+      each other, real ones come in groups.
+    - *Resending mended 7 of 87.* 49 replies were spoilt and 120 packets came twice, so the copies do come, but too late or of the wrong burst; which of the two is not known.
+      `join: blocks (number/half):` tells now: `#45 hurt`, then `#45 copy of hurt +6` (too late, the wait is 5 blocks) or only copies of good ones (the reply spoilt is another burst's).
+    **Its fifth flight: better, and why resending did so little** (2026-12-25, the calmer rates and the faster DSP programs):
+    - 24,884 half bursts in the air in 70 s, 102 failed, and 31 (by the notes) to 58 (by the count of replies) whole bursts were not found; no overrun. 32 broken pictures. More than half of them came in 13 s with the weakest signal of all flights
+      (gain -12, down to MCS -1). In the rest of the air time about 9 in 57 s, 16 in 100 s; the flight before had 45.
+    - *The air unit does not repeat the burst whose reply is missing*, but the second half of the one before and that one's first half: all 40 bursts that were copies only.
+      Single first halves came back 6 times of 7, single second halves 2 times of 8. Now the reply to the next burst is spoilt for a second half (`fpvos_again.h`), both for a whole burst.
+      In the host test, with an air unit that does as recorded, every damaged half comes back. In the log look for `lost` without a gap in the numbers after it.
+    **Its sixth flight: 2 broken pictures in 50 s in the air** (2026-12-25, with that change), 4 in 100 s against 46, though the signal was weaker (gain down to -8) and more half bursts failed
+    (128 of 17,801, 0.7 %). Of 95 lost blocks that could be followed 88 came again, of 10 single second halves 7; 10 of 12 damaged ones got a good copy, most after 3 blocks.
+    **At 40 MHz nothing came again: fixed** (2026-12-25, bench, not flown). `FPVOS_HURT=0|1|2` (bench) has the bridge count the first, the second or both halves of every 61st burst as
+    unreadable, though they were read, and count whether their packet comes again within 10 blocks (`join: bench: made unreadable and come again`). At 20 MHz: 38 of 38 first halves and
+    31 of 31 second halves, 3 blocks later, no broken picture. At 40 MHz: 0 of 34 and 0 of 47, 13 and 17 decoder errors in 25 s. The reply was spoilt at 20 MHz's time, 1.3 ms after its
+    header had gone. With the window moved by the reply's time: 36 of 36 and 43 of 43, no decoder error.
+    **Changes of width after that:** 48 changes between 20 and 40 MHz in two runs (the setting switched every 2 to 3 s; `FPVOS_AIR=1` has a bench run follow the settings' width and
+    power), no block lost at any, no decoder error. Before, about 6 of 96 lost a burst. The step up to 40 MHz now wants 0.5 passes a pair at most (`FPVOS_WIDTH_UP40`), not 0.9.
+    **Full power is not the cause of the many passes in flight.** Bench, air unit at 23.4 dBm (`FPVOS_AIR=1`, settings 200 mW and low power off; set back to 25 mW and on after): 20 MHz,
+    1.3 to 1.8 passes a half burst, no failure in 24 s. In the flight of the same day it was 16 to 23 at MCS 6 and 8, far and near, and 0 at low power on the ground with a stronger signal:
+    so neither the air unit's transmitter at full power nor our receiver's level. What is left differs between flight and bench: the motors running and the craft moving. Not tested.
+    On the ground none of 6,045 failed. No overrun. The rate still changed 44 times in 50 s.
     **The channel follows the pilots within a burst** (2026-12-25, 20 and 40 MHz; simulator, recordings and the DSP's simulator, not on the goggles yet). Half bursts
     lost at 20 MHz, MCS 8 with reflections 5 dB below the direct path, 35 dB, first / second half: at 20 m/s 73 / 83 % without, none with it; at 40 m/s 84 / 84 and 0 / 7 %. At 40 MHz, 20 m/s: 49 / 87 and 0 / 1 %.
     At the noise limit (8.5 dB) both lose about 3 %. Of the recording at 20 MHz whose signal changed within bursts 138 of 1,856 code words were wrong, now 6; the other
-    recordings stay the same within the noise. `test/ar8030_burst_fade.c` is the tool. The 20/40 MHz program has 480 bytes left in SHARERAM.
-    To do: `join --width=20 --mcs=8`, then `--width=40`, with and without `--no-follow` on the goggles, failed half bursts, passes and overruns against each other; then in flight.
+    recordings stay the same within the noise. `test/ar8030_burst_fade.c` is the tool. The 20/40 MHz program has 2,464 bytes left in SHARERAM.
+    To do: `join --width=20 --mcs=8`, then `--width=40` on the goggles, failed half bursts, passes and overruns (against the build before it, as the switch is gone); then in flight.
     Open: a signal that is weak because of distance, not of our gain. To look at there: hunting between two rates, and the longest DSP job.
 
 ## Bench rules

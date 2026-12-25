@@ -581,7 +581,7 @@ static int shown_tab(fpvos_menu *m, const fpvos_menu_world *w, int *index, int t
     return tabs[0];
 }
 
-void fpvos_menu_key(fpvos_menu *m, const fpvos_menu_world *w, fpvos_key key) {
+void fpvos_menu_key(fpvos_menu *m, const fpvos_menu_world *w, fpvos_btn key) {
     if (m->stage == FPVOS_MENU_CLOSED) {
         if (key == FPVOS_KEY_OK && !w->armed) m->stage = FPVOS_MENU_PICK;
         return;

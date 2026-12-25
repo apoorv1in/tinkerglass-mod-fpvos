@@ -21,7 +21,7 @@
 #define FPVOS_MENU_ACTS    24
 #define FPVOS_MENU_UNSET   INT32_MIN
 
-typedef enum { FPVOS_KEY_UP, FPVOS_KEY_DOWN, FPVOS_KEY_LEFT, FPVOS_KEY_RIGHT, FPVOS_KEY_OK, FPVOS_KEY_BACK } fpvos_key;
+typedef enum { FPVOS_KEY_UP, FPVOS_KEY_DOWN, FPVOS_KEY_LEFT, FPVOS_KEY_RIGHT, FPVOS_KEY_OK, FPVOS_KEY_BACK } fpvos_btn;
 typedef enum { FPVOS_MENU_CLOSED, FPVOS_MENU_PICK, FPVOS_MENU_BROWSE, FPVOS_MENU_EDIT } fpvos_menu_stage;
 typedef enum { FPVOS_TAB_HUD, FPVOS_TAB_DISPLAY, FPVOS_TAB_VIDEO, FPVOS_TAB_RADIO, FPVOS_TAB_INFO } fpvos_menu_tab;
 
@@ -89,7 +89,7 @@ int  fpvos_menu_tabs(const fpvos_menu *m, const fpvos_menu_world *w, int side, i
 int  fpvos_menu_rows(const fpvos_menu *m, const fpvos_menu_world *w, int tab, fpvos_menu_row out[FPVOS_MENU_ROWS]);
 void fpvos_menu_list(const fpvos_menu *m, const fpvos_menu_world *w, int id, fpvos_menu_choices *out);
 const char *fpvos_menu_tab_name(int tab);
-void fpvos_menu_key(fpvos_menu *m, const fpvos_menu_world *w, fpvos_key key);
+void fpvos_menu_key(fpvos_menu *m, const fpvos_menu_world *w, fpvos_btn key);
 /* About once a second: closes on arming, and brings a newly linked air unit to the kept values. */
 void fpvos_menu_tick(fpvos_menu *m, const fpvos_menu_world *w);
 /* 1 and the next thing to do, or 0 */
