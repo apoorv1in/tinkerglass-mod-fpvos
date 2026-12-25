@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #define _DEFAULT_SOURCE
+#include <fcntl.h>
+#include <linux/input.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stddef.h>
@@ -20,9 +23,12 @@
 #include "ar8030_burst.h"
 #include "ar8030_tx.h"
 #include "fpvos_ground.h"
+#include "fpvos_hud.h"
 #include "fpvos_latency.h"
 #include "fpvos_link.h"
+#include "fpvos_menu.h"
 #include "fpvos_air.h"
+#include "fpvos_channels.h"
 #include "fpvos_reply_loop.h"
 #include "fpvos_rate.h"
 #include "fpvos_reply.h"
@@ -37,6 +43,7 @@
 #include "open8030_dev.h"
 #include "open8030_mac.h"
 #include "s2_loader.h"
+#include "tg_contract.h"
 #include "tg_fpvos_contract.h"
 #include "video_out.h"
 
@@ -69,6 +76,8 @@
 #define JOIN_LOCK_TRIES     25      /* 5 s */
 #define JOIN_LOCK_TRIES_SESSION 150 /* 30 s, then the radio is loaded anew: some starts hear nothing */
 #define JOIN_LEVEL_US       5000000u /* the status is on flash: new signal bars at most this often */
+#define JOIN_MENU_IDLE_US  10000000u /* the HUD's menu closes by itself */
+#define JOIN_HUD_FRAME_US    200000u /* the HUD is drawn at most this often */
 #define JOIN_EPOCH_FRAMES   S2_DUPLEX_MAX_FRAMES
 #define JOIN_ANCHOR_LEAD_US 30000.0
 #define JOIN_SAY_US         10000u  /* an order that is not taken by then is sent again */
@@ -96,6 +105,9 @@ typedef struct {
     uint32_t         auq_most;      /* under au_mu: pictures waiting for the decoder at most, since the last status line */
     uint32_t         rxq_most;      /* under q_mu: the same of slots (1 ms each) waiting for the receiver */
     int free_panel;                 /* --free-panel: with --video, do not lock the panel to the camera */
+    ar8030_picture_mode video_set;  /* a session: the resolution setting it started with */
+    int move_step, move_ch;         /* a session: seconds into a move of the air unit (0: none), and to which channel */
+    const char *data_dir;           /* --assets=: the last channel is kept there */
     ar8030_picture_mode mode;       /* --video: the one to ask for; width 0: take what comes, as 1920x1080 */
     ar8030_picture_mode mode_seen;  /* under au_mu: of the last picture */
     int              gain_req;   /* under a_mu: send gain_down */
@@ -200,6 +212,14 @@ typedef struct {
     int              session;       /* --session: run by fpvos_session.c, which wants to know why it ended */
     int              end;           /* FPVOS_END_* */
     uint8_t          channel;
+    pthread_mutex_t  menu_mu;       /* the HUD's menu */
+    fpvos_menu       menu;
+    fpvos_menu_act   menu_act;      /* taken from it, not yet done */
+    int              menu_have, menu_linked;
+    ar8030_air_report menu_air;     /* under menu_mu: as of the last second */
+    fpvos_hud_data   hud_data;      /* under menu_mu: what the HUD shows, as of the last second */
+    fpvos_hud       *hud;
+    int              hud_done;      /* __atomic */
     int              level;         /* signal bars in the status, and since when */
     uint64_t         level_us;
 } join_ctx;
@@ -247,7 +267,12 @@ static void jp_report(void) {
            g_jp_gap_hist[6], g_jp_gap_hist[7]);
 }
 
-static void join_on_osd(const ar8030_osd_screen *s, void *ctx) { fpvos_osd_link_screen(&((join_ctx *)ctx)->osd, s); }
+/* DJI's UI draws it. Turned off in the HUD's menu, it gets an empty screen instead. */
+static void join_on_osd(const ar8030_osd_screen *s, void *ctx) {
+    static const ar8030_osd_screen empty;
+    join_ctx *c = (join_ctx *)ctx;
+    fpvos_osd_link_screen(&c->osd, __atomic_load_n(&c->menu.want[FPVOS_SET_OSD], __ATOMIC_RELAXED) ? s : &empty);
+}
 
 /* ---- RX: USB thread enqueues FIQ1 slots, decode thread feeds fpvos_rx ---- */
 static void join_on_au(const uint8_t *annexb, size_t len, int is_keyframe, void *ctx) {
@@ -658,11 +683,73 @@ static void join_width_setting(join_ctx *c) {
     fpvos_width_most(&c->widths, most);
 }
 
+static void join_move(join_ctx *c, int to, int linked);
+static void join_modes(const ar8030_air_report *a);
+
+/* Once a second in a session: a resolution chosen since it started, and a channel to move the air unit to (run/fpvos/move,
+ * from the channel list). Only a linked air unit can be told. */
+static void join_menu(join_ctx *c, int linked) {
+    const ar8030_picture_mode want = fpvos_setting_video();
+    if (c->live_tx && !c->move_step && memcmp(&want, &c->video_set, sizeof want)) {
+        printf("join: another resolution is set\n");
+        c->end = FPVOS_END_SETTING;
+        g_stop = 1;
+        return;
+    }
+    if (c->move_step) {
+        c->move_step++;
+        if (c->move_step == 2) {
+            pthread_mutex_lock(&c->s_mu);
+            fpvos_link_ask_move(&c->link);
+            pthread_mutex_unlock(&c->s_mu);
+        } else if (c->move_step >= 3) {
+            char path[320];             /* the next receiver listens there */
+            snprintf(path, sizeof path, "%s/" TG_FPVOS_CONF_FILE, c->data_dir);
+            FILE *f = fopen(path, "we");
+            if (f) {
+                (void)fprintf(f, "channel=%d\n", c->move_ch);
+                (void)fclose(f);
+            }
+            c->end = FPVOS_END_MOVED;
+            g_stop = 1;
+        }
+        return;
+    }
+    char path[320], line[32] = "";
+    if (fpvos_run_file(path, sizeof path, TG_FPVOS_MOVE_FILE) != 0) return;
+    FILE *f = fopen(path, "re");
+    if (!f) return;
+    if (!fgets(line, sizeof line, f)) line[0] = 0;
+    fclose(f);
+    (void)unlink(path);
+    join_move(c, atoi(line), linked);
+}
+
+/* Tells the air unit to go to channel `to`: the list now, the move a second later (join_menu) */
+static void join_move(join_ctx *c, int to, int linked) {
+    const int row = fpvos_ch_row(to);
+    if (!linked || !c->live_tx || row < 0 || FPVOS_CH[row].index == c->channel) {
+        printf("join: move: not done (no link, no transmit, or no such channel)\n");
+        return;
+    }
+    printf("join: move: telling the air unit to go to CH %d, %d MHz\n", FPVOS_CH[row].index, FPVOS_CH[row].mhz);
+    pthread_mutex_lock(&c->s_mu);
+    fpvos_link_ask_list(&c->link, (uint32_t)FPVOS_CH[row].mhz * 1000u);
+    pthread_mutex_unlock(&c->s_mu);
+    c->move_step = 1;
+    c->move_ch = FPVOS_CH[row].index;
+}
+
 /* Once a second in a session: the air unit's power by the settings, and a message when it goes to low power or leaves it */
 static void join_air(join_ctx *c, int linked, uint64_t now) {
-    const fpvos_air_want want = fpvos_setting_air();
+    fpvos_air_want want = fpvos_setting_air();
+    pthread_mutex_lock(&c->menu_mu); /* chosen in the HUD: tinkerglass's setting no longer holds */
+    if (c->menu.want[FPVOS_SET_PWR] != FPVOS_MENU_UNSET) want.power = 0;
+    if (c->menu.want[FPVOS_SET_STANDBY] != FPVOS_MENU_UNSET) want.low_power = -1;
+    pthread_mutex_unlock(&c->menu_mu);
     pthread_mutex_lock(&c->rx_mu);
     const ar8030_air_report r = fpvos_rx_osd(c->rx)->air;
+    join_modes(&r);
     pthread_mutex_unlock(&c->rx_mu);
     int say, value;
     char text[64];
@@ -677,6 +764,197 @@ static void join_air(join_ctx *c, int linked, uint64_t now) {
     if (ask & FPVOS_AIR_ASK_LOW) printf("join: air unit: asking for low power while disarmed: %s\n", want.low_power ? "on" : "off");
     if (fpvos_air_text(say, value, text, sizeof text))
         printf("join: \"%s\"%s\n", text, fpvos_osd_link_say(&c->osd, say, value) ? "" : " (the goggles' UI does not listen)");
+}
+
+/* What the HUD's menu goes by. menu_mu is held. */
+static fpvos_menu_world join_world(join_ctx *c) {
+    static uint8_t ch[FPVOS_NCH];
+    static uint16_t mhz[FPVOS_NCH];
+    for (int i = 0; i < FPVOS_NCH; i++) ch[i] = (uint8_t)FPVOS_CH[i].index, mhz[i] = (uint16_t)FPVOS_CH[i].mhz;
+    const ar8030_air_report *a = &c->menu_air;
+    const fpvos_menu_world w = {
+        .linked = c->menu_linked, .can_send = c->live_tx, .binding = c->pairing && !c->menu_linked,
+        .armed = c->menu_linked && a->low_setting == 1 && a->low_power == 0, /* full power with low-until-armed set */
+        .channel = c->channel, .channels = ch, .mhz = mhz, .channel_count = FPVOS_NCH, .air = a,
+    };
+    return w;
+}
+
+static void join_menu_load(join_ctx *c) {
+    char path[320], text[1024];
+    fpvos_menu_init(&c->menu);
+    c->menu_air.temp_c = AR8030_NO_TEMP;
+    c->menu_air.low_power = c->menu_air.low_setting = -1;
+    c->hud_data = (fpvos_hud_data){ .link_pct = -1, .kbps = -1, .latency_ms = -1, .fps = -1, .air_temp_c = AR8030_NO_TEMP,
+                                    .air_mw = -1, .channel = c->channel, .width_mhz = 5 };
+    if (!c->session) return;
+    fpvos_setting_hud(c->data_dir);
+    snprintf(path, sizeof path, "%s/hud.conf", c->data_dir);
+    FILE *f = fopen(path, "re");
+    if (!f) return;
+    text[fread(text, 1u, sizeof text - 1u, f)] = 0;
+    fclose(f);
+    fpvos_menu_load(&c->menu, text);
+}
+
+static void join_menu_save(join_ctx *c) {
+    char path[320], tmp[336], text[1024];
+    const int n = fpvos_menu_save(&c->menu, text, sizeof text);
+    if (n < 0 || !c->session) return;
+    snprintf(path, sizeof path, "%s/hud.conf", c->data_dir);
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    FILE *f = fopen(tmp, "we");
+    if (!f) return;
+    const int ok = fwrite(text, 1u, (size_t)n, f) == (size_t)n;
+    if (fclose(f) != 0 || !ok || rename(tmp, path) != 0) printf("join: menu: the settings were not saved\n");
+}
+
+/* Every 50 ms: does the next thing the menu asks for. A command waits until the one before it has been said. */
+static void join_menu_act(join_ctx *c) {
+    pthread_mutex_lock(&c->menu_mu);
+    if (!c->menu_have) c->menu_have = fpvos_menu_take(&c->menu, &c->menu_act);
+    if (c->menu_have) {
+        const fpvos_menu_act *a = &c->menu_act;
+        int done = 1;
+        switch (a->type) {
+        case FPVOS_ACT_SAVE: join_menu_save(c); break;
+        case FPVOS_ACT_BIND:
+            if (c->session && c->live_tx) c->end = FPVOS_END_BIND, g_stop = 1;
+            break;
+        case FPVOS_ACT_MOVE:
+            if (!c->move_step) join_move(c, a->channel, c->menu_linked);
+            break;
+        case FPVOS_ACT_SEND:
+            /* a video mode takes the decoder anew: join_menu() sees the kept one and starts again, which asks for it */
+            if (a->cmd == AR8030_CMD_VIDEO_MODE || !c->menu_linked || !c->live_tx) break;
+            pthread_mutex_lock(&c->s_mu);
+            if (c->link.set_left) done = 0;
+            else fpvos_link_ask_set(&c->link, a->cmd, a->data, a->len);
+            pthread_mutex_unlock(&c->s_mu);
+            break;
+        default: break;
+        }
+        if (done) c->menu_have = 0;
+    }
+    pthread_mutex_unlock(&c->menu_mu);
+}
+
+/* Once a second */
+static void join_menu_tick(join_ctx *c, int linked) {
+    pthread_mutex_lock(&c->rx_mu);
+    const ar8030_air_report r = fpvos_rx_osd(c->rx)->air;
+    pthread_mutex_unlock(&c->rx_mu);
+    pthread_mutex_lock(&c->menu_mu);
+    c->menu_air = r;
+    c->menu_linked = linked;
+    c->menu.width_default = fpvos_setting_width();
+    const fpvos_menu_world w = join_world(c);
+    fpvos_menu_tick(&c->menu, &w);
+    pthread_mutex_unlock(&c->menu_mu);
+}
+
+/* Once a second: the HUD's numbers. `shown` counts the pictures shown; kbps and quality are the link's. */
+static void join_hud_values(join_ctx *c, int linked, int kbps, int quality, int fps) {
+    pthread_mutex_lock(&c->au_mu);
+    const float ms = c->lat.last.n ? fpvos_lat_ms(&c->lat.last, FPVOS_LAT_SUM, 50u) : -1.0f;
+    pthread_mutex_unlock(&c->au_mu);
+    fpvos_hud_data d = { .link_pct = -1, .kbps = -1, .latency_ms = -1, .fps = -1, .air_temp_c = AR8030_NO_TEMP, .air_mw = -1,
+                         .channel = c->channel, .mhz = (int)(open8030_channel_freq_khz(c->channel) / 1000u),
+                         .width_mhz = c->width ? c->widths.at[c->widths.step] : 5 };
+    pthread_mutex_lock(&c->menu_mu);
+    if (linked) {
+        d.link_pct = quality, d.kbps = kbps, d.fps = fps, d.latency_ms = (int)(ms + 0.5f);
+        d.air_temp_c = c->menu_air.temp_c;
+        if (c->menu_air.power) d.air_mw = c->menu_air.power == 26 ? 25 : c->menu_air.power;
+    }
+    c->hud_data = d;
+    pthread_mutex_unlock(&c->menu_mu);
+}
+
+/* The HUD and its menu: reads the buttons, and draws the layer over the video when something changed, five times a second
+ * at most. While DJI's own menu or a popup has the buttons it leaves them alone. */
+static void *join_hud_worker(void *ctx) {
+    join_ctx *c = (join_ctx *)ctx;
+    static const char *const dev[2] = { "/dev/input/" TG_KEY_OK_DEV, "/dev/input/" TG_KEY_UP_DEV };
+    struct pollfd fd[2];
+    for (int i = 0; i < 2; i++) fd[i] = (struct pollfd){ .fd = open(dev[i], O_RDONLY | O_NONBLOCK | O_CLOEXEC), .events = POLLIN };
+    if (fd[0].fd < 0 || fd[1].fd < 0) printf("join: hud: the buttons cannot be read: no menu\n");
+    const int keys_ok = fd[0].fd >= 0 && fd[1].fd >= 0;
+    char busy[320];
+    snprintf(busy, sizeof busy, "%s/%s", fpvos_run_root(), TG_FILE_UI_BUSY);
+    const size_t bytes = (size_t)FPVOS_HUD_W * FPVOS_HUD_H * 4u;
+    uint32_t *px = malloc(bytes);
+    /* what the last picture was drawn from; compared as bytes */
+    static struct { fpvos_menu menu; fpvos_hud_data data; ar8030_air_report air; int linked, can_send, binding, armed, channel; } was, is;
+    memset(&was, 0, sizeof was);
+    int drawn = 0;
+    uint64_t drawn_at = 0u, key_at = 0u;
+    while (px && !__atomic_load_n(&c->hud_done, __ATOMIC_ACQUIRE)) {
+        if (poll(fd, 2, 100) < 0) usleep(100000);
+        const int ui_busy = access(busy, F_OK) == 0;
+        const uint64_t now = join_now_us();
+        pthread_mutex_lock(&c->menu_mu);
+        const fpvos_menu_world w = join_world(c);
+        for (int i = 0; i < 2; i++) {
+            struct input_event e;
+            while (fd[i].fd >= 0 && read(fd[i].fd, &e, sizeof e) == (ssize_t)sizeof e) {
+                if (ui_busy || !keys_ok || e.type != EV_KEY || (e.value != 1 && e.value != 2)) continue;
+                const int k = e.code == TG_KEY_UP_CODE ? FPVOS_KEY_UP : e.code == TG_KEY_DOWN_CODE ? FPVOS_KEY_DOWN
+                            : e.code == TG_KEY_LEFT_CODE ? FPVOS_KEY_LEFT : e.code == TG_KEY_RIGHT_CODE ? FPVOS_KEY_RIGHT
+                            : e.code == TG_KEY_OK_CODE && e.value == 1 ? FPVOS_KEY_OK
+                            : e.code == TG_KEY_BACK_CODE && e.value == 1 ? FPVOS_KEY_BACK : -1;
+                if (k < 0) continue;
+                fpvos_menu_key(&c->menu, &w, k);
+                key_at = now;
+            }
+        }
+        if (c->menu.stage != FPVOS_MENU_CLOSED && now - key_at >= JOIN_MENU_IDLE_US) c->menu.stage = FPVOS_MENU_CLOSED;
+        memset(&is, 0, sizeof is);
+        memcpy(&is.menu, &c->menu, sizeof is.menu);
+        memcpy(&is.data, &c->hud_data, sizeof is.data);
+        memcpy(&is.air, &c->menu_air, sizeof is.air);
+        is.linked = w.linked, is.can_send = w.can_send, is.binding = w.binding, is.armed = w.armed, is.channel = w.channel;
+        pthread_mutex_unlock(&c->menu_mu);
+        const int open = is.menu.stage != FPVOS_MENU_CLOSED;
+        fpvos_video_claim_keys(c->vout, ui_busy || !keys_ok ? FPVOS_KEYS_NONE : open ? FPVOS_KEYS_MENU : FPVOS_KEYS_OK);
+        if (drawn && now - drawn_at < JOIN_HUD_FRAME_US) continue;
+        if (drawn && !memcmp(&is, &was, sizeof is)) continue;
+        memcpy(&was, &is, sizeof was);
+        fpvos_menu_world shows = w; /* with our copy of the report, not the one the control thread writes */
+        shows.air = &is.air;
+        const int theme = (int)is.menu.want[FPVOS_SET_THEME];
+        if (is.menu.want[FPVOS_SET_HUD]) fpvos_hud_draw(c->hud, px, &is.data, theme);
+        else memset(px, 0, bytes);
+        fpvos_hud_menu(c->hud, px, &is.menu, &shows, theme);
+        if (fpvos_video_overlay_show(c->vout, px) != 0 && !drawn) {
+            printf("join: hud: the screen layer takes no picture\n");
+            break;
+        }
+        drawn = 1;
+        drawn_at = now;
+    }
+    fpvos_video_claim_keys(c->vout, FPVOS_KEYS_NONE);
+    free(px);
+    for (int i = 0; i < 2; i++)
+        if (fd[i].fd >= 0) close(fd[i].fd);
+    return NULL;
+}
+
+/* A session's HUD, if its fonts and the screen layer are there. Returns 1 when its thread runs. */
+static int join_hud_start(join_ctx *c, pthread_t *thr) {
+    char dir[384];
+    const char *off = getenv("FPVOS_HUD");
+    /* the N3 only, so far */
+    if (!TG_S2DSP_BOARD_N3 || !c->session || !c->vout || (off && !strcmp(off, "0"))) return 0;
+    if (fpvos_asset_dir("hud_small.tgf", dir, sizeof dir) != 0 || !(c->hud = fpvos_hud_open(dir))) {
+        printf("join: hud: no fonts: no HUD\n");
+        return 0;
+    }
+    if (fpvos_video_overlay_open(c->vout) != 0) {
+        printf("join: hud: no screen layer: no HUD\n");
+        return 0;
+    }
+    return pthread_create(thr, NULL, join_hud_worker, c) == 0;
 }
 
 /* Once a second. Too many of its blocks failed: have the DSP send samples again and record them, once a run. They are
@@ -1038,6 +1316,9 @@ static int join_pull_cb(void *ctx, s2_duplex_pkt *pk) {
     return join_order_cb(c, pk);
 }
 
+/* The highest --tx-gain= this board accepts */
+#define JOIN_TX_GAIN_MAX (TG_S2DSP_BOARD_N3 ? TG_S2DSP_TX_SAFE_GAIN_MAX : AR8030_S2_TX_GAIN_SAFE_MAX)
+
 /* Predicted on-air reply start (linear ticks, Q8 frac) for the TDD cycle nearest `near_lin`
  * (dir = 0) or the first one at/after it (dir = 1). Caller holds rx_mu. */
 static int join_predict(const join_ctx *c, uint32_t near_lin, int dir, uint32_t *tx, uint32_t *frac) {
@@ -1078,7 +1359,7 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
             unsigned long g = strtoul(a + 10, NULL, 0);
             if (g > 0xffu || !ar8030_s2_tx_gain_is_safe((uint8_t)g)) {
                 fprintf(stderr, "join: unsafe --tx-gain=0x%lx rejected (allowed 0x%02x..0x%02x)\n",
-                        g, AR8030_S2_TX_GAIN_SAFE_MIN, AR8030_S2_TX_GAIN_SAFE_MAX);
+                        g, AR8030_S2_TX_GAIN_SAFE_MIN, JOIN_TX_GAIN_MAX);
                 *ok = 0;
             } else {
                 *gain = (uint8_t)g;
@@ -1143,6 +1424,7 @@ typedef struct {
     uint64_t           last_coded[2]; /* blocks, failed blocks */
     uint64_t           last_lk;
     uint64_t           last_osd, osd_bytes, osd_blocks, osd_bad; /* at the last values for DJI's OSD */
+    uint32_t           hud_pictures;                               /* pictures shown then */
     ar8030_picture_mode mode_told;    /* what the log says last */
     uint64_t           mode_t;        /* last request for another, and how many */
     uint32_t           mode_asks;
@@ -1160,6 +1442,12 @@ static void join_mode(join_ctx *c, join_ctl *k, uint64_t now) {
     if (!is.width) return;
     if (memcmp(&is, &k->mode_told, sizeof is) != 0) printf("join: video: %ux%u at %u\n", is.width, is.height, is.fps);
     k->mode_told = is;
+    if (c->session && (is.width != c->mode.width || is.height != c->mode.height) && k->mode_asks >= MODE_ASKS && now - k->mode_t >= MODE_EVERY_US) {
+        printf("join: video: the air unit does not have it\n"); /* nothing would be shown: start again without */
+        c->end = FPVOS_END_NO_MODE;
+        g_stop = 1;
+        return;
+    }
     if ((is.width == c->mode.width && is.height == c->mode.height) || k->mode_asks >= MODE_ASKS || (k->mode_asks && now - k->mode_t < MODE_EVERY_US)) return;
     k->mode_t = now;
     k->mode_asks++;
@@ -1197,6 +1485,14 @@ static void join_air_text(const ar8030_air_report *a, char *out, size_t cap) {
              a->encoder < 0 ? "?" : a->paused ? "paused" : a->encoder ? "video" : "stopped", a->no_picture, a->not_sent, (unsigned long long)a->count);
 }
 
+/* what the air unit says it can do, once and on a change: the menu may offer only that */
+static void join_modes(const ar8030_air_report *a) {
+    static char seen[sizeof a->modes];
+    if (!a->modes[0] || !strcmp(seen, a->modes)) return;
+    memcpy(seen, a->modes, sizeof seen);
+    printf("[join] the air unit's video modes: %s\n", seen);
+}
+
 static void join_status(join_ctx *c, const char *tone, const char *detail, const char *shortv, int level) {
     char name[48];
     snprintf(name, sizeof name, "CH %u  \xc2\xb7  %u MHz", c->channel, open8030_channel_freq_khz(c->channel) / 1000u);
@@ -1230,6 +1526,7 @@ static void *join_ctl_worker(void *arg) {
     while (!k->stop && !g_stop) {
         usleep(50000);
         uint64_t now = join_now_us();
+        if (c->session) join_menu_act(c);
         if (c->ring_path && c->ring_on) {
             char stop[512];
             snprintf(stop, sizeof stop, "%s.stop", c->ring_path);
@@ -1510,6 +1807,12 @@ static void *join_ctl_worker(void *arg) {
                 fpvos_session_log_cap();
                 join_width_setting(c);
                 join_air(c, !login && !unpaired, now);
+                join_menu(c, !login && !unpaired);
+                join_menu_tick(c, !login && !unpaired);
+                uint32_t pictures = 0u;
+                if (c->vout) fpvos_video_stats(c->vout, NULL, &pictures, NULL, NULL);
+                join_hud_values(c, !login && !unpaired, kbps, quality, (int)((double)(pictures - k->hud_pictures) / secs + 0.5));
+                k->hud_pictures = pictures;
             }
             uint32_t shown = 0u, verr = 0u;
             if (c->vout) fpvos_video_stats(c->vout, NULL, &shown, NULL, &verr);
@@ -1693,6 +1996,13 @@ int cmd_join(int argc, char **argv) {
     c->secs = secs;
     c->live_tx = live;
     c->session = argc > 2 && !strcmp(argv[2], "--session");
+    c->data_dir = assets;
+    if (c->session) {
+        char path[320];
+        join_menu_load(c);
+        c->video_set = fpvos_setting_video();
+        if (fpvos_run_file(path, sizeof path, TG_FPVOS_MOVE_FILE) == 0) (void)unlink(path); /* meant for an earlier one */
+    }
     c->channel = ch;
     c->end = FPVOS_END_STOPPED;
     c->dump_path = getenv("FPVOS_JOIN_DUMP");
@@ -1751,8 +2061,8 @@ int cmd_join(int argc, char **argv) {
         fprintf(stderr, "usage: fpvos_view join --assets=DIR [--live-tx] [--bind] [--channel=N] [--seconds=N]\n"
                         "         [--mcs=-1|0|3|5|6|8|10|auto[:MAX]] [--width=5|10|20|40|auto:MAX] [--video=1280x720@90 [--free-panel]]\n"
                         "         [--ant=0|1|auto] [--no-both|--quad] [--no-seek] [--no-follow] [--no-rx-mute] [--rx-off]\n"
-                        "         [--tx-gain=0x00..0x15] [--fem2=TX:RX] [--ul-us=US] [--latency=TICKS] [--carrier-hz=HZ] [--slots=A,B]\n"
-                        "         [--free-run]\n");
+                        "         [--tx-gain=0x00..0x%02x] [--fem2=TX:RX] [--ul-us=US] [--latency=TICKS] [--carrier-hz=HZ] [--slots=A,B]\n"
+                        "         [--free-run]\n", JOIN_TX_GAIN_MAX);
         free(c);
         return 2;
     }
@@ -1782,6 +2092,7 @@ int cmd_join(int argc, char **argv) {
     pthread_mutex_init(&c->q_mu, NULL);
     pthread_cond_init(&c->q_cv, NULL);
     pthread_mutex_init(&c->s_mu, NULL);
+    pthread_mutex_init(&c->menu_mu, NULL);
     pthread_mutex_init(&c->a_mu, NULL);
     pthread_mutex_init(&c->au_mu, NULL);
     pthread_cond_init(&c->au_cv, NULL);
@@ -1792,8 +2103,8 @@ int cmd_join(int argc, char **argv) {
     size_t ap_len = 0, l1c_len = 0;
     uint8_t *ap = mem_ok ? fpvos_load_ap_image(&ap_len) : NULL, *l1c = mem_ok ? fpvos_load_l1c_image(&l1c_len) : NULL;
     int loaded = 0;
-    pthread_t rx_thr, au_thr;
-    int rx_thr_ok = 0, au_thr_ok = 0;
+    pthread_t rx_thr, au_thr, hud_thr;
+    int rx_thr_ok = 0, au_thr_ok = 0, hud_thr_ok = 0;
 
     if (ap && l1c) {
         const s2_load_plan plan = { .ap = ap, .ap_len = ap_len, .l1c = l1c, .l1c_len = l1c_len };
@@ -1819,6 +2130,7 @@ int cmd_join(int argc, char **argv) {
         if (!c->vout) fprintf(stderr, "join: warning: VC8000D video_out unavailable\n");
         else au_thr_ok = pthread_create(&au_thr, NULL, join_au_worker, c) == 0;
         if (c->vout && c->mode.width && !c->free_panel && fpvos_video_follow(c->vout, c->mode.fps) != 0) printf("join: the panel cannot be locked to %u pictures a second\n", c->mode.fps);
+        hud_thr_ok = join_hud_start(c, &hud_thr);
         if (c->session && !c->vout) c->end = FPVOS_END_SCREEN;
         c->rx = c->end == FPVOS_END_STOPPED ? fpvos_rx_create(&rcfg) : NULL;
         if (c->rx && c->link.have_air) join_use_air(c, c->link.air);
@@ -2115,6 +2427,11 @@ int cmd_join(int argc, char **argv) {
         pthread_mutex_unlock(&c->au_mu);
         pthread_join(au_thr, NULL);
     }
+    if (hud_thr_ok) {
+        __atomic_store_n(&c->hud_done, 1, __ATOMIC_RELEASE);
+        pthread_join(hud_thr, NULL);
+    }
+    fpvos_hud_close(c->hud);
     if (c->vout) {
         uint32_t dec = 0u, push = 0u, back = 0u, err = 0u;
         fpvos_video_stats(c->vout, &dec, &push, &back, &err);
@@ -2145,6 +2462,7 @@ int cmd_join(int argc, char **argv) {
     pthread_mutex_destroy(&c->q_mu);
     pthread_cond_destroy(&c->q_cv);
     pthread_mutex_destroy(&c->s_mu);
+    pthread_mutex_destroy(&c->menu_mu);
     pthread_mutex_destroy(&c->a_mu);
     if (c->session) rc = c->end;
     free(c);

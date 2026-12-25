@@ -2,7 +2,8 @@
  * fpvos_supervisor_test.c — cmd_session() with a stand-in for the receiver and the radio (Linux only: /proc/self/exe).
  *
  * This program is also the receiver: started as `join --session ...` it takes the next step of $TEST_STEPS, one letter
- * per start: L the air unit is lost, C crash, R the radio does not start, S run until SIGTERM.
+ * per start: L the air unit is lost, C crash, R the radio does not start, M moves the air unit to CH 24, S run until
+ * SIGTERM. $TEST_CHANNEL: the channel each start must be on, the last one for all that follow.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -58,6 +59,13 @@ static int receiver(void) {
     if (step == 'C') { signal(SIGSEGV, SIG_DFL); raise(SIGSEGV); }
     while (step == 'S' && !g_stop) usleep(1000);
     assert(fpvos_radio_stock() == 0);
+    if (step == 'M') {
+        char p[200];
+        snprintf(p, sizeof p, "%s/" TG_FPVOS_CONF_FILE, getenv("TG_DATA_DIR"));
+        FILE *f = fopen(p, "w");
+        assert(f && fputs("channel=24\n", f) >= 0 && fclose(f) == 0);
+        return FPVOS_END_MOVED;
+    }
     return step == 'L' ? FPVOS_END_LOST : FPVOS_END_STOPPED;
 }
 
@@ -99,7 +107,10 @@ static int end(pid_t pid) {
 int main(int argc, char **argv) {
     signal(SIGTERM, on_signal);
     if (argc > 1 && !strcmp(argv[1], "join")) {
-        assert(!strcmp(argv[2], "--session") && !strcmp(argv[4], getenv("TEST_CHANNEL")));
+        assert(!strcmp(argv[2], "--session") && !strncmp(argv[4], "--channel=", 10));
+        const char *want = getenv("TEST_CHANNEL");
+        for (const char *e = events(); *e; e++) if (*e == 'l' && strchr(want, ',')) want = strchr(want, ',') + 1;
+        assert(atoi(argv[4] + 10) == atoi(want));
         if (!strcmp(argv[argc - 1], "--bind")) setenv("TEST_BIND", "1", 1);
         return receiver();
     }
@@ -108,7 +119,7 @@ int main(int argc, char **argv) {
     setenv("TG_RUN_ROOT", root, 1);
     setenv("TG_DATA_DIR", root, 1);
 
-    setenv("TEST_CHANNEL", "--channel=15", 1);
+    setenv("TEST_CHANNEL", "15", 1);
     pid_t pid = start("LLS"); /* the air unit goes away twice, then the user ends it */
     until("jlsjlsjl");
     assert(locked() && has(TG_FPVOS_RADIO_FILE));
@@ -130,7 +141,7 @@ int main(int argc, char **argv) {
     snprintf(p, sizeof p, "%s/" TG_FPVOS_CONF_FILE, root);
     FILE *f = fopen(p, "w");
     assert(f && fputs("channel=24\n", f) >= 0 && fclose(f) == 0);
-    setenv("TEST_CHANNEL", "--channel=24", 1);
+    setenv("TEST_CHANNEL", "24", 1);
     g_pair = 1;
     pid = start("LS");
     until("blsjl");
@@ -139,7 +150,14 @@ int main(int argc, char **argv) {
     g_pair = 0;
     f = fopen(p, "w"); /* a channel the list does not have: the default */
     assert(f && fputs("channel=3\n", f) >= 0 && fclose(f) == 0);
-    setenv("TEST_CHANNEL", "--channel=15", 1);
+    /* moved to CH 24, then the air unit restarts and is back on CH 15: both are listened on in turn */
+    setenv("TEST_CHANNEL", "15,24,15,24", 1);
+    pid = start("MLLS");
+    until("jlsjlsjlsjl");
+    kill(pid, SIGTERM);
+    assert(end(pid) == 0 && !strcmp(events(), "jlsjlsjlsjls"));
+    assert(remove(p) == 0); /* the move left its channel there */
+    setenv("TEST_CHANNEL", "15", 1);
 
     pid = start("S"); /* the supervisor is killed: the receiver ends by itself, and the lock is held until then */
     until("jl");

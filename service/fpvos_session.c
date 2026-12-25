@@ -152,8 +152,26 @@ static const char *setting(const char *key, char *line, size_t cap) {
     return found ? line + n + 1u : "";
 }
 
+static char g_hud[360];
+
+void fpvos_setting_hud(const char *data_dir) { snprintf(g_hud, sizeof g_hud, "%s/hud.conf", data_dir); }
+
+/* A number the HUD's menu kept, 0: none */
+static long hud_value(const char *key) {
+    char line[64];
+    const size_t n = strlen(key);
+    long v = 0;
+    FILE *f = *g_hud ? fopen(g_hud, "re") : NULL;
+    while (f && fgets(line, sizeof line, f))
+        if (!strncmp(line, key, n) && line[n] == '=') v = strtol(line + n + 1u, NULL, 10);
+    if (f) fclose(f);
+    return v;
+}
+
 int fpvos_setting_width(void) {
     char line[128];
+    const long hud = hud_value("width");
+    if (hud == 5 || hud == 10 || hud == 20 || hud == 40) return (int)hud;
     const int mhz = fpvos_width_parse(setting(TG_FPVOS_WIDTH_KEY, line, sizeof line));
     return mhz ? mhz : TG_FPVOS_WIDTH_DEFAULT_MHZ;
 }
@@ -167,6 +185,27 @@ fpvos_air_want fpvos_setting_air(void) {
     return w;
 }
 
+ar8030_picture_mode fpvos_setting_video(void) {
+    char line[128];
+    const char *v = setting(TG_FPVOS_VIDEO_KEY, line, sizeof line);
+    unsigned height = 0u, fps = 0u;
+    ar8030_picture_mode m;
+    memset(&m, 0, sizeof m);
+    const long hud = hud_value("mode"); /* width << 19 | height << 8 | fps, see fpvos_menu.c */
+    if (hud > 0) {
+        m.width = (uint32_t)hud >> 19;
+        m.height = (uint32_t)hud >> 8 & 0x7ffu;
+        m.fps = (uint32_t)hud & 0xffu;
+        return m;
+    }
+    if (sscanf(v, "%up%u", &height, &fps) == 2 && (height == 720u || height == 1080u) && fps >= 50u && fps <= 100u) {
+        m.width = height == 720u ? 1280u : 1920u;
+        m.height = height;
+        m.fps = fps;
+    }
+    return m;
+}
+
 /* ---- the supervisor ---- */
 
 /* The channel list, or another aircraft chosen in Select Aircraft, wants the session to end. */
@@ -175,17 +214,24 @@ static int left(void) {
     return fpvos_run_file(p, sizeof p, TG_FPVOS_LEAVE_FILE) == 0 && unlink(p) == 0;
 }
 
-static pid_t child_start(const char *assets, int channel, int pair) {
-    char a[360], c[24], w[24];
+static pid_t child_start(const char *assets, int channel, int pair, const ar8030_picture_mode *mode) {
+    char a[360], c[24], w[24], v[40];
     snprintf(a, sizeof a, "--assets=%s", assets);
     snprintf(c, sizeof c, "--channel=%d", channel);
     snprintf(w, sizeof w, "--width=auto:%d", fpvos_setting_width());
-    char *argv[9] = { (char *)"fpvos_view", (char *)"join", (char *)"--session", a, c };
+    char *argv[11] = { (char *)"fpvos_view", (char *)"join", (char *)"--session", a, c };
     int n = 5;
     /* No transmit while the contract has it off. join's own defaults set the gain and the front end for the board. */
     if (TG_S2DSP_TX_LIVE) argv[n++] = (char *)"--live-tx";
     argv[n++] = w;
     if (pair) argv[n++] = (char *)"--bind";
+    if (mode->width && TG_S2DSP_TX_LIVE) { /* asking takes transmit */
+        snprintf(v, sizeof v, "--video=%ux%u@%u", (unsigned)mode->width, (unsigned)mode->height, (unsigned)mode->fps);
+        argv[n++] = v;
+#if TG_S2DSP_BOARD_N3
+        argv[n++] = (char *)"--free-panel"; /* locking the panel to the camera is unchecked there */
+#endif
+    }
     argv[n] = NULL;
     fflush(stdout);
     const pid_t parent = getpid(), pid = fork();
@@ -234,7 +280,10 @@ static const char *end_text(int code) {
     case FPVOS_END_PAIRING:     return "The air unit is in pairing mode";
     case FPVOS_END_LOST:        return "Air unit lost";
     case FPVOS_END_SCREEN:      return "The screen is in use";
-    case FPVOS_END_SETTING:     return "Another bandwidth";
+    case FPVOS_END_SETTING:     return "Settings changed";
+    case FPVOS_END_NO_MODE:     return "No such resolution";
+    case FPVOS_END_MOVED:       return "Changing channel";
+    case FPVOS_END_BIND:        return "Pairing changed";
     default:                    return "The receiver crashed";
     }
 }
@@ -255,7 +304,11 @@ int cmd_session(int argc, char **argv) {
     fpvos_session_status_on();
 
     (void)left(); /* meant for an earlier one */
-    const int ch = fpvos_ch_load(assets);
+    fpvos_setting_hud(assets);
+    int ch = fpvos_ch_load(assets);
+    int other = -1;                 /* after a move: also listen there, for an air unit that has restarted */
+    ar8030_picture_mode missing;    /* the resolution the air unit does not have */
+    memset(&missing, 0, sizeof missing);
     char name[48];
     snprintf(name, sizeof name, "%sCH %d", pair ? "Pairing on " : "", ch);
 
@@ -265,7 +318,9 @@ int cmd_session(int argc, char **argv) {
     while (again && !g_stop) {
         fpvos_session_status("amber", "Starting", detail, "Starting", -1);
         const int64_t t0 = mono_ms();
-        const pid_t pid = child_start(assets, ch, pair);
+        ar8030_picture_mode mode = fpvos_setting_video();
+        if (!memcmp(&mode, &missing, sizeof mode)) memset(&mode, 0, sizeof mode);
+        const pid_t pid = child_start(assets, ch, pair, &mode);
         if (pid < 0) {
             printf("session: fork: %s\n", strerror(errno));
             code = -1;
@@ -274,8 +329,20 @@ int cmd_session(int argc, char **argv) {
         code = child_wait(pid);
         if (g_stop) break;
         again = fpvos_session_again(&policy, code, mono_ms() - t0);
-        detail = end_text(code);
+        detail = code == FPVOS_END_MOVED ? name : end_text(code);
         if (code == FPVOS_END_LOST) pair = 0; /* it was heard and has had its replies */
+        if (code == FPVOS_END_NO_MODE) missing = mode;
+        if (code == FPVOS_END_MOVED) {
+            ch = fpvos_ch_load(assets);
+            other = ch == TG_FPVOS_OPEN8030_DEFAULT_CHANNEL ? -1 : TG_FPVOS_OPEN8030_DEFAULT_CHANNEL; /* it boots there */
+        } else if (other >= 0 && (code == FPVOS_END_NO_AIR_UNIT || code == FPVOS_END_LOST)) {
+            const int t = ch;
+            ch = other;
+            other = t;
+        }
+        if (code == FPVOS_END_BIND) pair = !pair;
+        snprintf(name, sizeof name, "%sCH %d", pair ? "Pairing on " : "", ch);
+        if (code == FPVOS_END_BIND || code == FPVOS_END_MOVED) detail = name;
         printf("session: the receiver ended with %d: %s%s\n", code, code ? detail : "stopped", again ? ", again" : "");
         fpvos_session_log_cap();
     }

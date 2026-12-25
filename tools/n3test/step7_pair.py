@@ -10,12 +10,12 @@ p = n3.parser("--run-step7",
               "TRANSMITS; can destroy an amplifier; REPLACES THE P1'S PAIRING (its present ground is forgotten).",
               transmits=True)
 p.add_argument("--confirm-replaces-pairing", action="store_true", help="required: the owner agreed to that")
-p.add_argument("--tx-gain", default="0x00", help="0x00..0x15; anything above 0x00 is a new decision each time")
+p.add_argument("--tx-gain", default="0x00", help="0x00..0x03; anything above 0x00 is a new decision each time")
 p.add_argument("--with-dsp", action="store_true", help="only after step 2 passed")
 args = p.parse_args()
 n3.gate(args, extra=[("--confirm-replaces-pairing", args.confirm_replaces_pairing)])
-if not n3.re.fullmatch(r"0x(0[0-9a-fA-F]|1[0-5])", args.tx_gain):
-    raise n3.Refused("--tx-gain must be 0x00..0x15")
+if not n3.re.fullmatch(r"0x0[0-3]", args.tx_gain):
+    raise n3.Refused("--tx-gain must be 0x00..0x03")
 _, adb = n3.prepare(args)
 log = n3.Log("step7-pair")
 argv = ["join", "--assets=%s/data" % n3.T, "--channel=15", "--bind", "--live-tx", "--tx-gain=" + args.tx_gain,

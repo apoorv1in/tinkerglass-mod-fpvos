@@ -28,7 +28,7 @@
 #define STOP_WAIT_S 60
 #define NOTE_WAIT_S 5
 
-enum { DO_NOTHING = 0, DO_WATCH, DO_PAIR };
+enum { DO_NOTHING = 0, DO_WATCH, DO_PAIR, DO_MOVE };
 
 static char g_data[256], g_lock[320], g_leave[320], g_status[320];
 
@@ -51,9 +51,12 @@ static int list(tg_ui *ui, int *ch) {
     for (;;) {
         const int on = runs();
         char label[FPVOS_NCH][32], now[16];
-        tg_ui_item it[FPVOS_NCH + 1];
+        char mlabel[FPVOS_NCH][40];
+        int move[2 * FPVOS_NCH + 2];                /* by row: the channel to move the air unit to, 0: none */
+        tg_ui_item it[2 * FPVOS_NCH + 2];
         int n = 0;
         memset(it, 0, sizeof it);
+        memset(move, 0, sizeof move);
         it[n++] = (tg_ui_item){ .label = "Channel of the air unit", .kind = TG_ITEM_HEADER };
         for (int i = 0; i < FPVOS_NCH; i++) {
             snprintf(label[i], sizeof label[i], "CH %d   %d MHz", FPVOS_CH[i].index, FPVOS_CH[i].mhz);
@@ -61,6 +64,16 @@ static int list(tg_ui *ui, int *ch) {
             it[n++] = (tg_ui_item){ .label = label[i], .kind = TG_ITEM_ACTION,
                                     .tag = !last ? NULL : on ? "on air" : "last" };
         }
+        if (on && TG_S2DSP_TX_LIVE) {           /* telling the air unit takes a link, and transmit */
+            it[n++] = (tg_ui_item){ .label = "Move the air unit and follow it", .kind = TG_ITEM_HEADER };
+            for (int i = 0; i < FPVOS_NCH; i++) {
+                if (FPVOS_CH[i].index == *ch) continue;
+                snprintf(mlabel[i], sizeof mlabel[i], "Move to CH %d   %d MHz", FPVOS_CH[i].index, FPVOS_CH[i].mhz);
+                move[n] = FPVOS_CH[i].index;
+                it[n++] = (tg_ui_item){ .label = mlabel[i], .kind = TG_ITEM_ACTION };
+            }
+        }
+        if (sel >= n) sel = 1;
 
         snprintf(now, sizeof now, "CH %d", *ch);
         const uint32_t dot = on ? TG_UI_DOT_GREEN : TG_UI_DOT_GREY;
@@ -81,6 +94,10 @@ static int list(tg_ui *ui, int *ch) {
         if (sel >= 1 && sel <= FPVOS_NCH) {
             *ch = FPVOS_CH[sel - 1].index;
             return DO_WATCH;
+        }
+        if (sel > 0 && sel < n && move[sel]) {
+            *ch = move[sel];
+            return DO_MOVE;
         }
     }
 }
@@ -131,10 +148,15 @@ int main(int argc, char **argv) {
         if (pair && !TG_S2DSP_TX_LIVE) refuse_pairing(ui), what = DO_NOTHING; /* the channel and a session stay as they are */
         else if (pair) ch = TG_FPVOS_PAIRING_CHANNEL, what = DO_PAIR; /* air units pair on this one only */
         else what = list(ui, &ch);
-        if (what != DO_NOTHING && stop_session(ui) != 0) what = DO_NOTHING;
+        if (what != DO_NOTHING && what != DO_MOVE && stop_session(ui) != 0) what = DO_NOTHING;
         tg_ui_close(ui);
         if (what == DO_NOTHING) return 0;
         char path[320], text[32];
+        if (what == DO_MOVE) {                  /* the running session does it, and keeps the channel if it did */
+            snprintf(path, sizeof path, "%s/" TG_FPVOS_MOVE_FILE, run);
+            snprintf(text, sizeof text, "%d\n", ch);
+            return tgc_write_str(path, text) != 0;
+        }
         snprintf(path, sizeof path, "%s/" TG_FPVOS_CONF_FILE, g_data);
         snprintf(text, sizeof text, "channel=%d\n", ch);
         if (tgc_write_str(path, text) != 0) return 1;

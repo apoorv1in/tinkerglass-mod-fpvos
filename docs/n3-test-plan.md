@@ -6,22 +6,22 @@ The on-goggles work that remains, in the order to do it. Read [n3-debug.md](n3-d
 **Every step needs the owner's OK before it starts**, each time, including repeats with a changed option. Do not go to
 the next step until this one passes.
 
-| Step | What | Can run now? | Transmits | Can damage an amplifier | Replaces the P1's pairing |
+| Step | What | State on 2026-12-25 | Transmits | Can damage an amplifier | Replaces the P1's pairing |
 |---|---|---|---|---|---|
-| 1 | Receive, each antenna | Yes | No | No transmission | No |
-| 2 | DSP image | Yes | No | No transmission | No |
-| 3 | Picture check with a replay | Yes | No (radio untouched) | No | No |
-| 4 | Scheduler dry run | **No**: needs a build with `tx_live` 1 | No | Not intended; first run of transmit code | No |
-| 5 | First weak burst | **No**: `tx_live` 0 | **Yes** | **YES** | No |
-| 6 | Watchdog | **No**: `tx_live` 0 | **Yes** | **YES** | No |
-| 7 | Pairing | **No**: `tx_live` 0 | **Yes** | **YES** | **YES** |
-| 8 | 10 minute video | **No**: `tx_live` 0 | **Yes** | **YES** | No (needs step 7) |
-| 9 | Installed mod: exit and restore | Receive part needs only a build | Only if the build has `tx_live` 1 | As step 8 then | No |
+| 1 | Receive, each antenna | Passed; antenna 3 weak | No | No transmission | No |
+| 2 | DSP image | Ran; processor load not measured | No | No transmission | No |
+| 3 | Picture check with a replay | Passed | No (radio untouched) | No | No |
+| 4 | Scheduler dry run | See the step | No | Not intended | No |
+| 5 | First weak burst | See the step | **Yes** | **YES** | No |
+| 6 | Watchdog | Freeze passed; no kill while transmitting | **Yes** | **YES** | No |
+| 7 | Pairing | Passed once, not 10 of 10 | **Yes** | **YES** | **YES** |
+| 8 | 10 minute video | Not run; 2 minutes passed | **Yes** | **YES** | No (needs step 7) |
+| 9 | Installed mod: exit and restore | Not run; installing writes `/vendor` | Only if the build has `tx_live` 1 | As step 8 then | No |
 
-"`tx_live` 1" means changing `"tx_live": { "zv300": 0 }` in `contract.json` and packing again. That is a decision for
-the owner, taken after [n3-tx.md](n3-tx.md)'s open points (the lane first). A build made that way also accepts
-`--live-tx`: from then on, leaving the option out is the only thing that keeps a `join` or `tx-cal` run from
-transmitting.
+"`tx_live` 1" means changing `"tx_live": { "zv300": 0 }` in `contract.json` and packing again. The repository keeps 0;
+the transmit runs so far used a separate test copy. Whether to change it is the owner's decision. A build made that way
+also accepts `--live-tx`: from then on, leaving the option out is the only thing that keeps a `join` or `tx-cal` run
+from transmitting.
 
 ## Always
 
@@ -255,7 +255,7 @@ The window is short (3 s of bursts after the load), so have the next command typ
 
 ## Step 7: pairing
 
-**Cannot run yet; transmits; replaces the P1's pairing.** The P1 keeps one ground: it forgets its present one, which
+**Needs a `tx_live` 1 build; transmits; replaces the P1's pairing.** The P1 keeps one ground: it forgets its present one, which
 must be paired again afterwards. The owner must agree to that in particular.
 
 - Connect: the P1 on, CH 11, fan on, a metre or more away. SDR optional.
@@ -277,7 +277,7 @@ radio restored. No independent RF recording was made. Goggle temperature not mea
 
 ## Step 8: 10 minute video
 
-**Cannot run yet; transmits.** Needs step 7. Use the lowest gain that paired.
+**Needs a `tx_live` 1 build; transmits.** Needs step 7. Use the lowest gain that paired.
 
 ```sh
 run 660 join --assets=$T/data --channel=15 --live-tx --tx-gain=0x00 --ant=1 --ul-us=3285 --seconds=600

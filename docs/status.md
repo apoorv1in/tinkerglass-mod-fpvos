@@ -141,7 +141,13 @@ and 15 % skipped, at 80 % 28.9 ms and 19 % (`FPVOS_PANEL_PART`, `FPVOS_PANEL_LEA
 **Video mode.** `join --video=1280x720@90` asks the air unit for that mode, up to three times, and shows nothing until it comes.
 The air unit keeps the mode: `--video=1920x1080@60` brings the other one back. 1280x720 is enlarged to the whole panel by the
 goggles' 2D engine (`fpvos_enlarge.h`), 2.4 ms a picture. Should that fail, the picture goes on in its own size in the middle
-(for tests: `FPVOS_ENLARGE=900` fails after 900 pictures, `0` does not enlarge). There is no setting for the mode.
+(for tests: `FPVOS_ENLARGE=900` fails after 900 pictures, `0` does not enlarge). The setting "Camera resolution" passes
+`--video` to a session; if the air unit does not have the mode, the session starts again without it.
+
+**Channel move** (not tried on an air unit). While a session is linked, the channel list offers "Move to CH n": the
+receiver sends the air unit the list of that one channel (`0x29`) and a second later the move (`0x21`), then starts again
+there. The air unit forgets a move when it restarts, so after one the session listens on that channel and on CH 15 in turn
+until it hears it.
 
 Recording samples: `FPVOS_JOIN_RING=FILE` keeps the last `FPVOS_JOIN_RING_N` slots (64 KB each) and writes them at the end.
 With `FPVOS_JOIN_RING_BAD=10` it waits for a second in which 10 % of the blocks fail, has the DSP send samples again and

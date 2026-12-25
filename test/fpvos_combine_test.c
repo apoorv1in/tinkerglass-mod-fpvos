@@ -1,6 +1,7 @@
 /* Combining two (16-bit) or four (4x8-bit) antennas (include/fpvos_combine.h) on made-up bursts:
  * how much of the signal over noise that is there comes out, judged as the receiver does it,
- * with one channel for a whole burst. */
+ * with one channel for a whole burst. The scenes are independent: each runs in a process of its own. */
+#define _DEFAULT_SOURCE
 #include "fpvos_combine.h"
 
 #include <assert.h>
@@ -8,6 +9,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #define IN 11200
 static uint64_t g_rnd = 1;
@@ -192,9 +196,21 @@ static result run(const scene *sc, int blocks) {
 }
 
 static int g_bad, g_only = -1, g_case; /* an argument: only that case */
-static result check(const char *name, scene sc, double lose, double win) {
+
+#define CASES 64
+typedef struct { result r; int ok, done; char line[200]; } slot;
+static slot *g_slot; /* shared with the processes */
+static int g_started, g_running;
+
+static void reap(void) {
+    int st;
+    if (wait(&st) < 0) { g_running = 0; g_bad = 1; return; }
+    g_running--;
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) g_bad = 1;
+}
+
+static void judge(slot *out, const char *name, scene sc, double lose, double win) {
     result tot = { 0, 0, 0, 0, 0, 0, 0 };
-    if (g_only >= 0 && g_case++ != g_only) return tot;
     enum { RUNS = 6 };
     for (int i = 0; i < RUNS; i++) {
         g_rnd = 88172645463325252ull + 977ull * (uint64_t)i;
@@ -203,13 +219,39 @@ static result check(const char *name, scene sc, double lose, double win) {
         if (r.worst_size > tot.worst_size) tot.worst_size = r.worst_size;
         tot.last_excl = r.last_excl;
     }
-    const int ok = tot.got >= tot.ideal - lose && tot.got >= tot.best + win && tot.worst_size < 32768u &&
-                   (sc.clip_mask == 0u || (tot.last_excl & sc.clip_mask) == sc.clip_mask);
-    printf("%-38s avg1 %5.1f best %5.1f ideal %5.1f ours %5.1f (gain %+4.1f, sz %u, excl 0x%x)%s\n",
-           name, tot.avg1, tot.best, tot.ideal, tot.got, tot.got - tot.avg1, tot.worst_size, tot.last_excl,
-           ok ? "" : "  BAD");
-    g_bad |= !ok;
-    return tot;
+    out->ok = tot.got >= tot.ideal - lose && tot.got >= tot.best + win && tot.worst_size < 32768u &&
+              (sc.clip_mask == 0u || (tot.last_excl & sc.clip_mask) == sc.clip_mask);
+    snprintf(out->line, sizeof out->line, "%-38s avg1 %5.1f best %5.1f ideal %5.1f ours %5.1f (gain %+4.1f, sz %u, excl 0x%x)%s",
+             name, tot.avg1, tot.best, tot.ideal, tot.got, tot.got - tot.avg1, tot.worst_size, tot.last_excl,
+             out->ok ? "" : "  BAD");
+    out->r = tot;
+    out->done = 1;
+}
+
+/* Starts a scene; its result holds after finish(). NULL: not asked for. */
+static const result *check(const char *name, scene sc, double lose, double win) {
+    if (g_only >= 0 && g_case++ != g_only) return NULL;
+    assert(g_started < CASES);
+    slot *const out = &g_slot[g_started++];
+    const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    while (g_running > 0 && g_running >= cpus) reap();
+    fflush(stdout);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        judge(out, name, sc, lose, win);
+        _exit(0);
+    }
+    if (pid < 0) judge(out, name, sc, lose, win);
+    else g_running++;
+    return &out->r;
+}
+
+static void finish(void) {
+    while (g_running > 0) reap();
+    for (int i = 0; i < g_started; i++) {
+        if (g_slot[i].done) puts(g_slot[i].line);
+        g_bad |= !g_slot[i].done || !g_slot[i].ok;
+    }
 }
 
 static void test_clip_hysteresis(void) {
@@ -250,6 +292,8 @@ static void test_clip_hysteresis(void) {
 int main(int argc, char **argv) {
     if (argc > 1) g_only = atoi(argv[1]);
     test_clip_hysteresis();
+    g_slot = mmap(NULL, CASES * sizeof *g_slot, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    assert(g_slot != MAP_FAILED);
 
     /* ---- 2-antenna 16-bit suite (regression) ---- */
     const scene two = { 2u, 5, 8, 40, { 0 }, { 0 }, 0, 0, 1, 1, 0, 0u };
@@ -272,22 +316,10 @@ int main(int argc, char **argv) {
 
     /* ---- 4-antenna 8-bit packed suite (target ~24-32 LSB RMS in 8-bit -> ~400 counts in 12-bit) ---- */
     const scene four = { 4u, 5, 80, 40, { 0 }, { 0 }, 0, 0, 1, 1, 0, 0u };
-    const result r4_5 = check("4-ant 5 dB (8-bit)", four, 1.2, 2.0);
-    if (g_only < 0 && r4_5.got - r4_5.avg1 < 5.2) {
-        printf("4-ant 5 dB gain over 1-ant avg too low: %.2f dB (want >= 5.2 dB)\n", r4_5.got - r4_5.avg1);
-        g_bad = 1;
-    }
-    /* A/B check vs 2-ant at identical noise/SNR: 4-ant must beat 2-ant by ~+2.5..3.0 dB */
+    const result *const r4_5 = check("4-ant 5 dB (8-bit)", four, 1.2, 2.0);
+    /* A/B check vs 2-ant at identical noise/SNR: 4-ant must beat 2-ant by ~+2.5..3.0 dB (judged below) */
     s = four, s.n = 2u;
-    const result r2_5 = check("2-ant 5 dB (A/B baseline)", s, 1.0, 0.5);
-    if (g_only < 0) {
-        const double diff42 = r4_5.got - r2_5.got;
-        printf("A/B 4-ant vs 2-ant gain: %+.2f dB (4-ant vs 1-ant avg: %+.2f dB)\n", diff42, r4_5.got - r4_5.avg1);
-        if (diff42 < 2.3) {
-            printf("4-ant vs 2-ant gain too low: %.2f dB (want >= 2.3 dB)\n", diff42);
-            g_bad = 1;
-        }
-    }
+    const result *const r2_5 = check("2-ant 5 dB (A/B baseline)", s, 1.0, 0.5);
     s = four, s.snr = 0; check("4-ant 0 dB (8-bit)", s, 1.4, 2.0);
     s = four, s.snr = 15, s.noise = 50; check("4-ant 15 dB (8-bit)", s, 1.2, 2.5);
     s = four, s.noise = 32; check("4-ant faint (noise 2 LSB 8-bit)", s, 1.5, 2.0);
@@ -306,6 +338,20 @@ int main(int argc, char **argv) {
     check("4-ant ANT0 clipped (+28 dB)", s, 1.2, 1.0);
     s = four, s.snr = 15, s.noise = 50, s.level[0] = 28, s.level[2] = 28, s.clip_mask = 0x5u;
     check("4-ant ANT0+ANT2 clipped (+28 dB)", s, 1.2, 0.0);
+
+    finish();
+    if (g_only < 0) {
+        const double diff42 = r4_5->got - r2_5->got;
+        if (r4_5->got - r4_5->avg1 < 5.2) {
+            printf("4-ant 5 dB gain over 1-ant avg too low: %.2f dB (want >= 5.2 dB)\n", r4_5->got - r4_5->avg1);
+            g_bad = 1;
+        }
+        printf("A/B 4-ant vs 2-ant gain: %+.2f dB (4-ant vs 1-ant avg: %+.2f dB)\n", diff42, r4_5->got - r4_5->avg1);
+        if (diff42 < 2.3) {
+            printf("4-ant vs 2-ant gain too low: %.2f dB (want >= 2.3 dB)\n", diff42);
+            g_bad = 1;
+        }
+    }
 
     return g_bad;
 }

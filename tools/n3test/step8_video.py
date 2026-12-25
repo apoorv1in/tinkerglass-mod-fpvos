@@ -6,13 +6,13 @@ import n3lib as n3
 
 p = n3.parser("--run-step8", "600 s of linked video on CH 15. Needs step 7. Use the lowest gain that paired.",
               "TRANSMITS for 10 minutes; can destroy an amplifier. Watch heat; fan on the P1.", transmits=True)
-p.add_argument("--tx-gain", default="0x00", help="0x00..0x15, the lowest that paired")
+p.add_argument("--tx-gain", default="0x00", help="0x00..0x03, the lowest that paired")
 p.add_argument("--width-auto20", action="store_true", help="adds --width=auto:20 (the optional second run)")
 p.add_argument("--with-dsp", action="store_true", help="only after step 2 passed")
 args = p.parse_args()
 n3.gate(args)
-if not n3.re.fullmatch(r"0x(0[0-9a-fA-F]|1[0-5])", args.tx_gain):
-    raise n3.Refused("--tx-gain must be 0x00..0x15")
+if not n3.re.fullmatch(r"0x0[0-3]", args.tx_gain):
+    raise n3.Refused("--tx-gain must be 0x00..0x03")
 _, adb = n3.prepare(args)
 if not n3.exists(adb, "-s %s/data/pair" % n3.T):
     raise n3.Refused("not paired: step 7 first")

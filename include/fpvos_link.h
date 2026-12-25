@@ -33,10 +33,13 @@ typedef struct {
     uint32_t logins, links;       /* times it said so, times it took us */
     int      foreign;             /* it does not serve our address */
     uint8_t  seq, msg_no;
-    uint32_t start_left, width_left, key_left, mode_left, power_left, low_left;
-    uint8_t  start_no, key_no, mode_no, power_no, low_no, width;
+    uint32_t start_left, width_left, key_left, mode_left, power_left, low_left, list_left, move_left;
+    uint8_t  start_no, key_no, mode_no, power_no, low_no, list_no, move_no, width;
     uint8_t  power[2], low;       /* asked for: mW, and low power while disarmed */
     uint8_t  mode[6];             /* the video mode asked for, as it is sent */
+    uint8_t  freq[6];             /* the frequency to move to: 0, 0, u32 LE kHz */
+    uint32_t set_left;            /* one more command, of the HUD's menu */
+    uint8_t  set_no, set_cmd, set_len, set[6];
     int      mcs;                 /* the rate last asked for */
     uint32_t mcs_left;            /* replies that still ask */
 } fpvos_link;
@@ -76,6 +79,29 @@ static inline void fpvos_link_ask_low(fpvos_link *l, int on) {
     l->low = on != 0;
     l->low_left = FPVOS_LINK_REPEAT;
     l->low_no = l->msg_no++;
+}
+
+/* Moving the air unit to another frequency takes two commands, some 0.3 s or more apart: first the list of channels it may
+ * use, here the one, then the move. It forgets the move when it restarts. */
+static inline void fpvos_link_ask_list(fpvos_link *l, uint32_t khz) {
+    memset(l->freq, 0, sizeof l->freq);
+    for (int i = 0; i < 4; i++) l->freq[2 + i] = (uint8_t)(khz >> (8 * i));
+    l->list_left = FPVOS_LINK_REPEAT;
+    l->list_no = l->msg_no++;
+}
+
+static inline void fpvos_link_ask_move(fpvos_link *l) {
+    l->move_left = FPVOS_LINK_REPEAT;
+    l->move_no = l->msg_no++;
+}
+
+/* A camera, encoder or power setting of the HUD's menu. One at a time: ask again once set_left is 0. */
+static inline void fpvos_link_ask_set(fpvos_link *l, uint8_t cmd, const uint8_t *data, unsigned len) {
+    l->set_len = (uint8_t)(len < sizeof l->set ? len : sizeof l->set);
+    memcpy(l->set, data, l->set_len);
+    l->set_cmd = cmd;
+    l->set_left = FPVOS_LINK_REPEAT;
+    l->set_no = l->msg_no++;
 }
 
 /* The air unit holds its video back until told, and says nothing about a command it did not get. */
@@ -139,7 +165,7 @@ static inline int fpvos_link_heard(fpvos_link *l, const open8030_mac_packet *pkt
     if (l->login) return 0;
     l->login = 1;
     l->logins++;
-    l->start_left = l->width_left = l->key_left = l->mode_left = l->power_left = l->low_left = l->mcs_left = 0u;
+    l->start_left = l->width_left = l->key_left = l->mode_left = l->power_left = l->low_left = l->mcs_left = l->list_left = l->move_left = l->set_left = 0u;
     l->mcs = FPVOS_LINK_NO_MCS;
     return 1;
 }
@@ -179,6 +205,15 @@ static inline size_t fpvos_link_next(fpvos_link *l, uint8_t *seq, uint8_t packet
     } else if (!l->login && l->low_left) {
         l->low_left--;
         n = ar8030_build_air_cmd(l->low_no, AR8030_CMD_STANDBY, &l->low, 1u, cmd, sizeof cmd);
+    } else if (!l->login && l->list_left) {
+        l->list_left--;
+        n = ar8030_build_air_cmd(l->list_no, AR8030_CMD_CHAN_LIST, l->freq + 2, 4u, cmd, sizeof cmd);
+    } else if (!l->login && l->move_left) {
+        l->move_left--;
+        n = ar8030_build_air_cmd(l->move_no, AR8030_CMD_MOVE, l->freq, sizeof l->freq, cmd, sizeof cmd);
+    } else if (!l->login && l->set_left) {
+        l->set_left--;
+        n = ar8030_build_air_cmd(l->set_no, l->set_cmd, l->set, l->set_len, cmd, sizeof cmd);
     }
     *seq = l->seq++;
     const int len = open8030_encode_dev_packet(*seq, &rep, port, cmd, n > 0 ? (size_t)n : 0u, packet,
@@ -209,13 +244,13 @@ static inline int fpvos_link_message(fpvos_link *l, uint8_t seq, double carrier_
 
 /* Is there a command that has not been said often enough? The modem says only what it is told to: without this it never goes out. */
 static inline int fpvos_link_commands(const fpvos_link *l) {
-    return l->start_left || l->width_left || l->mode_left || l->key_left || l->power_left || l->low_left;
+    return l->start_left || l->width_left || l->mode_left || l->key_left || l->power_left || l->low_left || l->list_left || l->move_left || l->set_left;
 }
 
 /* The same without what is only said some times: what the modem goes on saying by itself */
 static inline fpvos_link fpvos_link_always(const fpvos_link *l) {
     fpvos_link a = *l;
-    a.start_left = a.width_left = a.key_left = a.mode_left = a.power_left = a.low_left = a.mcs_left = 0u;
+    a.start_left = a.width_left = a.key_left = a.mode_left = a.power_left = a.low_left = a.list_left = a.move_left = a.set_left = a.mcs_left = 0u;
     return a;
 }
 

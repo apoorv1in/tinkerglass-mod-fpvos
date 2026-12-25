@@ -33,11 +33,41 @@ extern "C" {
 /* Ground -> air FE A5 command IDs */
 #define AR8030_CMD_VIDEO_MODE 0x08u /* payload: channel (0: live view), u16 LE width, height, u8 pictures a second. It is kept there */
 #define AR8030_CMD_KEYFRAME  0x20u
+#define AR8030_CMD_MOVE      0x21u /* payload: 0, 0, u32 LE kHz. It is not kept over a restart */
+#define AR8030_CMD_CHAN_LIST 0x29u /* payload: u32 LE kHz each, the channels it may move to */
 #define AR8030_CMD_POWER     0x22u /* payload: u16 LE mW, one of its levels. It is kept there */
 #define AR8030_CMD_STANDBY   0x23u /* payload: 1 = low power while disarmed, 0 = not. It is kept there */
 #define AR8030_CMD_WIDTH     0x24u /* payload: 4 = 10 MHz, 5 = 20 MHz */
 #define AR8030_CMD_STRATEGY  0x25u
 #define AR8030_CMD_START_VID 0x28u
+
+/* The camera settings an air unit applies (its info's cam_ctrl=) */
+#define AR8030_CAM_ROTATE    0x002u
+#define AR8030_CAM_SCENE     0x004u
+#define AR8030_CAM_EV        0x008u
+#define AR8030_CAM_WB        0x010u
+#define AR8030_CAM_SAT       0x020u
+#define AR8030_CAM_CONTRAST  0x040u
+#define AR8030_CAM_SHARPNESS 0x080u
+#define AR8030_CAM_3DNR      0x100u
+#define AR8030_CAM_FOCUS     0x200u
+#define AR8030_CAM_WB_KELVIN 0x400u
+#define AR8030_CAM_WB_LOCK   0x800u
+/* all of them but Lock current: what an air unit that lists none has */
+#define AR8030_CAM_UNLISTED  0x7feu
+
+/* What its info says it has (key=1) */
+#define AR8030_AIR_864P144     0x01u
+#define AR8030_AIR_1080P120    0x02u
+#define AR8030_AIR_720P90      0x04u
+#define AR8030_AIR_50FPS       0x08u
+#define AR8030_AIR_PWR400      0x10u
+#define AR8030_AIR_MAXEXP      0x20u
+#define AR8030_AIR_ANTIFLICKER 0x40u
+
+/* Feature bits of its version message */
+#define AR8030_FEAT_864P120    0x40u
+#define AR8030_FEAT_PWR_LEVELS 0x80u
 
 typedef struct {
     uint8_t  cell[AR8030_OSD_ROWS][AR8030_OSD_COLS];
@@ -55,6 +85,22 @@ typedef struct {
     int8_t   paused;    /* 1: it holds the video back until told to start, -1 = unknown */
     uint8_t  no_picture; /* counts reads of the encoder that brought nothing */
     uint8_t  not_sent;   /* counts packets its radio did not take, 0..15 */
+    uint8_t  features;   /* kestrel-air's feature bits, from its version message */
+    /* from its info message */
+    uint8_t  have_info;
+    uint8_t  flags;      /* AR8030_AIR_* */
+    uint8_t  strips;     /* the most strips a picture it sends, 0: not said */
+    uint16_t camera;     /* AR8030_CAM_*: the settings it applies */
+    uint16_t board;      /* 472: Lite+, 482: Lite, 0: not said */
+    char     model[32], os[24], version[24], radio_fw[16], sensor[24];
+    char     modes[256]; /* the video modes it runs, "1920x1080@60,...", 4:3 ones too; empty: not said */
+    char     fov[192];   /* "1920x1080@60:73,...": the share of the sensor's width each mode takes */
+    /* its settings report */
+    uint8_t  have_settings;
+    int8_t   ev_x10;
+    uint8_t  scene, saturation, sharpness, angle, focus, dnr, contrast, fps;
+    int16_t  awb;        /* 0: auto, kelvin, -1: locked */
+    uint16_t width, height;
     uint64_t count;
 } ar8030_air_report;
 
@@ -63,6 +109,8 @@ typedef struct {
     ar8030_air_report air;
     uint8_t           msp_buf[9 + AR8030_MSP_MAX_SIZE];
     size_t            msp_len;
+    char              info[1024];  /* an info message so far: it can be longer than a packet */
+    size_t            info_len, info_want;
 } ar8030_osd_parser;
 
 void     ar8030_osd_init(ar8030_osd_parser *p);

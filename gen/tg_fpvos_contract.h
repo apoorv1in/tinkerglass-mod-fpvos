@@ -15,6 +15,8 @@
 #define TG_FPVOS_WIDTH_DEFAULT_MHZ 20
 #define TG_FPVOS_AIR_POWER_KEY "air_power"
 #define TG_FPVOS_LOW_POWER_KEY "low_power"
+#define TG_FPVOS_VIDEO_KEY "video_mode"
+#define TG_FPVOS_MOVE_FILE "move"
 #define TG_FPVOS_ANALOG_LOCK "service.lock"
 #define TG_FPVOS_OPEN_OFDM_LOCK "open_ofdm/view.lock"
 #define TG_FPVOS_LOG_MAX_BYTES 262144

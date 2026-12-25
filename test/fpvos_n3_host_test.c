@@ -157,12 +157,13 @@ static void bridge(void) {
     assert(bridge_open(&in, &out) < 0 && g_nodes == 1); /* a plain file cannot be claimed */
 }
 
-static const char *receiver_args(int pair) {
+static const char *receiver_args(int pair, unsigned fps) {
     static char b[1024];
     int p[2], st;
     assert(pipe(p) == 0);
     g_args = p[1];
-    const pid_t pid = child_start("/assets", 24, pair);
+    const ar8030_picture_mode mode = { .width = fps ? 1280u : 0u, .height = fps ? 720u : 0u, .fps = fps };
+    const pid_t pid = child_start("/assets", 24, pair, &mode);
     assert(pid > 0);
     close(p[1]);
     size_t n = 0;
@@ -177,14 +178,19 @@ static const char *receiver_args(int pair) {
 static void receiver_start(void) {
     setenv("FPVOS_SETTINGS", "no-such-file", 1);
     for (int pair = 0; pair < 2; pair++) {
-        const char *a = receiver_args(pair);
+        const char *a = receiver_args(pair, 0u);
         assert(!strncmp(a, " fpvos_view join --session ", 27) && strstr(a, " --assets=/assets ") && strstr(a, " --channel=24 "));
         assert(strstr(a, " --width=auto:20 "));
         assert(!!strstr(a, " --bind ") == pair);
         assert(!!strstr(a, " --live-tx ") == !!TG_S2DSP_TX_LIVE);
         /* gain and front end are join's own defaults (join_defaults()); nothing that join no longer takes */
         assert(!strstr(a, " --fem2=") && !strstr(a, " --tx-gain=") && !strstr(a, " --l1c-lite"));
+        assert(!strstr(a, " --video="));
     }
+    /* a chosen resolution; on the N3 the panel stays as it is */
+    const char *a = receiver_args(1, 90u);
+    assert(!!strstr(a, " --video=1280x720@90 ") == !!TG_S2DSP_TX_LIVE);
+    assert(!!strstr(a, " --free-panel ") == (TG_S2DSP_TX_LIVE && TG_S2DSP_BOARD_N3));
 }
 
 static void join_defaults(void) {

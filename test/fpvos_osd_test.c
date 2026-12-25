@@ -157,7 +157,28 @@ static void test_link(void) {
     rmdir(root);
 }
 
+/* the air unit's info message, whole and cut over two packets */
+static void test_info(void) {
+    static ar8030_osd_parser p;
+    static const char text[] = "name=P1\nmodes=1920x1080@60,1280x720@90\n";
+    uint8_t m[7 + sizeof text - 1] = { 0xfe, 0xa5, 0, 0, (uint8_t)((sizeof text - 1) << 4), (uint8_t)((sizeof text - 1) >> 4), 0x50 };
+    memcpy(m + 7, text, sizeof text - 1);
+    ar8030_osd_init(&p);
+    (void)ar8030_osd_push(&p, m, sizeof m);
+    assert(!strcmp(p.air.modes, "1920x1080@60,1280x720@90"));
+    ar8030_osd_init(&p);
+    (void)ar8030_osd_push(&p, m, 20u);
+    assert(!p.air.modes[0]);
+    (void)ar8030_osd_push(&p, m + 20, sizeof m - 20);
+    assert(!strcmp(p.air.modes, "1920x1080@60,1280x720@90"));
+    ar8030_osd_init(&p); /* the rest never came: the next message is read as usual */
+    (void)ar8030_osd_push(&p, m, 20u);
+    (void)ar8030_osd_push(&p, m, sizeof m);
+    assert(!strcmp(p.air.modes, "1920x1080@60,1280x720@90"));
+}
+
 int main(void) {
+    test_info();
     test_feed();
     test_link();
     printf("fpvos_osd_test: ok\n");

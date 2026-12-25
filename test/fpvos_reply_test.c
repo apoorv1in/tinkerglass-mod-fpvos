@@ -374,6 +374,20 @@ static void test_link(void) {
         if (i < 8) assert(p.payloads[0].port == 3u && p.payloads[0].data[3] == 9u && !memcmp(p.payloads[0].data + 6, "\x08\0\0\5\xd0\2\x5a", 8));
     }
 
+    /* a move: the list of the one channel, then the move, 5805 MHz */
+    for (int move = 0; move < 2; move++) {
+        if (move) fpvos_link_ask_move(&l);
+        else fpvos_link_ask_list(&l, 5805000u);
+        for (int i = 0; i < 9; i++) {
+            const size_t n = fpvos_link_next(&l, &seq, packet, ctl);
+            assert(n && open8030_mac_parse(packet, n, &p) == 0 && p.payload_count == (i < 8));
+            if (i >= 8) continue;
+            const uint8_t *d = p.payloads[0].data;
+            assert(p.payloads[0].port == 3u && p.payloads[0].length == (move ? 18u : 16u) && d[3] == (move ? 11u : 10u));
+            assert(!memcmp(d + 6, move ? "\x21\0\0\xc8\x93\x58\0" : "\x29\xc8\x93\x58\0", move ? 7u : 5u));
+        }
+    }
+
     fpvos_link_ask_rate(&l, 6, 3u);
     int asked = 0, held = 0;
     for (int i = 0; i < 11; i++) {

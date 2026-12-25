@@ -75,7 +75,7 @@ The routine that builds the transmit-on SPI words is at `0x71012d80`; its regist
 |---|---|---|
 | 5.8 GHz chain 0 | `0780 7c00 160f 1007 [7c03 7291 7c00] 166b/167b` | the same, with a gain write `17xx` before `160f` |
 | 5.8 GHz chain 1 | `3e0f 3807 [7c08 7291 7c00] 3e6b/3e7b` | the same, gain `3fxx` |
-| Second variant (`72 91`, then `7b`) | taken when two config bytes are 1 and 2 | `--tx-aux` |
+| Second variant (`72 91`, then `7b`) | taken when two config bytes are 1 and 2 | no option in the mod |
 
 The same register table holds the gain registers `0x17` and `0x3f` for 5.8 GHz, as in the G3 builder. The
 receiver-mute words of the G3 builder (`k_rx_mute_on`) are also DJI's, word for word (`0x71012ac0`).

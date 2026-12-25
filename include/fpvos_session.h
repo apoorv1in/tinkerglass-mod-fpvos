@@ -20,6 +20,7 @@
 #include <sys/file.h>
 #include <unistd.h>
 
+#include "ar8030_stream.h"
 #include "fpvos_air.h"
 #include "s2_loader.h"
 
@@ -32,7 +33,10 @@ enum {
     FPVOS_END_PAIRING,      /* the air unit is in pairing mode */
     FPVOS_END_LOST,
     FPVOS_END_SCREEN,       /* no picture possible, so nothing to transmit for */
-    FPVOS_END_SETTING       /* a setting has changed that it cannot change to */
+    FPVOS_END_SETTING,      /* a setting has changed that it cannot change to */
+    FPVOS_END_NO_MODE,      /* the air unit does not have the resolution asked for */
+    FPVOS_END_MOVED,        /* the air unit was told to move to another channel */
+    FPVOS_END_BIND          /* Bind in the HUD's menu: start again, pairing or no longer */
 };
 
 #define FPVOS_SESSION_FAILS     4       /* failures in a row before it gives up */
@@ -50,6 +54,9 @@ static inline int fpvos_session_again(fpvos_session_policy *p, int code, int64_t
     case FPVOS_END_PAIRING:
     case FPVOS_END_LOST:
     case FPVOS_END_SETTING:
+    case FPVOS_END_NO_MODE:
+    case FPVOS_END_MOVED:
+    case FPVOS_END_BIND:
         p->fails = 0;   /* the radio works */
         return 1;
     default:
@@ -84,8 +91,12 @@ void fpvos_session_log_cap(void);
 
 /* The setting "Max bandwidth", MHz */
 int fpvos_setting_width(void);
+/* Where hud.conf is: what the HUD's menu chose counts before tinkerglass's settings */
+void fpvos_setting_hud(const char *data_dir);
 /* "Air unit power" and "Low power while disarmed" */
 fpvos_air_want fpvos_setting_air(void);
+/* "Camera resolution"; width 0: as it is */
+ar8030_picture_mode fpvos_setting_video(void);
 
 int cmd_session(int argc, char **argv);
 

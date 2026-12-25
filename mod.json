@@ -43,7 +43,11 @@
     "assets/fpvos_burst_boot.bin",
     "assets/fpvos_burst1.bin",
     "assets/fpvos_burst2.bin",
-    "assets/fpvos_burst4.bin"
+    "assets/fpvos_burst4.bin",
+    "assets/hud_small.tgf",
+    "assets/hud_mid.tgf",
+    "assets/hud_big.tgf",
+    "assets/hud_font_OFL.txt"
   ],
   "build": {
     "preload": {
@@ -96,6 +100,8 @@
           "service/fpvos_cmd_txcal.c",
           "service/fpvos_join.c",
           "service/fpvos_session.c",
+          "service/fpvos_menu.c",
+          "service/fpvos_hud.c",
           "service/fpvos_osd_link.c"
         ],
         "include": [

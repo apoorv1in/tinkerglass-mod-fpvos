@@ -55,6 +55,8 @@ static void policy(void) {
         assert(fpvos_session_again(&p, FPVOS_END_LOST, 9000));
         assert(fpvos_session_again(&p, FPVOS_END_PAIRING, 9000));
         assert(fpvos_session_again(&p, FPVOS_END_SETTING, 9000));
+        assert(fpvos_session_again(&p, FPVOS_END_NO_MODE, 9000));
+        assert(fpvos_session_again(&p, FPVOS_END_MOVED, 9000));
     }
     for (int i = 1; i < FPVOS_SESSION_FAILS; i++) assert(fpvos_session_again(&p, i & 1 ? FPVOS_END_RADIO : -SIGSEGV, 5000));
     assert(!fpvos_session_again(&p, FPVOS_END_STREAM, 5000));
@@ -79,8 +81,17 @@ static void setting(void) {
         const fpvos_air_want w = fpvos_setting_air();
         assert(w.power == u[i].mw && w.low_power == u[i].low);
     }
+    static const struct { const char *text; unsigned w, h, fps; } v[] = { { "", 0, 0, 0 }, { "video_mode=Keep\n", 0, 0, 0 },
+                                                                         { "video_mode=1080p60\n", 1920, 1080, 60 }, { "video_mode=720p90\n", 1280, 720, 90 },
+                                                                         { "video_mode=480p60\n", 0, 0, 0 }, { "video_mode=720p240\n", 0, 0, 0 } };
+    for (size_t i = 0; i < sizeof v / sizeof v[0]; i++) {
+        assert(ftruncate(fd, 0) == 0 && pwrite(fd, v[i].text, strlen(v[i].text), 0) == (ssize_t)strlen(v[i].text));
+        const ar8030_picture_mode m = fpvos_setting_video();
+        assert(m.width == v[i].w && m.height == v[i].h && m.fps == v[i].fps);
+    }
     close(fd);
     unlink(f);
+    assert(fpvos_setting_video().width == 0);
     assert(fpvos_setting_width() == 20 && fpvos_setting_air().power == 0 && fpvos_setting_air().low_power == -1); /* no file */
 }
 

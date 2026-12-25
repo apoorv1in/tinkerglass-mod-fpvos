@@ -105,6 +105,9 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -Wno-unused-function -Iinclude -Igen -Itinkerglass/device/sdk -Itest/android \
             -DN3_TX_LIVE test/fpvos_n3_host_test.c -lm -lpthread -o /tmp/fpvos_host_n3_tx_test
           /tmp/fpvos_host_n3_tx_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen \
+            service/fpvos_menu.c service/ar8030_osd.c test/fpvos_menu_test.c -o /tmp/fpvos_menu_test
+          /tmp/fpvos_menu_test
   # one zip for each goggles model in mod.json (zv902, zv300). All three pins are the head of tinkerglass pull request
   # 285, which was closed unmerged; move them to a commit on tinkerglass main that reads contract.json's per-model values.
   build:

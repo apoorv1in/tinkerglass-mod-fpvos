@@ -16,6 +16,8 @@
     "width_default_mhz": 20,
     "air_power_key": "air_power",
     "low_power_key": "low_power",
+    "video_key": "video_mode",
+    "move_file": "move",
     "analog_lock": "service.lock",
     "open_ofdm_lock": "open_ofdm/view.lock",
     "log_max_bytes": 262144,
@@ -58,7 +60,7 @@
   },
   "osd_ui": {
     "$comment": "DJI's own DisplayPort OSD in dji_glasses (fw 01.00.1600): fields of the event DisplayPortProcess (libapp_util.so) takes, and of the UI objects (libew_gls.so) the preload reads.",
-    "enabled": { "zv902": 1, "zv300": 0 },
+    "enabled": { "zv902": 1, "zv300": 1 },
     "socket_file": "osd.sock",
     "event_seq": 12,
     "event_len": 16,

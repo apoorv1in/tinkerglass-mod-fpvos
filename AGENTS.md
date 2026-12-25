@@ -40,10 +40,9 @@ instead of overwriting.
 ## Verification before committing
 
 ```sh
-# 1. Host unit tests
-cc -std=c11 -Wall -Wextra -Werror -Iinclude \
-  service/open8030_mac.c test/open8030_mac_test.c -o /tmp/open8030_mac_test
-/tmp/open8030_mac_test
+# 1. Host unit tests (Linux or WSL). The list is the one of .github/workflows/ci.yml; unchanged tests are skipped,
+# so run everything once before a commit.
+python3 tools/test.py --all
 
 # 2. Validate manifest, regenerate contract header, and build ARM64 release zip
 cd /path/to/tinkerglass
