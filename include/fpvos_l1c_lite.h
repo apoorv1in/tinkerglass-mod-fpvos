@@ -274,8 +274,8 @@ static inline uint32_t fpvos_l1c_lpf_cap(uint32_t rc_code, uint32_t mult) {
 
 /* Parse factory Band-4 per-antenna flatness trims from stripped amt.bin payload (loaded at 0x73005000).
  * Returns 1 if payload looks valid, 0 if blank/unloaded (trims set to 0). */
-static inline int fpvos_l1c_parse_amt_trims(const volatile uint8_t *amt_payload, uint32_t freq_mhz,
-                                            int8_t trim_out[4]) {
+static inline int fpvos_l1c_parse_amt_trims_lna(const volatile uint8_t *amt_payload, uint32_t freq_mhz,
+                                                int bypassed, int8_t trim_out[4]) {
     for (unsigned a = 0u; a < 4u; a++) trim_out[a] = 0;
     if (!amt_payload) return 0;
     uint32_t nonzero = 0u;
@@ -289,12 +289,18 @@ static inline int fpvos_l1c_parse_amt_trims(const volatile uint8_t *amt_payload,
         int32_t idx = (step == 10u) ? (df / 10) : ((df / (int32_t)step) * ((int32_t)step / 10) + 1);
         if (idx < 0)  idx = 0;
         if (idx > 14) idx = 14;
-        int8_t t = (int8_t)amt_payload[0x608u + a * 30u + (uint32_t)idx * 2u];
+        int8_t t = (int8_t)amt_payload[0x608u + a * 30u + (uint32_t)idx * 2u + (bypassed ? 1u : 0u)];
         if (t < -12) t = -12;
         if (t >  12) t =  12;
         trim_out[a] = t;
     }
     return 1;
+}
+
+/* The trims with the external amplifier on: the first byte of each pair. The second is for the N3's bypassed state. */
+static inline int fpvos_l1c_parse_amt_trims(const volatile uint8_t *amt_payload, uint32_t freq_mhz,
+                                            int8_t trim_out[4]) {
+    return fpvos_l1c_parse_amt_trims_lna(amt_payload, freq_mhz, 0, trim_out);
 }
 
 struct fpvos_l1c_rxdfe_cfg {

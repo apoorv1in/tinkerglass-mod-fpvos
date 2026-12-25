@@ -16,6 +16,13 @@
    magic addresses across C files; declare them in `contract.json` and commit
    the regenerated `gen/tg_fpvos_contract.h`.
 
+## Dumps and images
+
+Keep every dump and image taken from the goggles (memory dumps, register
+surveys, IQ captures, firmware images) in `D:\Projects\FPV\n3\images`, outside
+the repository. **Never delete anything there.** Add new files under new names
+instead of overwriting.
+
 ## Layout
 
 | Path | Role |
@@ -28,7 +35,7 @@
 | `service/` | Out-of-process `fpvos_view` binary (session supervisor, radio loader, Open8030 MAC, video/HUD) |
 | `dsp/` | Sparrow2 CEVA-XC DSP & Cortex-M7 bridge sources / assembler tooling |
 | `test/` | Host C unit tests (`cc -std=c11 -Wall -Wextra -Werror`) |
-| `docs/` | `architecture.md` (how it works, air interface) and `status.md` (state, how to run it, open items) |
+| `docs/` | `architecture.md` (how it works, air interface), `status.md` (state, how to run it, open items) and `n3-debug.md` (Goggles N3: enabling ADB, debugging; read it before any on-goggles work on an N3) |
 
 ## Verification before committing
 

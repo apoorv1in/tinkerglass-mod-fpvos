@@ -2,14 +2,15 @@
   "$schema": "https://tinkerglass.org/contract/mod.schema.json",
   "schema": 3,
   "platforms": {
-    "zv902": "1.0.1600"
+    "zv902": "1.0.1600",
+    "zv300": "1.0.900"
   },
   "sdk": "^1.0.0",
   "id": "fpvos",
   "name": "fpvOS",
   "version": "0.1.0",
   "summary": "Receive fpvOS / Open8030 digital FPV video on the goggles' Sparrow2 DSP.",
-  "description": "Experimental digital FPV receiver for fpvOS / Open8030 air units (Caddx Ascent, BETAFPV P1) running the baseband PHY on the DJI Goggles 3 Sparrow2 (C5) CEVA-XC DSP, with Open8030 MAC/link management and hardware video decode on the goggles.",
+  "description": "Experimental digital FPV receiver for fpvOS / Open8030 air units (Caddx Ascent, BETAFPV P1) running the baseband PHY on the Sparrow2 (C5) CEVA-XC DSP of the DJI Goggles 3, with Open8030 MAC/link management and hardware video decode on the goggles. Goggles N3: unfinished port, receive only; it cannot pair or link with an air unit yet.",
   "authors": [
     {
       "name": "Benedikt Kleiner",
@@ -25,7 +26,7 @@
   },
   "capabilities": [
     "restarts the goggles' O4 radio with an fpvOS/Open8030 program in its RAM while a session runs, and with DJI's firmware afterwards, also after a crash",
-    "transmits on 5.8 GHz while a session runs: the replies the air unit needs to send its video",
+    "on the Goggles 3, transmits on 5.8 GHz while a session runs: the replies the air unit needs to send its video; transmit is off on the Goggles N3",
     "does not start while an O4 aircraft is armed, or while Analog or OpenOFDM has the radio",
     "adds an FPVOS row to the stock Select Aircraft menu; choosing another aircraft there ends the session",
     "records what the goggles show with their own recorder during a session, by the Record button",
@@ -74,7 +75,7 @@
         ]
       },
       "fpvos_view": {
-        "cflags": ["-O3", "-mcpu=cortex-a55"],
+        "cflags": ["-O3", "-mcpu=cortex-a55", "-Wl,--export-dynamic-symbol=debug_hub_*"],
         "src": [
           "service/fpvos_view.c",
           "service/open8030_mac.c",
@@ -138,11 +139,12 @@
       "help": "The power the air unit sends its video with. Keep leaves it as it is. The air unit remembers it, and stays below it where its hardware or its heat ask for that."
     },
     "low_power": {
-      "type": "bool",
+      "type": "enum",
       "label": "Low power while disarmed",
-      "default": true,
+      "default": "Keep",
+      "options": ["Keep", "On", "Off"],
       "live": true,
-      "help": "The air unit sends at 25 mW until the flight controller is armed, which keeps it cooler. The air unit remembers this. Disarmed and too hot it does so in any case."
+      "help": "The air unit sends at 25 mW until the flight controller is armed, which keeps it cooler. Keep leaves it as it is. The air unit remembers this. Disarmed and too hot it does so in any case."
     }
   },
   "menu": [

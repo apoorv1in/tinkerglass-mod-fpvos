@@ -162,7 +162,8 @@ fpvos_air_want fpvos_setting_air(void) {
     char line[128];
     const int mw = atoi(setting(TG_FPVOS_AIR_POWER_KEY, line, sizeof line)); /* "Keep": 0 */
     fpvos_air_want w = { .power = mw == 25 || mw == 100 || mw == 200 ? mw : 0 };
-    w.low_power = *setting(TG_FPVOS_LOW_POWER_KEY, line, sizeof line) != '0';
+    const char *low = setting(TG_FPVOS_LOW_POWER_KEY, line, sizeof line); /* "1", "0": from when it was a switch */
+    w.low_power = !strncmp(low, "On", 2) || *low == '1' ? 1 : !strncmp(low, "Off", 3) || *low == '0' ? 0 : -1;
     return w;
 }
 
@@ -179,9 +180,13 @@ static pid_t child_start(const char *assets, int channel, int pair) {
     snprintf(a, sizeof a, "--assets=%s", assets);
     snprintf(c, sizeof c, "--channel=%d", channel);
     snprintf(w, sizeof w, "--width=auto:%d", fpvos_setting_width());
-    char *argv[9] = { (char *)"fpvos_view", (char *)"join", (char *)"--session", a, c, (char *)"--live-tx", w };
-    int n = 7;
+    char *argv[9] = { (char *)"fpvos_view", (char *)"join", (char *)"--session", a, c };
+    int n = 5;
+    /* No transmit while the contract has it off. join's own defaults set the gain and the front end for the board. */
+    if (TG_S2DSP_TX_LIVE) argv[n++] = (char *)"--live-tx";
+    argv[n++] = w;
     if (pair) argv[n++] = (char *)"--bind";
+    argv[n] = NULL;
     fflush(stdout);
     const pid_t parent = getpid(), pid = fork();
     if (pid == 0) {

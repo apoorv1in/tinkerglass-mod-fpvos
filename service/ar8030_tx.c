@@ -291,8 +291,8 @@ static size_t build_tx_on_spi_ex(uint8_t chain_mask, uint8_t gain_code, const ar
     out_words[n++] = 0x0780u;                  /* RFIC SPI bus framing header */
     out_words[n++] = rfic_word(0x7cu, 0x00u);  /* Bank 0: 5G TX chain blocks 0x10.. (ch0) / 0x38.. (ch1) */
     if (fe && fe->rx_off) {                    /* 5G RX chains of the transmitting RFIC off during TX */
-        if (cm & 1u) out_words[n++] = rfic_word(0x20u, 0x00u);
-        if (cm & 2u) out_words[n++] = rfic_word(0x28u, 0x00u);
+        if ((cm & 1u) || fe->rx_off > 1u) out_words[n++] = rfic_word(0x20u, 0x00u);
+        if ((cm & 2u) || fe->rx_off > 1u) out_words[n++] = rfic_word(0x28u, 0x00u);
     }
     if (cm & 1u) {
         out_words[n++] = rfic_word(0x17u, gain_code); /* 5G TX ch0 gain (stock L1C 0x12b28) */
@@ -361,8 +361,8 @@ int ar8030_s2_build_rfc_tx_prog_ex(uint8_t spi_port, uint8_t chain_mask,
 
     size_t n_rx = ar8030_s2_build_tx_off_spi(spi_rx, 12u);
     if (n_rx >= 4u && fe && fe->rx_off) {      /* stock RX restore (s2-docs 07 TX timeline) */
-        if (cm & 1u) { spi_rx[n_rx++] = rfic_word(0x20u, 0x01u); spi_rx[n_rx++] = rfic_word(0x21u, 0x7du); spi_rx[n_rx++] = rfic_word(0x21u, 0x7cu); }
-        if (cm & 2u) { spi_rx[n_rx++] = rfic_word(0x28u, 0x01u); spi_rx[n_rx++] = rfic_word(0x29u, 0x7du); spi_rx[n_rx++] = rfic_word(0x29u, 0x7cu); }
+        if ((cm & 1u) || fe->rx_off > 1u) { spi_rx[n_rx++] = rfic_word(0x20u, 0x01u); spi_rx[n_rx++] = rfic_word(0x21u, 0x7du); spi_rx[n_rx++] = rfic_word(0x21u, 0x7cu); }
+        if ((cm & 2u) || fe->rx_off > 1u) { spi_rx[n_rx++] = rfic_word(0x28u, 0x01u); spi_rx[n_rx++] = rfic_word(0x29u, 0x7du); spi_rx[n_rx++] = rfic_word(0x29u, 0x7cu); }
     }
     if (n_rx < 4u || n_on + n_rx > AR8030_S2_RFC_MAX_SPI_WORDS) return -5;
 
@@ -388,6 +388,7 @@ int ar8030_s2_build_rfc_tx_prog_ex(uint8_t spi_port, uint8_t chain_mask,
      *   3. Split 16-bit hardware wait = burst_ticks (<= 2.000 ms @ 122.88 MHz) + TXDFE/1 stop strobe
      *   4. TX gate OFF (+490 ticks = 4.0 us) + FEM switch back to RX
      *   5. Unconditional RFIC TX-off SPI burst (both 5G TX chains off, RX registers untouched)
+     * With tx_off_first: 5 and its SPI settle wait come between 3 and the RX restores of 4.
      * With rx_mute: ant 0/1 off between 2 and 3, on again after 5. */
     uint32_t tx_mask_sh = ((uint32_t)cm) << (18u + AR8030_S2_TXDFE_5G_LANE);
     uint16_t d = 0u;
@@ -413,14 +414,20 @@ int ar8030_s2_build_rfc_tx_prog_ex(uint8_t spi_port, uint8_t chain_mask,
         rem -= 0xffffu;
     }
     if (rem == 0u) rem = 1u;
-    if (d + 10u + (has_fem1 ? 1u : 0u) + (has_fem2 ? 1u : 0u) + (mute ? 2u : 0u) > AR8030_S2_RFC_MAX_DESC_WORDS) return -6;
+    if (d + 10u + (has_fem1 ? 1u : 0u) + (has_fem2 ? 1u : 0u) + (mute ? 2u : 0u) +
+        (fe && fe->tx_off_first ? 1u : 0u) > AR8030_S2_RFC_MAX_DESC_WORDS) return -6;
     out->desc_words[d++] = 0x38800000u | tx_mask_sh | rem; /* remainder on the TX gate (stock FUN_7301bdde) */
     out->desc_words[d++] = 0x300001eau | tx_mask_sh;
+    const int off_first = fe && fe->tx_off_first;
+    if (off_first) { /* the pins move only once the chip has stopped transmitting */
+        out->desc_words[d++] = rfc_spi_cmd(spi_port, (uint16_t)n_rx, off_spi_rx);
+        out->desc_words[d++] = AR8030_S2_RFC_SPI_WORD_TICKS * (uint32_t)n_rx;
+    }
     if (has_fem1) out->desc_words[d++] = 0x29000001u | ((uint32_t)fe->fem_bank1_rx << 16);
     if (has_fem2) out->desc_words[d++] = 0x2a000001u | ((uint32_t)fe->fem_bank2_rx << 16);
-    out->desc_words[d++] = rfc_spi_cmd(spi_port, (uint16_t)n_rx, off_spi_rx); /* TX off */
+    if (!off_first) out->desc_words[d++] = rfc_spi_cmd(spi_port, (uint16_t)n_rx, off_spi_rx); /* TX off */
     if (mute) {
-        out->desc_words[d++] = AR8030_S2_RFC_SPI_WORD_TICKS * (uint32_t)n_rx;
+        if (!off_first) out->desc_words[d++] = AR8030_S2_RFC_SPI_WORD_TICKS * (uint32_t)n_rx;
         out->desc_words[d++] = rfc_spi_cmd(AR8030_S2_RX_5G_SPI_PORT, 8u, off_unmute);
     }
     out->desc_words[d++] = 0x0000000au;

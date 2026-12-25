@@ -3,7 +3,8 @@
  *
  * A channel starts a session on it (fpvos_view session), in place of the one that runs. `channels --last` starts the
  * last channel without the list, `channels --pair` pairs: a row of its own on the mod's page. There is no scan: it would
- * take the radio, and an air unit is heard only on its own channel.
+ * take the radio, and an air unit is heard only on its own channel. Goggles that do not transmit (TG_S2DSP_TX_LIVE 0)
+ * cannot pair: there the pair row only says so.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -17,6 +18,7 @@
 
 #include "fpvos_channels.h"
 #include "fpvos_session.h"
+#include "preload/fpvos_paths.h"
 #include "tg_contract.h"
 #include "tg_fpvos_contract.h"
 #include "tg_status.h"
@@ -24,6 +26,7 @@
 #include "tgc.h"
 
 #define STOP_WAIT_S 60
+#define NOTE_WAIT_S 5
 
 enum { DO_NOTHING = 0, DO_WATCH, DO_PAIR };
 
@@ -82,6 +85,17 @@ static int list(tg_ui *ui, int *ch) {
     }
 }
 
+/* Pairing is answering the air unit: without transmit, only say so. The row is in mod.json, the same for all goggles. */
+static void refuse_pairing(tg_ui *ui) {
+    (void)tg_ui_load_palette(ui);
+    tg_ui_message(ui, "Pairing is not available", "fpvOS does not transmit on these goggles yet");
+    tg_ui_present(ui);
+    for (int i = 0; i < NOTE_WAIT_S * 10; i++) {
+        const int k = tg_ui_key(ui, 100);
+        if (k == TG_UI_BACK || k == TG_UI_EXIT) return;
+    }
+}
+
 /* End the running session: 0 once it has given the radio back. */
 static int stop_session(tg_ui *ui) {
     if (!runs()) return 0;
@@ -114,7 +128,8 @@ int main(int argc, char **argv) {
         tg_ui *ui = tg_ui_open_popup("fpvos_channels");
         if (!ui) return 1;
         tg_ui_key_sounds(ui);
-        if (pair) ch = TG_FPVOS_PAIRING_CHANNEL, what = DO_PAIR; /* air units pair on this one only */
+        if (pair && !TG_S2DSP_TX_LIVE) refuse_pairing(ui), what = DO_NOTHING; /* the channel and a session stay as they are */
+        else if (pair) ch = TG_FPVOS_PAIRING_CHANNEL, what = DO_PAIR; /* air units pair on this one only */
         else what = list(ui, &ch);
         if (what != DO_NOTHING && stop_session(ui) != 0) what = DO_NOTHING;
         tg_ui_close(ui);
@@ -124,6 +139,8 @@ int main(int argc, char **argv) {
         snprintf(text, sizeof text, "channel=%d\n", ch);
         if (tgc_write_str(path, text) != 0) return 1;
     }
-    execl(TG_PATH_CURRENT "/mods/fpvos/bin/fpvos_view", "fpvos_view", "session", what == DO_PAIR ? "--pair" : (char *)NULL, (char *)NULL);
+    char mod[256], bin[300];
+    snprintf(mod, sizeof mod, "%s/mods/fpvos", fpvos_current_dir());
+    execl(fpvos_view_bin(bin, sizeof bin, mod), "fpvos_view", "session", what == DO_PAIR ? "--pair" : (char *)NULL, (char *)NULL);
     return 127;
 }

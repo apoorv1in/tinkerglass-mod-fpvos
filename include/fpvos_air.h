@@ -27,7 +27,7 @@
 
 typedef struct {
     int power;      /* mW, 0: as it is */
-    int low_power;  /* low power while disarmed: 0, 1 */
+    int low_power;  /* low power while disarmed: 0, 1, -1: as it is */
 } fpvos_air_want;
 
 enum { FPVOS_AIR_ASK_POWER = 1, FPVOS_AIR_ASK_LOW = 2 };                     /* bits */
@@ -69,7 +69,7 @@ static inline int fpvos_air_power(fpvos_air *a, const fpvos_air_want *want, cons
 
     int ask = 0;
     if (want->power && r->power != want->power && fpvos_air_due(&a->power_tries, &a->power_us, now)) ask |= FPVOS_AIR_ASK_POWER;
-    if (r->low_setting >= 0 && r->low_setting != want->low_power && fpvos_air_due(&a->low_tries, &a->low_us, now)) ask |= FPVOS_AIR_ASK_LOW;
+    if (want->low_power >= 0 && r->low_setting >= 0 && r->low_setting != want->low_power && fpvos_air_due(&a->low_tries, &a->low_us, now)) ask |= FPVOS_AIR_ASK_LOW;
 
     int is = FPVOS_AIR_SAY_FULL;
     if (r->low_power < 0) return ask;

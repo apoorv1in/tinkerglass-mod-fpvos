@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: tinkerglass-org/tinkerglass
-          ref: eb2565f912d19e5fab2853eb9e11d4b196644c86
+          ref: 70677f476059f510d1d064966b65f890113ab0db
           path: tinkerglass
       - name: Run host C unit tests
         run: |
@@ -87,13 +87,36 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen -Ipreload -Itinkerglass/device/sdk \
             test/fpvos_aircraft_test.c -o /tmp/fpvos_aircraft_test
           /tmp/fpvos_aircraft_test
+          cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -Iinclude \
+            test/fpvos_l1c_n3_test.c -o /tmp/fpvos_l1c_g3_test
+          /tmp/fpvos_l1c_g3_test
+          cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -Iinclude -DS2_BOARD_N3 \
+            test/fpvos_l1c_n3_test.c -o /tmp/fpvos_l1c_n3_test
+          /tmp/fpvos_l1c_n3_test
+          cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -Iinclude -DS2_BOARD_N3 -DN3_TX_LIVE \
+            test/fpvos_l1c_n3_test.c -o /tmp/fpvos_l1c_n3_tx_test
+          /tmp/fpvos_l1c_n3_tx_test
+          cc -std=c11 -Wall -Wextra -Werror -Wno-unused-function -Iinclude -Igen -Itinkerglass/device/sdk -Itest/android \
+            -DGOGGLES3 test/fpvos_n3_host_test.c -lm -lpthread -o /tmp/fpvos_host_g3_test
+          /tmp/fpvos_host_g3_test
+          cc -std=c11 -Wall -Wextra -Werror -Wno-unused-function -Iinclude -Igen -Itinkerglass/device/sdk -Itest/android \
+            test/fpvos_n3_host_test.c -lm -lpthread -o /tmp/fpvos_host_n3_test
+          /tmp/fpvos_host_n3_test
+          cc -std=c11 -Wall -Wextra -Werror -Wno-unused-function -Iinclude -Igen -Itinkerglass/device/sdk -Itest/android \
+            -DN3_TX_LIVE test/fpvos_n3_host_test.c -lm -lpthread -o /tmp/fpvos_host_n3_tx_test
+          /tmp/fpvos_host_n3_tx_test
+  # one zip for each goggles model in mod.json (zv902, zv300). All three pins are the head of tinkerglass pull request
+  # 285, which was closed unmerged; move them to a commit on tinkerglass main that reads contract.json's per-model values.
   build:
     if: github.ref_type != 'tag'
-    uses: tinkerglass-org/tinkerglass/.github/workflows/mod-build.yaml@eb2565f912d19e5fab2853eb9e11d4b196644c86
+    uses: tinkerglass-org/tinkerglass/.github/workflows/mod-build.yaml@70677f476059f510d1d064966b65f890113ab0db
   release:
+    needs: test
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
       id-token: write
       attestations: write
-    uses: tinkerglass-org/tinkerglass/.github/workflows/mod-release.yml@eb2565f912d19e5fab2853eb9e11d4b196644c86
+    uses: tinkerglass-org/tinkerglass/.github/workflows/mod-release.yml@70677f476059f510d1d064966b65f890113ab0db
+    with:
+      mod-proxy: ""  # do not announce; remove once the release is meant for the tinkerglass listing

@@ -11,6 +11,10 @@ recorded ones.
 
 How it works: [architecture.md](architecture.md).
 
+**Goggles N3:** this file is about the Goggles 3. On the N3 the port is receive only (transmit off, so no pairing, link or
+live video): [n3.md](n3.md). Remaining tests: [n3-test-plan.md](n3-test-plan.md). Transmit: [n3-tx.md](n3-tx.md). ADB
+and debugging: [n3-debug.md](n3-debug.md).
+
 ## Running it
 
 From the goggles: FPVOS in Select Aircraft starts the last channel; Mods > fpvOS has the channel list and, next to it, Pair. Another

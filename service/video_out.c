@@ -33,6 +33,7 @@
 #include "fpvos_panel.h"
 #include "panel_out.h"
 #include "tg_contract.h"
+#include "tg_fpvos_contract.h"
 
 /* VC8000D / DUSS HAL descriptor layout (zv902 fw 01.00.1600) */
 #define STRM_DESC_SZ  0x1c8u
@@ -192,6 +193,21 @@ static uint64_t mono_us(void) {
 }
 
 static int align_up(int v, int a) { return (v + a - 1) & ~(a - 1); }
+
+#if TG_S2DSP_BOARD_N3
+/* N3: libduml_vcodec's debug hub asserts when a process other than DJI's opens
+ * the decoder (its inotify watch fails). The hub only writes debug dumps, and
+ * every caller takes 0 as success, so stand in for it. mod.json exports these
+ * names (--export-dynamic-symbol) so they bind before libcodec_debug_hub.so. */
+#define HUB_STUB(name) int name(void); int name(void) { return 0; }
+HUB_STUB(debug_hub_init)
+HUB_STUB(debug_hub_deinit)
+HUB_STUB(debug_hub_set_dump_enable)
+HUB_STUB(debug_hub_set_dump_disable)
+HUB_STUB(debug_hub_dump_debuggerd)
+HUB_STUB(debug_hub_dump_frame_buffer)
+HUB_STUB(debug_hub_dump_stream_buffer)
+#endif
 
 static int hal_load_once(void) {
     if (H.loaded) return H.loaded > 0 ? 0 : -1;
@@ -780,7 +796,7 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
     atomic_init(&v->stop, 0);
     const char *limit = getenv("FPVOS_ENLARGE"); /* bench: so many pictures, then as if the engine failed; 0: none */
     v->big_limit = limit ? (uint32_t)strtoul(limit, NULL, 0) : UINT32_MAX;
-    v->big = width == FPVOS_ENLARGE_FROM_W && height == FPVOS_ENLARGE_FROM_H && v->big_limit && fpvos_enlarge_open(&v->enlarge, g_hal_lib) == 0;
+    v->big = !TG_S2DSP_BOARD_N3 && width == FPVOS_ENLARGE_FROM_W && height == FPVOS_ENLARGE_FROM_H && v->big_limit && fpvos_enlarge_open(&v->enlarge, g_hal_lib) == 0;
     const int show_w = v->big ? FPVOS_ENLARGE_TO_W : width, show_h = v->big ? FPVOS_ENLARGE_TO_H : height;
 
     if (hide_gui) {
@@ -805,7 +821,8 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
         goto fail;
     }
 
-    v->panel_known = panel_out_open(&v->panel, g_hal_lib, v->disp) == 0;
+    v->panel_known = !TG_S2DSP_BOARD_N3 && /* the N3 panel runs at 60 Hz, not 100 */
+        panel_out_open(&v->panel, g_hal_lib, v->disp) == 0;
 
     if (H.device_open("/dev/ion0", &zero, &v->ion) != 0 ||
         H.device_start(v->ion, &zero) != 0) {

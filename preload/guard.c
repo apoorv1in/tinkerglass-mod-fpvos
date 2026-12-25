@@ -21,6 +21,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "fpvos_paths.h"
 #include "fpvos_session.h"
 #include "osd.h"
 #include "tg_fpvos_contract.h"
@@ -29,6 +30,7 @@
 #define ROUND_MS     250
 #define RETRY_ROUNDS 120 /* 30 s: a restore takes up to about 25 s */
 #define TRIES        3
+#define OPEN_ROUNDS  40  /* 10 s for DJI's UI to start telling; then warn that arming is not seen */
 
 static const tg_host *H;
 static char g_run[200], g_bin[300];
@@ -109,16 +111,20 @@ static void *guard_thread(void *arg) {
         file(flying, sizeof flying, TG_FPVOS_FLYING_FILE) || file(status, sizeof status, TG_HOME_STATUS)) return NULL;
     (void)unlink(flying);
     if (!fpvos_lock_held(lock)) (void)unlink(status); /* why an earlier session failed */
-    int ui = 0;
+    int ui = 0, blind = 0;
     for (;;) {
+        /* DJI's UI is left alone where its offsets are not checked (N3): no OSD or recorder. The look for
+         * an armed aircraft needs no offset, only functions by name, and runs there too, as does the restore below. */
         if (!ui && stock_osd_start(H) == 0) {
             ui = 1;
-            record_start(H);
+            if (TG_OSD_UI_ENABLED) record_start(H);
         }
+        if (!ui && blind < OPEN_ROUNDS && ++blind == OPEN_ROUNDS)
+            TG_LOG(H, TG_WARN, "DJI's UI does not tell: an armed O4 aircraft will not stop a session");
         const int on = fpvos_lock_held(lock);
         stock_osd_session(on);
-        if (ui) {
-            stock_osd_watch();
+        if (ui) stock_osd_watch();
+        if (ui && TG_OSD_UI_ENABLED) {
             record_step(on);
         }
         flying_step(flying);
@@ -134,7 +140,7 @@ void guard_start(const tg_host *host) {
     pthread_t t;
     if (H->path(TG_PATH_KIND_RUN, NULL, g_run, sizeof g_run) <= 0 ||
         H->path(TG_PATH_KIND_FILES, NULL, files, sizeof files) <= 0) return;
-    snprintf(g_bin, sizeof g_bin, "%s/bin/fpvos_view", files);
+    (void)fpvos_view_bin(g_bin, sizeof g_bin, files);
     if (pthread_create(&t, NULL, guard_thread, NULL) == 0) pthread_detach(t);
     else TG_LOG(H, TG_ERROR, "no guard: a killed session would keep the radio until a restart");
 }

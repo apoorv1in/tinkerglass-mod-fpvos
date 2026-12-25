@@ -28,6 +28,7 @@
 #include "fpvos_reply.h"
 #include "fpvos_osd_link.h"
 #include "fpvos_rx.h"
+#include "fpvos_join_defaults.h"
 #include "fpvos_rx_gain.h"
 #include "fpvos_session.h"
 #include "fpvos_view_internal.h"
@@ -60,7 +61,7 @@
 #define JOIN_KEY_WAIT_US    1500000u /* pictures held back for one at most this long */
 #define JOIN_VIDEO_EVERY_US 1000000u /* linked for so long without video: tell the air unit again to send it */
 #define JOIN_KEY_MIN_BYTES  1000u    /* video in that time that says the rate is one we can decode */
-#define JOIN_LOST_US        5000000u /* live TX stops after this long without an on-rhythm burst */
+#define JOIN_LOST_US        5000000u /* live TX, or a session, stops after this long without an on-rhythm burst */
 #define JOIN_LOCK_FRAMES    200u
 #define JOIN_SEEK_FRAMES    100u    /* the modem needs some 20 */
 #define JOIN_SEEK_TRIES     10
@@ -1108,8 +1109,11 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
                 fe->fem_bank2_en = 1u; fe->fem_bank2_tx = (uint8_t)t2; fe->fem_bank2_rx = (uint8_t)r2;
             }
         }
-        else if (!strcmp(a, "--rx-off")) fe->rx_off = 1u;   /* ant 2/3 */
-        else if (!strcmp(a, "--no-rx-mute")) fe->rx_mute = 0u; /* ant 0/1 */
+        else if (!strcmp(a, "--rx-off")) fe->rx_off = TG_S2DSP_BOARD_N3 ? 2u : 1u;   /* ant 2/3 */
+        else if (!strcmp(a, "--no-rx-mute")) { /* ant 0/1; on the N3 they are on the chip that transmits */
+            fe->rx_mute = 0u;
+            if (TG_S2DSP_BOARD_N3) fe->rx_off = 0u;
+        }
         else if (i == 2 && !strcmp(a, "--session")) { /* handled by cmd_join */ }
         else if (!strcmp(a, "--free-run") || !strcmp(a, "--no-seek") || !strcmp(a, "--no-both") || !strcmp(a, "--no-follow") || !strncmp(a, "--width=", 8) || !strncmp(a, "--video=", 8) || !strcmp(a, "--free-panel") ||
                  !strcmp(a, "--quad")) { /* handled by cmd_join */ }
@@ -1454,8 +1458,8 @@ static void *join_ctl_worker(void *arg) {
             if (c->heard_us == 0u || (st.bursts_locked != c->heard_n && st.rhythm_locked && st.rms_us < 5.0)) {
                 c->heard_n = st.bursts_locked;
                 c->heard_us = now;
-            } else if (c->live_tx && !c->free_run && now - c->heard_us > JOIN_LOST_US) {
-                printf("join: air unit lost for %u s, stopping TX\n", (unsigned)(JOIN_LOST_US / 1000000u));
+            } else if ((c->live_tx || c->session) && !c->free_run && now - c->heard_us > JOIN_LOST_US) { /* receive only too */
+                printf("join: air unit lost for %u s, stopping%s\n", (unsigned)(JOIN_LOST_US / 1000000u), c->live_tx ? " TX" : "");
                 fflush(stdout);
                 c->end = unpaired ? FPVOS_END_NO_AIR_UNIT : FPVOS_END_LOST; /* the session goes on pairing until it was taken */
                 g_stop = 1;
@@ -1623,20 +1627,14 @@ int cmd_join(int argc, char **argv) {
     const char *assets = NULL;
     int bind = 0, live = 0, ok = 1;
     uint8_t ch = (uint8_t)TG_FPVOS_OPEN8030_DEFAULT_CHANNEL;
-    uint8_t gain = AR8030_S2_TX_GAIN_SAFE_MAX;
+    uint8_t gain = AR8030_S2_TX_GAIN_SAFE_MIN;
     uint32_t ant = 1u, secs = 0u;
     int32_t lat = (int32_t)TG_S2DSP_L1C_LITE_RFC_LATENCY_TICKS;
     uint32_t slots[2] = { S2_TX_SLOT0, S2_TX_SLOT1 };
     ar8030_s2_rfc_tx_fe_opts fe;
     memset(&fe, 0, sizeof fe);
-    /* Goggles 3 5.8 GHz Band-4 Bank-1 external FEM: Ch0 PA TX = 0x57, RX restore = 0x4b */
-    fe.fem_bank1_en = 1u;
-    fe.fem_bank1_tx = 0x57u;
-    fe.fem_bank1_rx = 0x4bu;
-    fe.fem_bank2_en = 1u; /* 6 to 7 dB more on air */
-    fe.fem_bank2_tx = 0x01u;
-    fe.fem_bank2_rx = 0x02u;
-    fe.rx_mute = 1u; /* the video after our reply comes out cleaner (s2-docs 07) */
+    /* The external 5.8 GHz amplifiers: antenna 0 transmits, then all receive (contract) */
+    fpvos_join_tx_defaults(&fe, &gain, TG_S2DSP_BOARD_N3);
     join_ctx *c = calloc(1, sizeof *c);
     if (!c) return 1;
     c->carrier_hz = JOIN_CARRIER_HZ;
@@ -1646,8 +1644,30 @@ int cmd_join(int argc, char **argv) {
     c->ul_us = 3285.0; /* on air some 20 us later: the latency was calibrated on leakage (docs/status.md) */
     (void)fpvos_rate_parse(&c->rate, "auto"); /* --mcs= is for the bench */
     join_fill_args(argc, argv, &ok, &assets, &bind, &ch, &gain, &live, &ant, &c->carrier_hz, &lat, &c->ul_us, slots, &secs, &fe, &c->rate);
+    /* The ring holds antennas 0 and 1, and the DSP is started on it only: --ant=auto means both. Antennas 2 and 3 alone are
+     * not received: the DSP would be given antenna 0. */
+    if (ant == 0xffu) ant = 1u;
+    if (ant >= 2u) {
+        fprintf(stderr, "join: --ant=2 and 3 alone are not received; --quad uses all four\n");
+        ok = 0;
+    }
     /* Receive from the radio's IQ dump ring. */
     uint32_t stream_f = ant < 4u ? S2_STREAM_F_RING : 0u;
+#if TG_S2DSP_BOARD_N3
+    if (fe.fem_bank2_en) {
+        fprintf(stderr, "join: the amplifier options for GPIO bank 2 are for the Goggles 3\n");
+        ok = 0;
+    }
+#endif
+    if (!fpvos_tx_gain_allowed(gain, TG_S2DSP_BOARD_N3)) {
+        fprintf(stderr, "join: --tx-gain above 0x%02x is not allowed on these goggles (contract.json: tx_safe_gain_max)\n",
+                (unsigned)TG_S2DSP_TX_SAFE_GAIN_MAX);
+        ok = 0;
+    }
+    if (live && !TG_S2DSP_TX_LIVE) {
+        fprintf(stderr, "join: transmitting is not enabled on these goggles (contract.json: tx_live)\n");
+        ok = 0;
+    }
     int comb_ants = 2;
     c->seek = !bind; /* what is known is the air unit from before */
     for (int i = 2; i < argc; i++) {
@@ -1715,9 +1735,12 @@ int cmd_join(int argc, char **argv) {
         ok = 0;
     }
     if (ant == 2u || ant == 3u) fe.rx_mute = 0u; /* it is for ant 0 and 1 */
+#if !TG_S2DSP_BOARD_N3
     if (comb_ants == 4) fe.rx_off = 1u; /* RFIC1 hosts ANT2/3 RX + 5.8 GHz TX: mute ANT2/3 during TX */
-    if (comb_ants == 4 && stream_f && fe.rx_mute) stream_f |= S2_STREAM_F_QUAD;
-    else if (comb_ants == 2 && stream_f && ant < 2u && fe.rx_mute) stream_f |= S2_STREAM_F_BOTH;
+#endif
+    const int muted = fe.rx_mute || (TG_S2DSP_BOARD_N3 && ant != 2u && ant != 3u && fe.rx_off == 2u); /* ant 0/1, while we reply */
+    if (comb_ants == 4 && stream_f && muted) stream_f |= S2_STREAM_F_QUAD;
+    else if (comb_ants == 2 && stream_f && ant < 2u && muted) stream_f |= S2_STREAM_F_BOTH;
     if (c->width && !c->widths.fixed && c->probe) c->width = 0;
     if (c->width && c->widths.fixed && c->rate.max > fpvos_rate_index(8)) c->rate.max = fpvos_rate_index(8); /* a wide link's highest */
     if (c->width && (!stream_f || ant > 1u || comb_ants != 2 || (c->widths.fixed && !c->seek) || c->probe_width)) { /* else the search begins with the link: join_width_seek() */
@@ -1727,7 +1750,7 @@ int cmd_join(int argc, char **argv) {
     if (!ok || !assets || lat < -100000 || lat > 4 * 122880 || c->ul_us < 0.0 || c->ul_us > 20000.0) {
         fprintf(stderr, "usage: fpvos_view join --assets=DIR [--live-tx] [--bind] [--channel=N] [--seconds=N]\n"
                         "         [--mcs=-1|0|3|5|6|8|10|auto[:MAX]] [--width=5|10|20|40|auto:MAX] [--video=1280x720@90 [--free-panel]]\n"
-                        "         [--ant=0..3|auto] [--no-both|--quad] [--no-seek] [--no-follow] [--no-rx-mute] [--rx-off]\n"
+                        "         [--ant=0|1|auto] [--no-both|--quad] [--no-seek] [--no-follow] [--no-rx-mute] [--rx-off]\n"
                         "         [--tx-gain=0x00..0x15] [--fem2=TX:RX] [--ul-us=US] [--latency=TICKS] [--carrier-hz=HZ] [--slots=A,B]\n"
                         "         [--free-run]\n");
         free(c);
@@ -1938,7 +1961,7 @@ int cmd_join(int argc, char **argv) {
     /* 3. Epoch loop: a reply in both slots, anchor, then duplex-stream; the modem makes the others. */
     uint64_t t_start = join_now_us();
     c->gain_ant = ant;
-    c->gain_down = fe.rx_mute ? S2_RXGAIN_AUTO : 0u; /* the bridge would take our replies for the air unit */
+    c->gain_down = S2_RXGAIN_AUTO; /* 0 steps down would be the highest gain there is */
     c->gain_req = !c->free_run;
     int stream_ok = cfg_ok;
     uint32_t epoch_frames = S2_DUPLEX_CONTINUOUS;

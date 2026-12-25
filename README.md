@@ -11,6 +11,9 @@ digital FPV links directly on the goggles' **Sparrow2 (C5) CEVA-XC DSP**.
 > This needs assets that are not in this repository, made for that air unit.
 > See [docs/status.md](docs/status.md).
 
+**Goggles N3 (`zv300`, firmware `01.00.0900`):** a port is in progress. It is receive only: transmit is switched off,
+so there is no pairing, link or live video on it yet. See [docs/n3.md](docs/n3.md).
+
 ## Architecture at a glance
 
 ```text
@@ -57,6 +60,10 @@ ln -s /path/to/tinkerglass-mod-fpvos mods-external/fpvos
 
 - [Architecture and air interface](docs/architecture.md)
 - [Status, how to run it, open items](docs/status.md)
+- [Goggles N3: what works, differences, limits](docs/n3.md)
+- [Goggles N3: test plan](docs/n3-test-plan.md)
+- [Goggles N3: transmit, known and unknown](docs/n3-tx.md)
+- [Goggles N3: enabling ADB and debugging over USB](docs/n3-debug.md)
 - [Sparrow2 DSP & M7 staging notes](dsp/README.md)
 - [Agent & contributor rules](AGENTS.md)
 
