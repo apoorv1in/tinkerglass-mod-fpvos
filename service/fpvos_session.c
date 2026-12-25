@@ -289,11 +289,12 @@ static pid_t child_start(const char *assets, int channel, int pair, const ar8030
     snprintf(a, sizeof a, "--assets=%s", assets);
     snprintf(c, sizeof c, "--channel=%d", channel);
     snprintf(w, sizeof w, "--width=auto:%d", fpvos_setting_width());
-    char *argv[11] = { (char *)"fpvos_view", (char *)"join", (char *)"--session", a, c };
+    char *argv[12] = { (char *)"fpvos_view", (char *)"join", (char *)"--session", a, c };
     int n = 5;
     /* No transmit while the contract has it off. join's own defaults set the gain and the front end for the board. */
     if (TG_S2DSP_TX_LIVE) argv[n++] = (char *)"--live-tx";
     argv[n++] = w;
+    argv[n++] = (char *)"--quad"; /* all four antennas, at every width */
     if (pair) argv[n++] = (char *)"--bind";
     if (mode->width && TG_S2DSP_TX_LIVE) { /* asking takes transmit */
         snprintf(v, sizeof v, "--video=%ux%u@%u", (unsigned)mode->width, (unsigned)mode->height, (unsigned)mode->fps);

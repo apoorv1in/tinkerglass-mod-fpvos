@@ -181,6 +181,7 @@ static void receiver_start(void) {
         const char *a = receiver_args(pair, 0u);
         assert(!strncmp(a, " fpvos_view join --session ", 27) && strstr(a, " --assets=/assets ") && strstr(a, " --channel=24 "));
         assert(strstr(a, " --width=auto:20 "));
+        assert(strstr(a, " --quad "));
         assert(!!strstr(a, " --bind ") == pair);
         assert(!!strstr(a, " --live-tx ") == !!TG_S2DSP_TX_LIVE);
         /* gain and front end are join's own defaults (join_defaults()); nothing that join no longer takes */
@@ -209,6 +210,8 @@ static void join_defaults(void) {
     assert(gain == 0x15u && fe.fem_bank2_en && !fe.tx_off_first && !fe.rx_off && fe.rx_mute);
     assert(fe.fem_bank1_tx == 0x57u && fe.fem_bank1_rx == 0x4bu);
 #endif
+    /* the session's --width needs this on either goggles */
+    assert(fpvos_join_reply_muted(&fe, 1u, TG_S2DSP_BOARD_N3));
 }
 
 static void paths(void) {

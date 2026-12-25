@@ -102,6 +102,14 @@ They come after the menu and HUD above work on the goggles. A row stays hidden u
 | System tab: clock, country, time zone, version, build, debug | Pending | Country decides the allowed channels |
 | Serial tab: flight controller data received, frames, rate | Pending | |
 
+## Upstream merged 2026-12-25
+
+| Item | State |
+|---|---|
+| All four antennas in the menu's session (`--quad`), at 5 MHz with transmit off | Built, untested on the N3 |
+| Four antennas on 10/20/40 MHz (needs transmit) | Not tried on the N3; upstream has not flown it |
+| Radio commands not run twice, only the one USB device taken | Built, untested on the N3 |
+
 ## Added 2026-12-25
 
 | Item | Status | Note |

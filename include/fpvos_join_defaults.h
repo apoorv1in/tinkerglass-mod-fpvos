@@ -14,6 +14,12 @@ static inline int fpvos_tx_gain_allowed(uint8_t gain, int n3) {
     return gain <= (n3 ? TG_S2DSP_TX_SAFE_GAIN_MAX : AR8030_S2_TX_GAIN_SAFE_MAX);
 }
 
+/* Whether antennas 0 and 1 are off or muted while we reply: combining antennas and a wider link are built on that. The N3
+ * turns them off (rx_off 2), the G3 mutes them (rx_mute). ant is the one antenna asked for. */
+static inline int fpvos_join_reply_muted(const ar8030_s2_rfc_tx_fe_opts *fe, uint32_t ant, int n3) {
+    return fe->rx_mute || (n3 && ant != 2u && ant != 3u && fe->rx_off == 2u);
+}
+
 /* fe zeroed by the caller */
 static inline void fpvos_join_tx_defaults(ar8030_s2_rfc_tx_fe_opts *fe, uint8_t *gain, int n3) {
     fe->fem_bank1_en = 1u;
