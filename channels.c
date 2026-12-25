@@ -2,8 +2,8 @@
  * channels.c — the channel list: what the menu and the FPVOS row in Select Aircraft open.
  *
  * A channel starts a session on it (fpvos_view session), in place of the one that runs. `channels --last` starts the
- * last channel without the list, `channels --pair` pairs: a row of its own on the mod's page. There is no scan: it would
- * take the radio, and an air unit is heard only on its own channel. Goggles that do not transmit (TG_S2DSP_TX_LIVE 0)
+ * last channel without the list, `channels --pair` pairs: a row of its own on the mod's page. An air unit is heard only on
+ * its own channel: a session stays on the last one, and Find Air Unit in the HUD's menu tries the others. Goggles that do not transmit (TG_S2DSP_TX_LIVE 0)
  * cannot pair: there the pair row only says so.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -50,6 +50,7 @@ static int list(tg_ui *ui, int *ch) {
     int sel = 1 + fpvos_ch_row(*ch);
     for (;;) {
         const int on = runs();
+        if (on) *ch = fpvos_ch_load(g_data);    /* the session may have found the air unit on another */
         char label[FPVOS_NCH][32], now[16];
         char mlabel[FPVOS_NCH][40];
         int move[2 * FPVOS_NCH + 2];                /* by row: the channel to move the air unit to, 0: none */
@@ -59,7 +60,7 @@ static int list(tg_ui *ui, int *ch) {
         memset(move, 0, sizeof move);
         it[n++] = (tg_ui_item){ .label = "Channel of the air unit", .kind = TG_ITEM_HEADER };
         for (int i = 0; i < FPVOS_NCH; i++) {
-            snprintf(label[i], sizeof label[i], "CH %d   %d MHz", FPVOS_CH[i].index, FPVOS_CH[i].mhz);
+            snprintf(label[i], sizeof label[i], "CH %d   %d MHz", FPVOS_CH[i].number, FPVOS_CH[i].mhz);
             const int last = FPVOS_CH[i].index == *ch;
             it[n++] = (tg_ui_item){ .label = label[i], .kind = TG_ITEM_ACTION,
                                     .tag = !last ? NULL : on ? "on air" : "last" };
@@ -68,14 +69,14 @@ static int list(tg_ui *ui, int *ch) {
             it[n++] = (tg_ui_item){ .label = "Move the air unit and follow it", .kind = TG_ITEM_HEADER };
             for (int i = 0; i < FPVOS_NCH; i++) {
                 if (FPVOS_CH[i].index == *ch) continue;
-                snprintf(mlabel[i], sizeof mlabel[i], "Move to CH %d   %d MHz", FPVOS_CH[i].index, FPVOS_CH[i].mhz);
+                snprintf(mlabel[i], sizeof mlabel[i], "Move to CH %d   %d MHz", FPVOS_CH[i].number, FPVOS_CH[i].mhz);
                 move[n] = FPVOS_CH[i].index;
                 it[n++] = (tg_ui_item){ .label = mlabel[i], .kind = TG_ITEM_ACTION };
             }
         }
         if (sel >= n) sel = 1;
 
-        snprintf(now, sizeof now, "CH %d", *ch);
+        snprintf(now, sizeof now, "CH %d", fpvos_ch_number(*ch));
         const uint32_t dot = on ? TG_UI_DOT_GREEN : TG_UI_DOT_GREY;
         const tg_ui_tab tab = { .label = "Channels", .icon = TG_ICON_PICTURE, .dot = on ? TG_UI_DOT_GREEN : 0 };
         const tg_ui_line live[2] = { { .label = "Mode", .value = on ? "fpvOS" : "O4", .dot = dot },
@@ -146,7 +147,7 @@ int main(int argc, char **argv) {
         if (!ui) return 1;
         tg_ui_key_sounds(ui);
         if (pair && !TG_S2DSP_TX_LIVE) refuse_pairing(ui), what = DO_NOTHING; /* the channel and a session stay as they are */
-        else if (pair) ch = TG_FPVOS_PAIRING_CHANNEL, what = DO_PAIR; /* air units pair on this one only */
+        else if (pair) what = DO_PAIR; /* the session pairs on the pairing channel, then moves the air unit to this one */
         else what = list(ui, &ch);
         if (what != DO_NOTHING && what != DO_MOVE && stop_session(ui) != 0) what = DO_NOTHING;
         tg_ui_close(ui);

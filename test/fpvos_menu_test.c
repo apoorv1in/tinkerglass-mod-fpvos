@@ -102,8 +102,15 @@ static void test_unlinked(void) {
     go(0, "Bind");
     key(FPVOS_KEY_OK, 1);
     assert(take_send().type == FPVOS_ACT_BIND);
+    go(0, "Find Air Unit");
+    key(FPVOS_KEY_OK, 1);
+    assert(take_send().type == FPVOS_ACT_SEARCH);
+    w.searching = 9;
+    assert(!find(FPVOS_TAB_RADIO, "Find Air Unit")->action && !strcmp(find(FPVOS_TAB_RADIO, "Find Air Unit")->value, "SEARCHING CH 9"));
+    w.searching = 0;
     w.can_send = 0;
     assert(find(FPVOS_TAB_RADIO, "Bind")->disabled);
+    assert(find(FPVOS_TAB_RADIO, "Find Air Unit")->action); /* it only listens */
 }
 
 static void test_rows(void) {

@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "fpvos_hud.h"
+#include "fpvos_channels.h"
 #include "fpvos_menu.h"
 
 #define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
@@ -52,6 +53,7 @@ static const setting_t SETTINGS[] = {
     { FPVOS_SET_STANDBY, "Auto Standby", "standby", CMD_STANDBY, 1, 0 },
     { FPVOS_SET_CHANNEL, "Channel", "", 0, 0, 0 },
     { FPVOS_SET_BIND, "Bind", "", 0, 0, 0 },
+    { FPVOS_SET_SEARCH, "Find Air Unit", "", 0, 0, 0 },
 };
 
 static const char *const R_NO_LINK = "Connect an air unit.";
@@ -325,7 +327,7 @@ void fpvos_menu_list(const fpvos_menu *m, const fpvos_menu_world *w, int id, fpv
     }
     case FPVOS_SET_CHANNEL:
         for (int i = 0; i < w->channel_count; i++) {
-            snprintf(t, sizeof t, "CH %u %u", w->channels[i], w->mhz[i]);
+            snprintf(t, sizeof t, "CH %d %u", fpvos_ch_number(w->channels[i]), w->mhz[i]);
             add(c, w->channels[i], t);
         }
         break;
@@ -436,6 +438,13 @@ static void radio_rows(const fpvos_menu *m, const fpvos_menu_world *w, fpvos_men
         r->action = 1;
         snprintf(r->value, sizeof r->value, "%s", w->binding ? "PAIRING" : "OK: BIND");
         if (!w->can_send) { r->disabled = 1; r->action = 0; r->reason = R_NO_TX; }
+        /* listening only, so also with transmit off; pairing has a channel of its own */
+        r = row_new(out, n, "Find Air Unit");
+        r->id = FPVOS_SET_SEARCH;
+        r->action = !w->binding && !w->searching;
+        r->disabled = w->binding;
+        if (w->searching) snprintf(r->value, sizeof r->value, "SEARCHING CH %d", w->searching);
+        else snprintf(r->value, sizeof r->value, "OK: SEARCH");
     }
     control(m, w, out, n, FPVOS_SET_CHANNEL, !w->linked ? R_NO_LINK : w->can_send ? NULL : R_NO_TX);
     LATER("Channel Hop");
@@ -763,6 +772,9 @@ void fpvos_menu_key(fpvos_menu *m, const fpvos_menu_world *w, fpvos_btn key) {
     case FPVOS_KEY_OK:
         if (r && r->action && r->id == FPVOS_SET_BIND) {
             const fpvos_menu_act a = { .type = FPVOS_ACT_BIND };
+            act(m, &a);
+        } else if (r && r->action && r->id == FPVOS_SET_SEARCH) {
+            const fpvos_menu_act a = { .type = FPVOS_ACT_SEARCH };
             act(m, &a);
         } else if (r && r->editable) {
             fpvos_menu_choices c;

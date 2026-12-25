@@ -54,7 +54,7 @@ fpvos_view join --assets=DIR --live-tx --seconds=16 --width=auto:20   # as the m
 ```
 
 - Start the pairing run, then press the air unit's button. The other way round, wait 8 s after its `pairing: start`: before
-  that it cannot be locked to. It pairs on CH 15 only.
+  that it cannot be locked to. It pairs on CH 11 (table index 15) only.
 - Without `--live-tx` nothing is transmitted. The other defaults are what the menu uses, but for the width.
 - `--ant=1` is the default: on the bench antennas 0 and 2 clip the converter. It is what the search for the rhythm from samples listens to; once
   the DSP runs, antennas 0 and 1 are added up. `--no-both` keeps to the one.
@@ -146,8 +146,8 @@ goggles' 2D engine (`fpvos_enlarge.h`), 2.4 ms a picture. Should that fail, the 
 
 **Channel move** (not tried on an air unit). While a session is linked, the channel list offers "Move to CH n": the
 receiver sends the air unit the list of that one channel (`0x29`) and a second later the move (`0x21`), then starts again
-there. The air unit forgets a move when it restarts, so after one the session listens on that channel and on CH 15 in turn
-until it hears it.
+there. The air unit forgets a move when it restarts, and the session stays on the last channel: **Find Air Unit** in the
+HUD's Radio tab tries the listed channels.
 
 Recording samples: `FPVOS_JOIN_RING=FILE` keeps the last `FPVOS_JOIN_RING_N` slots (64 KB each) and writes them at the end.
 With `FPVOS_JOIN_RING_BAD=10` it waits for a second in which 10 % of the blocks fail, has the DSP send samples again and

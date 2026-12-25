@@ -172,7 +172,7 @@
     },
     {
       "label": "Pair fpvOS",
-      "subtitle": "On CH 15. Choose this, then press the air unit's pairing button",
+      "subtitle": "Pairs on CH 11. Choose this, then press the air unit's pairing button",
       "icon": "assets/icon.rgba",
       "run": "channels",
       "args": ["--pair"],

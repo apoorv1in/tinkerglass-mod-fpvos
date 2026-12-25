@@ -284,17 +284,23 @@ static int left(void) {
     return fpvos_run_file(p, sizeof p, TG_FPVOS_LEAVE_FILE) == 0 && unlink(p) == 0;
 }
 
-static pid_t child_start(const char *assets, int channel, int pair, const ar8030_picture_mode *mode) {
+/* then: the channel to move to once paired, -1: stay */
+static pid_t child_start(const char *assets, int channel, int pair, int then, const ar8030_picture_mode *mode) {
     char a[360], c[24], w[24], v[40];
     snprintf(a, sizeof a, "--assets=%s", assets);
     snprintf(c, sizeof c, "--channel=%d", channel);
     snprintf(w, sizeof w, "--width=auto:%d", fpvos_setting_width());
-    char *argv[12] = { (char *)"fpvos_view", (char *)"join", (char *)"--session", a, c };
+    char *argv[14] = { (char *)"fpvos_view", (char *)"join", (char *)"--session", a, c };
     int n = 5;
     /* No transmit while the contract has it off. join's own defaults set the gain and the front end for the board. */
     if (TG_S2DSP_TX_LIVE) argv[n++] = (char *)"--live-tx";
     argv[n++] = w;
     argv[n++] = (char *)"--quad"; /* all four antennas, at every width */
+    char t[24];
+    if (pair && then >= 0) {
+        snprintf(t, sizeof t, "--then=%d", then);
+        argv[n++] = t;
+    }
     if (pair) argv[n++] = (char *)"--bind";
     if (mode->width && TG_S2DSP_TX_LIVE) { /* asking takes transmit */
         snprintf(v, sizeof v, "--video=%ux%u@%u", (unsigned)mode->width, (unsigned)mode->height, (unsigned)mode->fps);
@@ -377,11 +383,11 @@ int cmd_session(int argc, char **argv) {
     (void)left(); /* meant for an earlier one */
     fpvos_setting_hud(assets);
     int ch = fpvos_ch_load(assets);
-    int other = -1;                 /* after a move: also listen there, for an air unit that has restarted */
+    int then = ch; /* the goggles' channel when pairing was asked for */
     ar8030_picture_mode missing;    /* the resolution the air unit does not have */
     memset(&missing, 0, sizeof missing);
     char name[48];
-    snprintf(name, sizeof name, "%sCH %d", pair ? "Pairing on " : "", ch);
+    snprintf(name, sizeof name, "%sCH %d", pair ? "Pairing on " : "", fpvos_ch_number(pair ? TG_FPVOS_PAIRING_CHANNEL : ch));
 
     fpvos_session_policy policy = { 0 };
     const char *detail = name;
@@ -392,7 +398,8 @@ int cmd_session(int argc, char **argv) {
         const int64_t t0 = mono_ms();
         ar8030_picture_mode mode = fpvos_setting_video();
         if (!memcmp(&mode, &missing, sizeof mode)) memset(&mode, 0, sizeof mode);
-        const pid_t pid = child_start(assets, ch, pair, &mode);
+        const pid_t pid = child_start(assets, pair ? TG_FPVOS_PAIRING_CHANNEL : ch, pair,
+                                      then != TG_FPVOS_PAIRING_CHANNEL && fpvos_ch_row(then) >= 0 ? then : -1, &mode); /* they pair on one only */
         if (pid < 0) {
             printf("session: fork: %s\n", strerror(errno));
             code = -1;
@@ -402,18 +409,12 @@ int cmd_session(int argc, char **argv) {
         if (g_stop) break;
         again = fpvos_session_again(&policy, code, mono_ms() - t0);
         detail = code == FPVOS_END_MOVED ? name : end_text(code);
+        ch = fpvos_ch_load(assets); /* the receiver keeps another when it moved the air unit, or found it there */
         if (code == FPVOS_END_LOST) pair = 0; /* it was heard and has had its replies */
         if (code == FPVOS_END_NO_MODE) missing = mode;
-        if (code == FPVOS_END_MOVED) {
-            ch = fpvos_ch_load(assets);
-            other = ch == TG_FPVOS_OPEN8030_DEFAULT_CHANNEL ? -1 : TG_FPVOS_OPEN8030_DEFAULT_CHANNEL; /* it boots there */
-        } else if (other >= 0 && (code == FPVOS_END_NO_AIR_UNIT || code == FPVOS_END_LOST)) {
-            const int t = ch;
-            ch = other;
-            other = t;
-        }
-        if (code == FPVOS_END_BIND) pair = !pair;
-        snprintf(name, sizeof name, "%sCH %d", pair ? "Pairing on " : "", ch);
+        if (code == FPVOS_END_BIND) pair = !pair, then = ch;
+        if (code == FPVOS_END_MOVED) pair = 0; /* only a linked air unit moves */
+        snprintf(name, sizeof name, "%sCH %d", pair ? "Pairing on " : "", fpvos_ch_number(pair ? TG_FPVOS_PAIRING_CHANNEL : ch));
         if (code == FPVOS_END_BIND || code == FPVOS_END_MOVED) detail = name;
         printf("session: the receiver ended with %d: %s%s\n", code, code ? detail : "stopped", again ? ", again" : "");
         fpvos_session_log_cap();

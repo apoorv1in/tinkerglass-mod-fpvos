@@ -39,13 +39,13 @@ typedef enum {
     FPVOS_SET_KEPT,
     /* kept by the air unit itself */
     FPVOS_SET_MODE = FPVOS_SET_KEPT, FPVOS_SET_ASPECT, FPVOS_SET_PWR_MODE, FPVOS_SET_PWR, FPVOS_SET_STANDBY,
-    FPVOS_SET_CHANNEL, FPVOS_SET_BIND,
+    FPVOS_SET_CHANNEL, FPVOS_SET_BIND, FPVOS_SET_SEARCH,
     FPVOS_SET_COUNT,
     FPVOS_SET_NONE = -1
 } fpvos_menu_set;
 
 /* What the menu asks of its owner */
-typedef enum { FPVOS_ACT_SEND, FPVOS_ACT_BIND, FPVOS_ACT_MOVE, FPVOS_ACT_SAVE } fpvos_act_type;
+typedef enum { FPVOS_ACT_SEND, FPVOS_ACT_BIND, FPVOS_ACT_MOVE, FPVOS_ACT_SAVE, FPVOS_ACT_SEARCH } fpvos_act_type;
 typedef struct {
     uint8_t type, cmd, len, data[6]; /* SEND: an air command */
     int     channel;                 /* MOVE */
@@ -67,6 +67,7 @@ typedef struct {
 /* What the goggles know; the owner sets it before each use. */
 typedef struct {
     int linked, can_send, binding, armed;
+    int searching;                      /* the number of the channel a search is listening on, 0: none */
     int channel;                        /* the one in use */
     const uint8_t *channels;            /* the ones it can move to */
     const uint16_t *mhz;

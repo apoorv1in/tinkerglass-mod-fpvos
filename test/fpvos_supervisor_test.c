@@ -111,7 +111,10 @@ int main(int argc, char **argv) {
         const char *want = getenv("TEST_CHANNEL");
         for (const char *e = events(); *e; e++) if (*e == 'l' && strchr(want, ',')) want = strchr(want, ',') + 1;
         assert(atoi(argv[4] + 10) == atoi(want));
-        if (!strcmp(argv[argc - 1], "--bind")) setenv("TEST_BIND", "1", 1);
+        if (!strcmp(argv[argc - 1], "--bind")) { /* paired on CH 15, then to the channel the goggles had */
+            assert(!strcmp(argv[argc - 2], "--then=24") && atoi(argv[4] + 10) == 15);
+            setenv("TEST_BIND", "1", 1);
+        }
         return receiver();
     }
     char root[] = "/tmp/fpvos_super_XXXXXX", p[200];
@@ -141,7 +144,7 @@ int main(int argc, char **argv) {
     snprintf(p, sizeof p, "%s/" TG_FPVOS_CONF_FILE, root);
     FILE *f = fopen(p, "w");
     assert(f && fputs("channel=24\n", f) >= 0 && fclose(f) == 0);
-    setenv("TEST_CHANNEL", "24", 1);
+    setenv("TEST_CHANNEL", "15,24", 1); /* pairing is on CH 15 whatever the last channel was */
     g_pair = 1;
     pid = start("LS");
     until("blsjl");
@@ -150,8 +153,8 @@ int main(int argc, char **argv) {
     g_pair = 0;
     f = fopen(p, "w"); /* a channel the list does not have: the default */
     assert(f && fputs("channel=3\n", f) >= 0 && fclose(f) == 0);
-    /* moved to CH 24, then the air unit restarts and is back on CH 15: both are listened on in turn */
-    setenv("TEST_CHANNEL", "15,24,15,24", 1);
+    /* moved to CH 24, then the air unit goes away: the last channel stays */
+    setenv("TEST_CHANNEL", "15,24", 1);
     pid = start("MLLS");
     until("jlsjlsjlsjl");
     kill(pid, SIGTERM);

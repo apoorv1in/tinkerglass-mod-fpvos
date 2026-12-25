@@ -109,6 +109,10 @@ They come after the menu and HUD above work on the goggles. A row stays hidden u
 | All four antennas in the menu's session (`--quad`), at 5 MHz with transmit off | Built, untested on the N3 |
 | Four antennas on 10/20/40 MHz (needs transmit) | Not tried on the N3; upstream has not flown it |
 | Radio commands not run twice, only the one USB device taken | Built, untested on the N3 |
+| Goggles show the air unit's channel numbers (8 to 11) | Built |
+| Find Air Unit in the HUD's Radio tab: the list's four channels, about 1 s each; only when chosen, else the last channel stays | Built, untested on the N3 |
+| Bind keeps the goggles' channel: pairs on CH 11, then moves the air unit there after 5 s of link | Built, untested on the N3 |
+| Bind and other menu actions carried out while waiting for the air unit (before: not until it was found) | Built, untested on the N3 |
 
 ## Added 2026-12-25
 
@@ -116,4 +120,4 @@ They come after the menu and HUD above work on the goggles. A row stays hidden u
 |---|---|---|
 | Radio distance on the HUD, without GPS | Pending, research | fpvOS gets it from the AR8030 baseband's time-of-flight ranging (kestrel-gnd `radio/ar8030_link_rf.cpp`; Open8030 `src/rf_device.c`): 1.5 m a count, less the radios' own delay. Our radio firmware does not measure it. Needs, in order: decode the air unit's downlink header (we only compare some of its bits to find the rate); find out the exchange, which the AR8030 does in hardware; send the two ranging numbers in our replies (we send "none"); calibrate at known distances |
 | Log the raw ranging numbers | Pending | Possible only once the header is decoded |
-| Bottom of the 720p picture shifts sideways | Built | The stretcher now reuses the buffer free longest. Cause not proven. Check `display returns also took older pictures back` in the log. Not tried on the goggles |
+| Bottom of the 720p picture shifts sideways | Built | A recording shows strips of an older picture from line 640 of the source. The stretcher now waits until those lines stop changing. Cause not proven: check the log line `pictures were not finished when the decoder gave them out`. Not tried on the goggles |

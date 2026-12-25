@@ -76,6 +76,8 @@
 #define JOIN_SEEK_AGAIN     3
 #define JOIN_LOCK_TRIES     25      /* 5 s */
 #define JOIN_LOCK_TRIES_SESSION 150 /* 30 s, then the radio is loaded anew: some starts hear nothing */
+#define JOIN_THEN_S         5       /* linked this long after pairing before the air unit is moved */
+#define JOIN_SEARCH_TRIES   4       /* Find Air Unit: about a second on each channel of the list */
 #define JOIN_LEVEL_US       5000000u /* the status is on flash: new signal bars at most this often */
 #define JOIN_MENU_IDLE_US  10000000u /* the HUD's menu closes by itself */
 #define JOIN_HUD_FRAME_US    200000u /* the HUD is drawn at most this often */
@@ -109,6 +111,7 @@ typedef struct {
     int              fc_armed;     /* 1 armed, 0 not, -1 the flight controller does not say */
     int free_panel;                 /* --free-panel: with --video, do not lock the panel to the camera */
     ar8030_picture_mode video_set;  /* a session: the resolution setting it started with */
+    int then_ch, then_wait;         /* pairing: the channel to move to once linked (-1: none), and seconds linked */
     int move_step, move_ch;         /* a session: seconds into a move of the air unit (0: none), and to which channel */
     const char *data_dir;           /* --assets=: the last channel is kept there */
     ar8030_picture_mode mode;       /* --video: the one to ask for; width 0: take what comes, as 1920x1080 */
@@ -135,6 +138,7 @@ typedef struct {
     fpvos_link       link;               /* s_mu */
     int              refused;            /* said that the air unit serves another ground */
     int              pairing;            /* --bind */
+    int              searching;          /* Find Air Unit was chosen and has not ended */
     char             pair_path[512];
     double           carrier_hz;         /* the uplink's centre from the radio's */
     float            tx_rms;
@@ -752,16 +756,17 @@ static void join_menu(join_ctx *c, int linked) {
             fpvos_link_ask_move(&c->link);
             pthread_mutex_unlock(&c->s_mu);
         } else if (c->move_step >= 3) {
-            char path[320];             /* the next receiver listens there */
-            snprintf(path, sizeof path, "%s/" TG_FPVOS_CONF_FILE, c->data_dir);
-            FILE *f = fopen(path, "we");
-            if (f) {
-                (void)fprintf(f, "channel=%d\n", c->move_ch);
-                (void)fclose(f);
-            }
+            /* the next receiver listens there */
+            fpvos_ch_save(c->data_dir, c->move_ch);
             c->end = FPVOS_END_MOVED;
             g_stop = 1;
         }
+        return;
+    }
+    /* Air units pair on one channel only: once the link has held, take this one to where the goggles were */
+    if (c->then_ch >= 0 && linked && ++c->then_wait >= JOIN_THEN_S) {
+        join_move(c, c->then_ch, linked);
+        c->then_ch = -1;
         return;
     }
     char path[320], line[32] = "";
@@ -781,7 +786,7 @@ static void join_move(join_ctx *c, int to, int linked) {
         printf("join: move: not done (no link, no transmit, or no such channel)\n");
         return;
     }
-    printf("join: move: telling the air unit to go to CH %d, %d MHz\n", FPVOS_CH[row].index, FPVOS_CH[row].mhz);
+    printf("join: move: telling the air unit to go to CH %d, %d MHz\n", FPVOS_CH[row].number, FPVOS_CH[row].mhz);
     pthread_mutex_lock(&c->s_mu);
     fpvos_link_ask_list(&c->link, (uint32_t)FPVOS_CH[row].mhz * 1000u);
     pthread_mutex_unlock(&c->s_mu);
@@ -838,6 +843,7 @@ static fpvos_menu_world join_world(join_ctx *c) {
     const ar8030_air_report *a = &c->menu_air;
     const fpvos_menu_world w = {
         .linked = c->menu_linked, .can_send = c->live_tx, .binding = c->pairing && !c->menu_linked,
+        .searching = __atomic_load_n(&c->searching, __ATOMIC_RELAXED) ? fpvos_ch_number(c->channel) : 0,
         /* the flight controller's word; without one, full power with low-until-armed set */
         .armed = c->menu_linked && (c->fc_armed >= 0 ? c->fc_armed : a->low_setting == 1 && a->low_power == 0),
         .channel = c->channel, .channels = ch, .mhz = mhz, .channel_count = FPVOS_NCH, .air = a,
@@ -884,6 +890,9 @@ static void join_menu_act(join_ctx *c) {
         int done = 1;
         switch (a->type) {
         case FPVOS_ACT_SAVE: join_menu_save(c); break;
+        case FPVOS_ACT_SEARCH:
+            if (!c->menu_linked) __atomic_store_n(&c->searching, 1, __ATOMIC_RELAXED);
+            break;
         case FPVOS_ACT_BIND:
             if (c->session && c->live_tx) c->end = FPVOS_END_BIND, g_stop = 1;
             break;
@@ -1619,6 +1628,7 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
         const char *a = argv[i];
         if (!strncmp(a, "--assets=", 9)) *assets = a + 9;
         else if (!strcmp(a, "--bind")) *bind = 1;
+        else if (!strncmp(a, "--then=", 7)) { /* handled by cmd_join */ }
         else if (!strncmp(a, "--channel=", 10)) {
             int v = atoi(a + 10);
             if (v >= 0 && v < (int)OPEN8030_CHANNEL_COUNT) *ch = (uint8_t)v;
@@ -1765,7 +1775,7 @@ static void join_modes(const ar8030_air_report *a) {
 
 static void join_status(join_ctx *c, const char *tone, const char *detail, const char *shortv, int level) {
     char name[48];
-    snprintf(name, sizeof name, "CH %u  \xc2\xb7  %u MHz", c->channel, open8030_channel_freq_khz(c->channel) / 1000u);
+    snprintf(name, sizeof name, "CH %d  \xc2\xb7  %u MHz", fpvos_ch_number(c->channel), open8030_channel_freq_khz(c->channel) / 1000u);
     if (c->session) fpvos_session_status(tone, name, detail, shortv, level);
 }
 
@@ -2376,6 +2386,9 @@ int cmd_join(int argc, char **argv) {
     }
     fpvos_link_init(&c->link, ground, ch, bind, (uint8_t)(join_now_us() >> 16));
     c->pairing = bind;
+    c->then_ch = -1;
+    for (int i = 2; i < argc; i++)
+        if (!strncmp(argv[i], "--then=", 7)) c->then_ch = atoi(argv[i] + 7);
     if (have_air && !bind) {
         memcpy(c->link.air, air, 4u);
         c->link.have_air = 1;
@@ -2462,8 +2475,41 @@ int cmd_join(int argc, char **argv) {
     const int seek = c->seek && rx_thr_ok && stream_f;
     int asked = seek ? join_seek(c, ant | stream_f, JOIN_SEEK_TRIES, &lock_err, &lock_slots) : -1;
     locked = asked > 0;
+    /* ch is the last channel used: it stays unless Find Air Unit hears the air unit on another */
+    int step = -1;               /* tries into a search, -1: none */
     for (int tries = 0; rx_thr_ok && !locked && !bind_mode && !g_stop && tries < lock_tries; tries++) {
         uint32_t got = 0u;
+        if (c->session) join_menu_act(c); /* Find Air Unit and Bind, chosen while waiting */
+        if (g_stop) break;
+        if (step < 0 && c->searching) {
+            if (c->session && !bind && fpvos_ch_row(ch) >= 0) step = 0, tries = 0;
+            else __atomic_store_n(&c->searching, 0, __ATOMIC_RELAXED);
+        }
+        if (step >= 0 && step % JOIN_SEARCH_TRIES == 0) {
+            if (step == FPVOS_NCH * JOIN_SEARCH_TRIES) { /* once round: back on the last channel */
+                step = -1;
+                __atomic_store_n(&c->searching, 0, __ATOMIC_RELAXED);
+                printf("join: search: no air unit on any channel\n");
+                join_status(c, "amber", "Waiting for the air unit", "Waiting", -1);
+            } else {
+                ch = (uint8_t)fpvos_ch_next(ch);
+                freq_mhz = open8030_channel_freq_khz(ch) / 1000u;
+                if (s2_bridge_tune_5g(freq_mhz, 0x104u, &rst, 5000) != 0) {
+                    lock_err = -1;
+                    break;
+                }
+                c->channel = ch;
+                pthread_mutex_lock(&c->rx_mu); /* nothing of the last channel's */
+                fpvos_rx_flush(c->rx);
+                fpvos_rx_flush(c->rx_bind);
+                pthread_mutex_unlock(&c->rx_mu);
+                printf("join: search: CH %d, %u MHz\n", fpvos_ch_number(ch), freq_mhz);
+                char name[32];
+                snprintf(name, sizeof name, "Searching CH %d", fpvos_ch_number(ch));
+                join_status(c, "amber", name, "Searching", -1);
+            }
+        }
+        if (step >= 0) step++;
         lock_err = s2_bridge_stream_fiq_cb(ant | stream_f, JOIN_LOCK_FRAMES, join_lock_cb, c, &g_stop, &got, 5000);
         lock_slots += got;
         if (lock_err != 0) break;
@@ -2490,6 +2536,9 @@ int cmd_join(int argc, char **argv) {
             if (!locked) tries = 0;
         }
     }
+    if (locked && step >= 0) printf("join: search: the air unit is on CH %d, %u MHz\n", fpvos_ch_number(ch), freq_mhz);
+    if (locked && c->session) fpvos_ch_save(c->data_dir, ch); /* the last channel: where an air unit was heard */
+    __atomic_store_n(&c->searching, 0, __ATOMIC_RELAXED);
     pthread_mutex_lock(&c->rx_mu); /* the probe is for the lock phase only */
     if (c->rx_bind) fpvos_rx_destroy(c->rx_bind);
     c->rx_bind = NULL;

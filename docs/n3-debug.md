@@ -143,8 +143,8 @@ load, 2.5 to 2.8 s to bring DJI's radio back. The DSP image was not part of it.
 ## Channel numbers
 
 The air unit (and fpvDROID) number 12 channels in order of frequency: CH 1 to 12 = 5475, 5510, 5545, 5580, 5620,
-5660, 5695, 5740, 5770, 5805, 5839, 5878 MHz. This mod uses the firmware's table index instead (`--channel=`, menu
-"CH 15"). The P1's **CH 11 is the mod's CH 15** (5839 MHz).
+5660, 5695, 5740, 5770, 5805, 5839, 5878 MHz. The goggles show the same numbers; `--channel=` and the settings
+file hold the firmware's table index. The P1's **CH 11 is index 15** (5839 MHz).
 
 ## Receive on the N3
 

@@ -163,7 +163,7 @@ static const char *receiver_args(int pair, unsigned fps) {
     assert(pipe(p) == 0);
     g_args = p[1];
     const ar8030_picture_mode mode = { .width = fps ? 1280u : 0u, .height = fps ? 720u : 0u, .fps = fps };
-    const pid_t pid = child_start("/assets", 24, pair, &mode);
+    const pid_t pid = child_start("/assets", 24, pair, -1, &mode);
     assert(pid > 0);
     close(p[1]);
     size_t n = 0;
@@ -192,6 +192,14 @@ static void receiver_start(void) {
     const char *a = receiver_args(1, 90u);
     assert(!!strstr(a, " --video=1280x720@90 ") == !!TG_S2DSP_TX_LIVE);
     assert(!!strstr(a, " --free-panel ") == (TG_S2DSP_TX_LIVE && TG_S2DSP_BOARD_N3));
+}
+
+/* what the goggles call the channels, and the search over them */
+static void channels(void) {
+    assert(fpvos_ch_number(15) == 11 && fpvos_ch_number(23) == 8 && fpvos_ch_number(3) == 3);
+    int ch = TG_FPVOS_OPEN8030_DEFAULT_CHANNEL, seen = 0;
+    for (int i = 0; i < FPVOS_NCH; i++, ch = fpvos_ch_next(ch)) seen |= 1 << fpvos_ch_row(ch);
+    assert(seen == (1 << FPVOS_NCH) - 1 && ch == TG_FPVOS_OPEN8030_DEFAULT_CHANNEL);
 }
 
 static void join_defaults(void) {
@@ -233,6 +241,7 @@ int main(void) {
     loader();
     bridge();
     receiver_start();
+    channels();
     join_defaults();
     paths();
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", root);

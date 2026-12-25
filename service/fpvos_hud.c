@@ -11,6 +11,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #include "fpvos_hud.h"
+#include "fpvos_channels.h"
 #include "osd_font_bf.h"
 
 #include <math.h>
@@ -1123,7 +1124,7 @@ int fpvos_hud_draw(fpvos_hud *h, uint32_t *px, const fpvos_hud_data *now_d, int 
 
     char head[64] = "", temp[16] = "", rate[64];
     if (d.mhz > 0) snprintf(head, sizeof head, "VTX %d@%dMHz", d.mhz, d.width_mhz);
-    else snprintf(head, sizeof head, "VTX CH%d", d.channel);
+    else snprintf(head, sizeof head, "VTX CH%d", fpvos_ch_number(d.channel));
     size_t at = strlen(head);
     const char *cap = d.air_auto ? " (A)" : "";
     if (d.air_mw >= 1000) snprintf(head + at, sizeof head - at, " " BULLET " %d.%dW%s", d.air_mw / 1000, d.air_mw % 1000 / 100, cap);
