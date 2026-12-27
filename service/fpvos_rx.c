@@ -1636,8 +1636,11 @@ fpvos_rx *fpvos_rx_create(const fpvos_rx_config *cfg) {
 
     if (ar8030_stream_init(&rx->vstream, cfg->on_au, cfg->on_damage, cfg->cb_ctx) == 0) {
         rx->vstream_ok = 1;
+        rx->vstream.on_strip = cfg->on_strip;
     }
     ar8030_osd_init(&rx->osd);
+    rx->osd.on_msp = cfg->on_msp;
+    rx->osd.msp_ctx = cfg->cb_ctx;
 
     int ok = 1;
     for (size_t r = 0u; r < FPVOS_LDPC_SETS; r++) ok = ldpc_set_make(rx, r) == 0 && ok;

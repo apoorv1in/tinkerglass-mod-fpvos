@@ -456,6 +456,52 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
     fprintf(stderr, "s2_loader: standalone L1C alive (%zu B -> 0x%08x, ver=%u hb=%u->%u afe=%u)\n",
             plan->l1c_len, l1c_itcm, ver, hb0, hb1, afe_ok);
 
+    /* Optional standalone CP (416 MHz Cortex-M7) per-subcarrier 4-ant MRC/IRC coprocessor.
+     * Non-fatal if omitted or unresponsive: AP detects magic/ready at 0x70200100 and falls back
+     * seamlessly to wideband combining if CP is absent. */
+    if (plan->cp && plan->cp_len >= 256u && plan->cp_len <= 65536u) {
+        const uint32_t cp_itcm = (uint32_t)TG_S2DSP_CP_ITCM_GLOBAL;
+        const uint32_t cp_ctrl = (uint32_t)TG_S2DSP_CP_CTRL_GLOBAL;
+        const size_t   cslen   = (plan->cp_len + 0xfffu) & ~(size_t)0xfffu;
+        const uint32_t cvec0   = rd_le32(plan->cp);
+        const uint32_t cvec1   = rd_le32(plan->cp + 4u);
+        uint32_t crb0 = 0u, crb1 = 0u, crv = 0u;
+        int cp_staged = (fb_send(fd, NULL, zeros, 256u) == 0 &&
+                         lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x100", S2_DOWNLOAD_BUF, cp_ctrl) == 0 &&
+                         fb_send(fd, NULL, plan->cp, plan->cp_len) == 0 &&
+                         lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, cp_itcm, (unsigned)cslen) == 0 &&
+                         lk_read_word(tty, cp_itcm, &crb0) == 0 && crb0 == cvec0 &&
+                         lk_read_word(tty, cp_itcm + 4u, &crb1) == 0 && crb1 == cvec1);
+        int cp_kicked = cp_staged &&
+                        lk_write_word(tty, (uint32_t)TG_S2DSP_CP_SYS_GATE1, 0u) == 0 &&
+                        lk_read_word(tty, (uint32_t)TG_S2DSP_CP_RST_STAT, &crv) == 0 &&
+                        lk_write_word(tty, (uint32_t)TG_S2DSP_CP_RST_CLR, (~crv) | (1u << 4)) == 0 &&
+                        lk_read_word(tty, (uint32_t)TG_S2DSP_CP_RST_STAT, &crv) == 0 &&
+                        lk_write_word(tty, (uint32_t)TG_S2DSP_CP_RST_SET, crv | (1u << 4)) == 0 &&
+                        lk_write_word(tty, (uint32_t)TG_S2DSP_CP_SYS_GATE0, 0u) == 0;
+        uint32_t cmagic = 0u, cver = 0u, cready = 0u, chb0 = 0u, chb1 = 0u;
+        int cp_alive = 0;
+        for (int i = 0; cp_kicked && i < 12 && (!stop || !*stop); i++) {
+            usleep(40000);
+            uint32_t m = 0u, v = 0u, rdy = 0u, h = 0u;
+            if (lk_read_3words(tty, cp_ctrl, &m, &v, &rdy) == 0 &&
+                lk_read_word(tty, cp_ctrl + 0x0cu, &h) == 0) {
+                cmagic = m; cver = v; cready = rdy; chb1 = h;
+                if (m == (uint32_t)TG_S2DSP_CP_MRC_MAGIC && rdy == 1u) {
+                    if (chb0 == 0u) chb0 = h;
+                    else if (h != chb0) { cp_alive = 1; break; }
+                }
+            }
+        }
+        if (cp_alive) {
+            fprintf(stderr, "s2_loader: standalone CP MRC/IRC alive (%zu B -> 0x%08x, ver=%u hb=%u->%u)\n",
+                    plan->cp_len, cp_itcm, cver, chb0, chb1);
+        } else {
+            fprintf(stderr, "s2_loader: warning: standalone CP MRC/IRC did not come up (staged=%d kicked=%d magic=0x%08x rdy=%u hb=%u); AP will use wideband combining\n",
+                    cp_staged, cp_kicked, cmagic, cready, chb1);
+        }
+    }
+
     size_t alen = (plan->ap_len + 0xfffu) & ~(size_t)0xfffu;
     uint32_t ap_base = (uint32_t)TG_S2DSP_AP_STANDALONE_BASE;
     uint32_t avec0 = rd_le32(plan->ap + 0u), avec1 = rd_le32(plan->ap + 4u);

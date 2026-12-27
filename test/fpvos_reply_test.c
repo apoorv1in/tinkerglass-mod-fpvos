@@ -375,6 +375,20 @@ static void test_rate(void) {
         assert(l.falls == is + down && l.failed[stat] == bad + 5u);
         assert(l.rate.target == (down ? fpvos_rate_lower(&l.rate, at) : at)); /* (a wide link does without MCS 5) */
     }
+    /* MCS 10 at 20 MHz as the flight of 2026-12-25 19:22 had it, passes a half burst: it was left after the burst that ran out of time. Now that is seen
+     * at the fourth. One that goes by with less stays, also if it begins with a few more. */
+    static const uint8_t k_flown[] = { 38, 38, 50, 42, 28, 33, 37, 29 }, k_holds[] = { 40, 36, 24, 20, 28, 30, 22, 26 };
+    const uint32_t ten = (uint32_t)k_fpvos_rate[top].stat + 1u;
+    for (int good = 0; good < 2; good++) {
+        uint32_t left = 0u;
+        fpvos_rate_go(&l.rate, top, now);
+        l.watched = 0u;
+        const uint32_t is = l.falls;
+        for (uint32_t i = 0u; i < 40u && l.falls == is; i++, left++) fpvos_loop_half(&l, ten, 24u, (good ? k_holds : k_flown)[i % 8u], 0u);
+        printf("rate: MCS 10 at 20 MHz, %s: %s after %u half bursts\n", good ? "with something in reserve" : "as flown", l.falls == is ? "still there" : "left", left);
+        assert(good ? l.falls == is && left == 40u : l.falls == is + 1u && left == 4u);
+    }
+    fpvos_rate_go(&l.rate, fpvos_rate_index(8), now);
     fpvos_rate_go(&l.rate, top, now);
     LOOK();
     assert(l.rate.target == top);
@@ -678,6 +692,49 @@ static void test_link(void) {
     assert(hear(&l, 0x4205u, k_ground) == 2 && !l.bind);
 }
 
+/* The air unit is set up at each link-up as kestrel-gnd does: power, video on, configuration, keyframe, video on, power,
+ * configuration, each under its own number and repeated until the next */
+static void test_link_up(void) {
+    static const uint8_t cmds[FPVOS_LINK_UP_STEPS] = { 0x22u, 0x28u, 0x10u, 0x20u, 0x28u, 0x22u, 0x10u };
+    uint8_t packet[FPVOS_REPLY_PACKET_MAX], ctl[7], seq;
+    open8030_mac_packet p;
+    ar8030_config c;
+    ar8030_config_default(&c);
+    c.width = 1280u, c.height = 720u, c.fps = 60u, c.power_mw = 100u;
+    for (int power = 1; power >= 0; power--) {
+        fpvos_link l;
+        fpvos_link_init(&l, k_ground, 15u, 0, 7u);
+        l.up_on = 1;
+        assert(hear(&l, 1u, k_ground) == 1);
+        assert(fpvos_link_up(&l, power ? 100u : 0u, &c, 1u, 2u) == 0u);  /* not before the air unit took us */
+        assert(hear(&l, 0x4205u, k_ground) == 2);
+        uint8_t last = 0u;
+        for (unsigned i = 0; i < FPVOS_LINK_UP_STEPS; i++) {
+            if (!power && cmds[i] == 0x22u) continue;                    /* no power known: none is sent */
+            assert(fpvos_link_up(&l, power ? 100u : 0u, &c, 1u, 2u) == cmds[i]);
+            assert(fpvos_link_up(&l, 100u, &c, 1u, 2u) == 0u);           /* this one first */
+            for (int k = 0; k < (int)FPVOS_LINK_REPEAT; k++) {
+                assert(fpvos_link_commands(&l));
+                const size_t n = fpvos_link_next(&l, &seq, packet, ctl);
+                assert(n && open8030_mac_parse(packet, n, &p) == 0 && p.payload_count == 1u);
+                const uint8_t *d = p.payloads[0].data;
+                assert(p.payloads[0].port == 3u && d[6] == cmds[i]);
+                assert(!k || d[3] == last);
+                if (k == 0) {
+                    assert(!i || d[3] != last);
+                    last = d[3];
+                }
+                if (cmds[i] == 0x28u) assert(d[7] == 0u);
+                if (cmds[i] == 0x10u) assert(p.payloads[0].length == AR8030_CONFIG_LEN + 12u);
+            }
+        }
+        assert(fpvos_link_up(&l, 100u, &c, 1u, 2u) == 0u);              /* all sent */
+        assert(hear(&l, 1u, k_ground) == 1);                             /* lost: again from the start */
+        assert(hear(&l, 0x4205u, k_ground) == 2);
+        assert(fpvos_link_up(&l, 100u, &c, 1u, 2u) == cmds[0]);
+    }
+}
+
 static void test_ground(void) {
     uint8_t a[4], b[4];
     assert(fpvos_ground_from_serial("1a2b3c4d5e6f708134", 18u, a) == 0);
@@ -729,6 +786,7 @@ int main(void) {
     test_loop();
     test_rate();
     test_link();
+    test_link_up();
     test_ground();
     test_command_layout();
     printf("fpvos_reply_test: ok\n");

@@ -34,6 +34,23 @@ int main(void) {
     uint32_t all = 0;
     for (uint32_t i = 0; i < 12u * 2048u; i++) all += seen[i];
     assert(all == 48u * FPVOS_PEEK_SAMPLES);
+    /* The other kind: behind the bits of MCS 6 or 8, each its own and none at MCS 10 */
+    static uint32_t raw[FPVOS_PEEK_SAMPLES];
+    for (uint32_t i = 0; i < FPVOS_PEEK_SAMPLES; i++) raw[i] = 5000u + i;
+    for (uint32_t rate = 1u; rate <= 2u; rate++) {
+        memset(slot, 0xee, sizeof slot);
+        slot[0] = 9u, slot[7] = FPVOS_BURST_BYTES, slot[16 + FPVOS_BURST_RATE] = rate;
+        assert(!fpvos_jump_there(slot));
+        fpvos_jump_put(slot + 16, rate, 9u, raw, 0x540000u, w, p, 5u, -6);
+        const uint32_t *j = fpvos_jump_there(slot), bits = 16u + (FPVOS_BURST_BITS + 16u * FPVOS_BURST_VECS(rate) * 64u) / 4u;
+        assert(j == slot + bits && !fpvos_peek_there(slot) && j[FPVOS_JUMP_EASED] == 0x540000u && j[FPVOS_JUMP_TIMES] == 5u && (int32_t)j[FPVOS_JUMP_WEIGHTS + 1] == -2);
+        for (uint32_t i = 0; i < FPVOS_PEEK_SAMPLES; i++) assert(j[FPVOS_PEEK_INFO + i] == 5000u + i);
+        for (uint32_t i = 0; i < bits; i++) assert(i == 0u || i == 7u || i == 16u + FPVOS_BURST_RATE || slot[i] == 0xeeeeeeeeu);
+        for (uint32_t i = FPVOS_BURST_SLOT_TLM / 4; i < FPVOS_BURST_SLOT / 4; i++) assert(slot[i] == 0xeeeeeeeeu);
+        slot[0]++;
+        assert(!fpvos_jump_there(slot));
+    }
+    assert(fpvos_jump_at(7u) == 0u && fpvos_jump_at(3u) == 0u);
     puts("fpvos_peek_test: ok");
     return 0;
 }

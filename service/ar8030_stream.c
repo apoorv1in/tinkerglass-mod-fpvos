@@ -127,6 +127,12 @@ static void handle_unit(ar8030_video_stream *s, const uint8_t *u, size_t len) {
     if (type == 32) s->has_vps = 1u;
 }
 
+/* The picture in strips is over: without all of them it cannot be shown. */
+static void close_strips(ar8030_video_stream *s) {
+    if (s->strip_got && !(s->strips_n && s->strip_got == (1u << s->strips_n) - 1u) && s->on_damage) s->on_damage(s->ctx);
+    s->strip_got = s->strips_n = 0u;
+}
+
 /* A record header starts the next picture when its counter moved on. Returns 0 for a stale one. */
 static int track_picture(ar8030_video_stream *s, const uint8_t *h) {
     int32_t counter = (int32_t)((uint32_t)h[12] | ((uint32_t)h[13] << 8));
@@ -134,8 +140,10 @@ static int track_picture(ar8030_video_stream *s, const uint8_t *h) {
         uint32_t diff = (uint32_t)(counter - s->pic_counter) & 0xffffu;
         if (diff > 0x10000u - 64u) return 0;
         if (diff != 0u) {
+            close_strips(s);
             flush_au(s);
             if (diff != 1u) {
+                if (s->in_strips && s->strip_open && s->on_damage) s->on_damage(s->ctx);
                 s->hurt = 1u;
                 report_damage(s);
             }
@@ -152,7 +160,44 @@ static void take_times(ar8030_video_stream *s, const uint8_t *h) {
     s->air.known = h[AR8030_REC_TAG] == 'K' && (h[AR8030_REC_FEATURES] & AR8030_FEATURE_TIMES);
     s->air.capture_us = 0u;
     for (int i = 7; i >= 0; i--) s->air.capture_us = (s->air.capture_us << 8) | h[AR8030_REC_PTS + (unsigned)i];
+    s->air.encoded_us = 10u * le16(h + AR8030_REC_T_ENCODED);
     s->air.sent_us = 10u * (le16(h + AR8030_REC_T_ENCODED) + le16(h + AR8030_REC_T_QUEUED));
+}
+
+/* A strip is one whole access unit in one record: nothing to put together. */
+static void handle_strip(ar8030_video_stream *s, const uint8_t *rec, const uint8_t *pay, size_t len) {
+    const uint8_t sl = rec[AR8030_REC_SLICE];
+    const unsigned k = sl & AR8030_SLICE_INDEX;
+    if (!s->in_strips) { /* what was left of a whole picture goes; going back to whole ones starts at a keyframe */
+        s->au_len = 0u;
+        s->has_slice = s->is_key = s->has_vps = 0u;
+        s->slice_mask = 0u;
+        s->slices_n = 0u;
+        s->stream_open = s->hurt = 0u;
+        s->in_strips = 1u;
+        s->strip_open = 0u;
+    }
+    if (k >= AR8030_STRIPS_MAX || !s->on_strip) return;
+    int slice = 0, key = 0, vps = 0;
+    for (size_t at = find_start_code(pay, len, 0u); at != (size_t)-1 && at + 3u < len; at = find_start_code(pay, len, at + 3u)) {
+        const int type = (pay[at + 3u] >> 1) & 0x3f;
+        if (type < 32) slice = 1;
+        if (type >= 16 && type <= 23) key = 1;
+        if (type == 32) vps = 1;
+    }
+    if (!slice) return;
+    if (key && vps) s->strip_open |= (uint8_t)(1u << k);
+    s->strip_got |= (uint8_t)(1u << k);
+    if (sl & AR8030_SLICE_LAST) s->strips_n = (uint8_t)(k + 1u);
+    if (!(s->strip_open >> k & 1u)) {
+        s->strip_got &= (uint8_t)~(1u << k);
+        if (s->on_damage) s->on_damage(s->ctx); /* a keyframe, please */
+        return;
+    }
+    if (s->strips_n && s->strip_got == (1u << s->strips_n) - 1u) s->frames_out++;
+    const ar8030_strip st = { (uint8_t)k, (uint8_t)((sl & AR8030_SLICE_LAST) != 0u), rec[AR8030_REC_STRIP_OV], (uint8_t)key,
+                              (uint16_t)s->pic_counter };
+    s->on_strip(&st, pay, len, s->ctx);
 }
 
 static void handle_record(ar8030_video_stream *s, const uint8_t *rec) {
@@ -163,6 +208,14 @@ static void handle_record(ar8030_video_stream *s, const uint8_t *rec) {
 
     const uint8_t *pay = rec + AR8030_REC_HEADER_LEN + rec[31];
     size_t len = (size_t)rec[4] | ((size_t)rec[5] << 8) | ((size_t)rec[6] << 16) | ((size_t)rec[7] << 24);
+    const uint8_t strip = rec[AR8030_REC_SLICE];
+    if ((strip & (AR8030_SLICE_MORE | AR8030_SLICE_LAST)) && (strip & AR8030_SLICE_STRIP) && rec[AR8030_REC_TAG] == 'K') {
+        handle_strip(s, rec, pay, len);
+        return;
+    }
+    if (s->in_strips) {
+        s->in_strips = s->strip_open = s->strip_got = s->strips_n = 0u;
+    }
     size_t at = find_start_code(pay, len, 0u);
     while (at != (size_t)-1) {
         size_t next = find_start_code(pay, len, at + 3u);
@@ -216,6 +269,7 @@ void ar8030_stream_reset(ar8030_video_stream *s) {
     s->has_vps = 0u;
     s->stream_open = 0u;
     s->hurt = 0u;
+    s->in_strips = s->strip_open = s->strip_got = s->strips_n = 0u;
 }
 
 void ar8030_stream_push(ar8030_video_stream *s, const uint8_t *data, size_t len) {

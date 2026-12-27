@@ -31,6 +31,7 @@ typedef struct {
     uint64_t  pad4;
 } c2d_param;
 #define C2D_OUT_WINDOW 2u
+#define C2D_PLANE_CROP 4u   /* a plane's: copy its crop rectangle only */
 #define C2D_NV12       2u
 
 _Static_assert(sizeof(void *) != 8 || (sizeof(c2d_param) == 0xd8 && offsetof(c2d_param, plane[0].frame) == 0x38 &&
@@ -59,6 +60,22 @@ int fpvos_enlarge_open(fpvos_enlarge *e, void *hal) {
     void *dev = NULL;
     if (!e->draw || !device_open || !create || device_open(&zero, &dev) != 0) return -1;
     return create(dev, config, &e->inst) == 0 ? 0 : -1;
+}
+
+int fpvos_enlarge_rows(fpvos_enlarge *e, void *to, void *from, int w, int from_y, int rows, int to_y) {
+    c2d_param p;
+    memset(&p, 0, sizeof p);
+    p.enable[0] = 1u;
+    p.plane[0].cap = C2D_PLANE_CROP;
+    p.plane[0].crop = (c2d_rect){ 0u, (uint32_t)from_y, (uint32_t)w, (uint32_t)rows };
+    p.plane[0].frame = from;
+    p.cap = C2D_OUT_WINDOW;
+    p.window = (c2d_rect){ 0u, (uint32_t)to_y, (uint32_t)w, (uint32_t)rows };
+    p.format = C2D_NV12;
+    p.one = 1u;
+    p.out = to;
+    const int r = e->draw(e->inst, &p);
+    return r ? r : (int)p.result;
 }
 
 int fpvos_enlarge_picture(fpvos_enlarge *e, void *to, void *from, int w, int h) {

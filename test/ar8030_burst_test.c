@@ -6,6 +6,7 @@
  */
 #include "ar8030_burst.h"
 #include "ar8030_rx_wide.h"
+#include "fpvos_ease.h"
 
 #include <assert.h>
 #include <math.h>
@@ -137,6 +138,9 @@ static const double k_off[FPVOS_BURST_ANTS_MOST][2] = { { -7.0, 3.0 }, { 11.0, -
  * `snr_db` below that on each. Antenna a's sample i is x[a][i * stride]. */
 int burst_test_make_n(const ar8030_burst_tables *t, int mcs, int which, double snr_db, double carrier, double loud, uint32_t seed,
                       ar8030_ci16 *const *x, int ants, int stride, uint8_t (*sent)[L]);
+/* From sample `burst_test_from` on, everything is so many times as loud, the noise too: seen in flight, 2 times from the middle of a data symbol on */
+double burst_test_louder = 1.0;
+int    burst_test_from = 0;
 int burst_test_make_n(const ar8030_burst_tables *t, int mcs, int which, double snr_db, double carrier, double loud, uint32_t seed,
                       ar8030_ci16 *const *x, int ants, int stride, uint8_t (*sent)[L]) {
     static ar8030_cf air[LEN];
@@ -147,7 +151,8 @@ int burst_test_make_n(const ar8030_burst_tables *t, int mcs, int which, double s
     for (int i = 0; i < len; i++) {
         for (int a = 0; a < ants; a++) {
             const double turned = 2.0 * PI_D * carrier * i / fft + k_phase[a], c = cos(turned) * size * k_size[a], d = sin(turned) * size * k_size[a];
-            const double re = air[i].re * c - air[i].im * d + hiss * noise() + k_off[a][0], im = air[i].re * d + air[i].im * c + hiss * noise() + k_off[a][1];
+            const double by = i >= burst_test_from ? burst_test_louder : 1.0;
+            const double re = (air[i].re * c - air[i].im * d + hiss * noise()) * by + k_off[a][0], im = (air[i].re * d + air[i].im * c + hiss * noise()) * by + k_off[a][1];
             x[a][i * stride].i = (int16_t)lround(re > 2047.0 ? 2047.0 : re < -2048.0 ? -2048.0 : re);
             x[a][i * stride].q = (int16_t)lround(im > 2047.0 ? 2047.0 : im < -2048.0 ? -2048.0 : im);
         }
@@ -388,7 +393,67 @@ static void test_follow(void) {
     }
 }
 
+static void burst_test_dc(uint32_t times, ar8030_ci16 dc[2]) {
+    for (int a = 0; a < 2; a++) dc[a] = (ar8030_ci16){ (int16_t)(k_off[a][0] * (1 << times)), (int16_t)(k_off[a][1] * (1 << times)) };
+}
+
+/* The signal's size jumps within a burst (flight of 2026-12-25: to twice in data symbol 5 or 9, and it stayed there). Returns the words left wrong. */
+static int louder(int m, int mcs, double loud, double by, double at, double snr_db, int squashed, int kept, int ease) {
+    static ar8030_ci16 x[LEN][2], row[AR8030_BURST_TONES];
+    static uint8_t sent[2 * WORDS][L], packed[PACKED];
+    static ar8030_burst_state st;
+    uint32_t turns[FPVOS_BURST_TURN_WORDS], head[FPVOS_BURST_HEAD_WORDS], bend[FPVOS_BEND_WORDS];
+    const int32_t w[2][2] = { { 16384, 0 }, { 0, 0 } };
+    ar8030_ci16 dc[2];
+    int left = 0;
+    if (g_tab.m != m) assert(ar8030_burst_tables_make(&g_tab, m) == 0);
+    burst_test_louder = by, burst_test_from = LEAD + (int)((3.0 + at) * g_tab.symbol);
+    (void)burst_test_make(&g_tab, mcs, 0, snr_db, 0.0, loud, 31u, x, sent);
+    burst_test_louder = 1.0;
+    burst_test_turns(0.0, loud, w, g_tab.symbol, turns, dc);
+    burst_test_bend(20, loud, 0.5, squashed, bend);
+    memset(&st, 0, sizeof st);
+    st.follow = m == 4;
+    const uint32_t times = turns[FPVOS_BURST_TIMES], up = bend[FPVOS_BEND_UP], limit = bend[FPVOS_BEND_LIMIT];
+    uint32_t eased = 0u, curve = 0u;
+    for (int k = 0; k < 27; k++) {
+        const ar8030_ci16 (*from)[2] = (const ar8030_ci16 (*)[2])x + LEAD + 8 + g_tab.fft / 32 + k * g_tab.symbol, *const each[2] = { &from[0][0], &from[0][1] };
+        ar8030_burst_row_bent(&g_tab, turns, dc, each, 2, 2, k, squashed ? bend : NULL, row);
+        ar8030_burst_symbol(&g_tab, &st, turns, k, row);
+        if (k == 14 || k == 26) left += ar8030_burst_decode(&g_tab, &st, k == 26, 24 * m, head, packed);
+        if (!ease || k < 3) continue;
+        if (kept && k >= 15) {
+            curve = fpvos_ease(curve, 0u, fpvos_ease_curve_most(up), (const uint32_t *)st.num, (uint32_t)m, (uint32_t)k - 3u);
+            fpvos_ease_curve(bend, up, limit, curve);
+            continue;
+        }
+        const uint32_t was = eased;
+        eased = fpvos_ease(eased, eased, times - 1u, (const uint32_t *)st.num, (uint32_t)m, (uint32_t)k - 3u);
+        if (eased == was) continue;
+        turns[FPVOS_BURST_TIMES] = times - eased;
+        burst_test_dc(times - eased, dc);
+    }
+    return left;
+}
+static void test_louder(void) {
+    static const double k_loud[] = { 60, 100, 150, 200, 240, 280, 330, 400, 500 }, k_by[] = { 1.0, 1.5, 2.0, 3.0, 0.5 }; /* of all places between two shifts */
+    static const struct { int m, mcs; double at, snr_db; int squashed, kept; } k[] = {
+        { 4, 8, 5.5, 24.0, 0, 0 }, { 4, 8, 9.5, 24.0, 700, 0 }, { 4, 8, 5.5, 24.0, 1400, 0 }, { 4, 6, 9.5, 18.0, 700, 0 }, { 4, 10, 9.0, 30.0, 0, 0 },
+        { 4, 8, 9.5, 24.0, 1100, 1 }, { 2, 8, 9.5, 24.0, 0, 0 }, { 1, 8, 9.5, 24.0, 0, 0 },
+    };
+    for (unsigned i = 0; i < sizeof k / sizeof *k; i++) {
+        printf("m %d, MCS %d, louder from data symbol %.1f on, %.0f dB, squashed %d%s: words wrong, without easing the shift | with it:", k[i].m, k[i].mcs, k[i].at, k[i].snr_db, k[i].squashed, k[i].kept ? ", kept" : "");
+        for (unsigned j = 0; j < sizeof k_by / sizeof *k_by; j++) {
+            int left[2] = { 0, 0 };
+            for (unsigned l = 0; l < sizeof k_loud / sizeof *k_loud; l++) for (int e = 0; e < 2; e++) left[e] += louder(k[i].m, k[i].mcs, k_loud[l], k_by[j], k[i].at, k[i].snr_db, k[i].squashed, k[i].kept, e);
+            printf("  x%.1f %d | %d", k_by[j], left[0], left[1]);
+        }
+        puts("");
+    }
+}
+
 int main(void) {
+    if (getenv("ONLY_LOUDER")) { test_louder(); return 0; }
     test_tables();
     test_sym0();
     test_four();

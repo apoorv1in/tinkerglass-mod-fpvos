@@ -109,6 +109,13 @@ def required_distance(producer: str, consumer: str, strict: bool = True) -> int:
             # VB.vswasw{8op,pm} requires 4 cycles (dist=3 drops FFT1024 SFDR from 67.8 dB to 3.9 dB!).
             return 4
         return 3
+    if producer == "vb_vaddsub_dif":
+        # Hardware-verified on Goggles 3 silicon (2026-12-26): VB.vaddsub16{8op}'s second
+        # destination (vd_dif) has 4-cycle latency to VB consumers (dist=3 reads stale data
+        # and cost ~3-4 dB SNR on 5 MHz MCS 5, raising LDPC passes from 0.9 to 4.1!).
+        if consumer == "vstdw":
+            return 1
+        return 4
     if producer == "vb_vswasw":
         # Hardware-verified: VB.vswasw{8op,pm} has 1 cycle longer writeback latency to
         # LS0.vstdw than VB.vaddsub16 (dist=1 reads the stale pre-vswasw register!).
@@ -119,6 +126,10 @@ def required_distance(producer: str, consumer: str, strict: bool = True) -> int:
         if consumer == "vstdw":
             return 1
         return 2
+    if producer == "vm_vxor":
+        if consumer == "vstdw":
+            return 1
+        return 3 if strict else 2
     if producer == "va_add":
         return 1 if consumer == "vstdw" else 5
     if producer == "vlddw":
@@ -452,6 +463,7 @@ class CevaSim:
                 if not used_tail and is_38 and (
                     (op0 in (0xBFE4, 0xBFE5, 0xBFE6) and ext_tail == 0x3808)
                     or ((op0 & 0xDFC0) == 0x8740 and (op1 & 0x7FC7) == 0x4000)
+                    or (op0 == 0xB699 and (op1 & 0xFE7C) == 0x601C and (ext_tail & 0xFFF0) == 0x3800)
                 ):
                     ops.append([op0 | 0x4000, op1, ext_tail])
                     used_tail = True
@@ -759,7 +771,7 @@ class CevaSim:
                 self.vreg[ds] = os_
                 self.vreg[dd] = od_
                 self._record_write(f"v{ds}", pc, "vb_alu")
-                self._record_write(f"v{dd}", pc, "vb_alu")
+                self._record_write(f"v{dd}", pc, "vb_vaddsub_dif")
                 return i + 3
 
             # LS0/LS1.vlddw{8dw} (rP)+#imm, viK[0]
@@ -771,6 +783,18 @@ class CevaSim:
                     hi10 -= 0x400
                 imm = ((hi10 << 2) | ((v >> 1) & 3)) * 16
                 self._exec_vlddw(vk, ptr, 0, pc, imm_inc=imm)
+                return i + 3
+
+            # VM.vxor{8op} voA[0], voB[0], dst[0] (3-cell, dst = 1..15)
+            if v == 0xF699 and (w1 & 0xFE7C) == 0x601C and (w2 & 0xFFF0) == 0x3800:
+                voa = 12 + (w1 & 3)
+                vob = 12 + ((w1 >> 7) & 3)
+                vd = w2 & 0xF
+                self._check_read(f"v{voa}", pc, "vm")
+                self._check_read(f"v{vob}", pc, "vm")
+                av, bv = self.vreg[voa], self.vreg[vob]
+                self.vreg[vd] = [(av[j] ^ bv[j]) & M32 for j in range(16)]
+                self._record_write(f"v{vd}", pc, "vm_vxor")
                 return i + 3
 
             # VA.vmpyxp{8op[,conj]} viA, viB, viD
@@ -1285,6 +1309,34 @@ class CevaSim:
                 self._exec_vb_alu("vsub16" if w1 >> 15 else "vadd16", w1 >> 11 & 0xF, w1 >> 7 & 0xF, w1 & 0xF, pc, "va_add")
                 return i + 2
 
+            # VM.vxor{8op} voA[0], voB[0], vi0[0] (2-cell compact form)
+            if v_np == 0xB699 and (w1 & 0xFE7C) == 0x601C:
+                voa = 12 + (w1 & 3)
+                vob = 12 + ((w1 >> 7) & 3)
+                self._check_read(f"v{voa}", pc, "vm")
+                self._check_read(f"v{vob}", pc, "vm")
+                av, bv = self.vreg[voa], self.vreg[vob]
+                self.vreg[0] = [(av[j] ^ bv[j]) & M32 for j in range(16)]
+                self._record_write("v0", pc, "vm_vxor")
+                return i + 2
+
+            # VA.vabs16{8op} vA[0], vD[0]
+            if v_np == 0xAFA9 and (w1 & 0xF0E0) == 0x60E0:
+                va = (w1 >> 8) & 0xF
+                vd = w1 & 0xF
+                self._check_read(f"v{va}", pc, "va")
+                av = self.vreg[va]
+                res = [0] * 16
+                for j in range(16):
+                    lo = _s16(av[j] & 0xFFFF)
+                    hi = _s16((av[j] >> 16) & 0xFFFF)
+                    lo_r = 0x7FFF if lo == -32768 else abs(lo)
+                    hi_r = 0x7FFF if hi == -32768 else abs(hi)
+                    res[j] = ((hi_r & 0xFFFF) << 16) | (lo_r & 0xFFFF)
+                self.vreg[vd] = res
+                self._record_write(f"v{vd}", pc, "va_add")
+                return i + 2
+
             if v_np in asm_mod.VB_MINMAX_NAMES and (w1 & 0x011F) == 0x001C:
                 self._exec_vb_alu(asm_mod.VB_MINMAX_NAMES[v_np], w1 >> 5 & 7, w1 >> 9 & 7, w1 >> 12, pc)
                 return i + 2
@@ -1797,11 +1849,12 @@ def cmd_selftest() -> int:
     w3.vshiftw("vi0", 0, "vi2", logical=False)   # ar >> 1
     w3.vshiftw("vi0", 1, "vi3", logical=True)    # lg << 3
     w3.nop(2)
-    # 3-way shared-0x38E0 bundle: LS0.vstdw || VB.vaddsub16 || VA.vmpyxp_conj
+    # 2-way shared-0x38E0 bundle: LS0.vstdw || VB.vaddsub16 (VA.vmpyxp_conj separate;
+    # silicon does not allow VB.vaddsub16 || VA.vmpyxp_conj to share 0x38E0).
+    w3.vmpyxp_conj("vi0", "vi1", "vi6")                        # vi6 = vi0 * conj(unity)
     w3.pkt(
         asm_mod.enc_vstdw("vi0", 4, mode="s3"),                # -> 0x3100 (advances r4 to 0x3180!)
         asm_mod.enc_vb_vaddsub16("vi2", "vi3", "vi5", "vi0"),  # sum=vi5, dif=vi0 (tail 0x38E0)
-        asm_mod.enc_va_vmpyxp_conj("vi0", "vi1", "vi6"),       # vi6 = vi0 * conj(unity) (tail 0x38E0)
     )
     w3.vstdw("vi2", 4, mode="s3")                              # -> 0x3180 (advances r4 to 0x3200!)
     w3.vstdw("vi3", 4, mode="s3")                              # -> 0x3200

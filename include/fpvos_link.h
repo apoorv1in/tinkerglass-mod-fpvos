@@ -23,6 +23,8 @@
 #define FPVOS_LINK_POWER    14u   /* "slot value" of a real receiver's reports */
 #define FPVOS_LINK_REPEAT   8u    /* replies a command goes into: one can get lost, and it is taken once by its number */
 #define FPVOS_LINK_NO_MCS   (-9)
+#define FPVOS_LINK_UP_STEPS 7u
+#define FPVOS_LINK_UP_US    250000u /* between two of them: stock and kestrel-gnd spread them so */
 
 typedef struct {
     uint8_t  ground[4], air[4];   /* our address and the air unit's */
@@ -40,6 +42,11 @@ typedef struct {
     uint8_t  freq[6];             /* the frequency to move to: 0, 0, u32 LE kHz */
     uint32_t set_left;            /* one more command, of the HUD's menu */
     uint8_t  set_no, set_cmd, set_len, set[6];
+    int      taken;               /* it has said that it took us, since it last had no link */
+    int      up_on;               /* set the air unit up at each link-up, with fpvos_link_up(), instead of only asking for video */
+    unsigned up_step;             /* of FPVOS_LINK_UP_STEPS */
+    uint32_t up_left;
+    uint8_t  up_no, up_cmd, up_len, up[AR8030_CONFIG_LEN + 12u]; /* the frame as it is sent */
     int      mcs;                 /* the rate last asked for */
     uint32_t mcs_left;            /* replies that still ask */
 } fpvos_link;
@@ -111,6 +118,34 @@ static inline void fpvos_link_ask_video(fpvos_link *l) {
     fpvos_link_ask_keyframe(l);
 }
 
+/* What stock sends at a link-up, as kestrel-gnd does: power, start video 0, configuration, keyframe, start video 0, power,
+ * configuration. Call every FPVOS_LINK_UP_US; it queues the next one. mw: the air unit's power, 0: not known,
+ * then its frames are left out. config: NULL while not known, then the sequence waits at its first one (it says the power
+ * too, so it is not made without). Returns the command queued, 0: none. */
+static inline uint8_t fpvos_link_up(fpvos_link *l, unsigned mw, const ar8030_config *config, uint32_t unix_s, uint32_t unix_us) {
+    static const uint8_t cmds[FPVOS_LINK_UP_STEPS] = { AR8030_CMD_POWER, AR8030_CMD_START_VID, AR8030_CMD_CONFIG,
+        AR8030_CMD_KEYFRAME, AR8030_CMD_START_VID, AR8030_CMD_POWER, AR8030_CMD_CONFIG };
+    if (!l->up_on || !l->taken || l->login || l->up_left || l->up_step >= FPVOS_LINK_UP_STEPS) return 0u;
+    if (cmds[l->up_step] == AR8030_CMD_POWER && !mw) l->up_step++;
+    const uint8_t cmd = cmds[l->up_step];
+    int n;
+    if (cmd == AR8030_CMD_CONFIG) {
+        if (!config) return 0u;
+        n = ar8030_build_config(l->msg_no, config, unix_s, unix_us, l->up, sizeof l->up);
+    } else {
+        const uint8_t power[2] = { (uint8_t)mw, (uint8_t)(mw >> 8) }, on = 1u, off = 0u;
+        n = ar8030_build_air_cmd(l->msg_no, cmd, cmd == AR8030_CMD_POWER ? power : cmd == AR8030_CMD_START_VID ? &off : &on,
+                                 cmd == AR8030_CMD_POWER ? 2u : 1u, l->up, sizeof l->up);
+    }
+    if (n <= 0) return 0u;
+    l->msg_no++;
+    l->up_len = (uint8_t)n;
+    l->up_cmd = cmd;
+    l->up_left = FPVOS_LINK_REPEAT;
+    l->up_step++;
+    return cmd;
+}
+
 /* The width of the air unit's signal: 2 = 5 MHz, 3 = 10 MHz, 4 = 20 MHz. Its radio takes this from ours; kestrel-air's own command
  * for it (0x24) comes to nothing there, Open8030 refuses it from its host. */
 static inline void fpvos_link_ask_width(fpvos_link *l, uint8_t width) {
@@ -147,10 +182,12 @@ static inline int fpvos_link_heard(fpvos_link *l, const open8030_mac_packet *pkt
 
     if (slot == 5u && (full.ext_bitmap & 1u) && full.length >= 43u && (b[32] & 1u) && !memcmp(b + 35, l->ground, 4u) &&
         l->have_air && !memcmp(full.peer_id, l->air, 4u)) {
+        l->taken = 1;
         if (!l->login) return 0;
         l->login = 0;
         l->links++;
-        fpvos_link_ask_video(l);
+        if (l->up_on) l->up_step = 0u;
+        else fpvos_link_ask_video(l);
         return 2;
     }
     if (slot != 1u) return 0;
@@ -165,7 +202,9 @@ static inline int fpvos_link_heard(fpvos_link *l, const open8030_mac_packet *pkt
     if (l->login) return 0;
     l->login = 1;
     l->logins++;
-    l->start_left = l->width_left = l->key_left = l->mode_left = l->power_left = l->low_left = l->mcs_left = l->list_left = l->move_left = l->set_left = 0u;
+    l->taken = 0;
+    l->start_left = l->width_left = l->key_left = l->mode_left = l->power_left = l->low_left = l->mcs_left = l->list_left = l->move_left = l->set_left = l->up_left = 0u;
+    l->up_step = 0u;
     l->mcs = FPVOS_LINK_NO_MCS;
     return 1;
 }
@@ -182,11 +221,15 @@ static inline size_t fpvos_link_next(fpvos_link *l, uint8_t *seq, uint8_t packet
     rep.pairing = l->login && l->bind;
     rep.slot_value = FPVOS_LINK_POWER;
 
-    uint8_t cmd[32];
+    uint8_t cmd[80];
     const uint8_t on = 1u;
     int n = 0;
     uint8_t port = OPEN8030_PORT_AIR_CMD;
-    if (!l->login && l->start_left) {
+    if (!l->login && l->up_left) {
+        l->up_left--;
+        memcpy(cmd, l->up, l->up_len);
+        n = l->up_len;
+    } else if (!l->login && l->start_left) {
         l->start_left--;
         n = ar8030_build_air_cmd(l->start_no, AR8030_CMD_START_VID, &on, 1u, cmd, sizeof cmd);
     } else if (!l->login && l->width_left) {
@@ -244,13 +287,13 @@ static inline int fpvos_link_message(fpvos_link *l, uint8_t seq, double carrier_
 
 /* Is there a command that has not been said often enough? The modem says only what it is told to: without this it never goes out. */
 static inline int fpvos_link_commands(const fpvos_link *l) {
-    return l->start_left || l->width_left || l->mode_left || l->key_left || l->power_left || l->low_left || l->list_left || l->move_left || l->set_left;
+    return l->up_left || l->start_left || l->width_left || l->mode_left || l->key_left || l->power_left || l->low_left || l->list_left || l->move_left || l->set_left;
 }
 
 /* The same without what is only said some times: what the modem goes on saying by itself */
 static inline fpvos_link fpvos_link_always(const fpvos_link *l) {
     fpvos_link a = *l;
-    a.start_left = a.width_left = a.key_left = a.mode_left = a.power_left = a.low_left = a.list_left = a.move_left = a.set_left = a.mcs_left = 0u;
+    a.start_left = a.width_left = a.key_left = a.mode_left = a.power_left = a.low_left = a.list_left = a.move_left = a.set_left = a.up_left = a.mcs_left = 0u;
     return a;
 }
 

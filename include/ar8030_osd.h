@@ -32,6 +32,9 @@ extern "C" {
 
 /* Ground -> air FE A5 command IDs */
 #define AR8030_CMD_VIDEO_MODE 0x08u /* payload: channel (0: live view), u16 LE width, height, u8 pictures a second. It is kept there */
+#define AR8030_CMD_STRIPS     0x44u /* u8: strips a picture is encoded in, 1: whole pictures */
+#define AR8030_CMD_CAM_LOCK   0x46u /* u8 on, u32 frame (us x 256), u32 capture time on the grid (us), its own clock */
+#define AR8030_CMD_CONFIG    0x10u /* payload: AR8030_CONFIG_LEN bytes, ar8030_build_config() */
 #define AR8030_CMD_KEYFRAME  0x20u
 #define AR8030_CMD_MOVE      0x21u /* payload: 0, 0, u32 LE kHz. It is not kept over a restart */
 #define AR8030_CMD_CHAN_LIST 0x29u /* payload: u32 LE kHz each, the channels it may move to */
@@ -99,6 +102,8 @@ typedef struct {
     uint8_t  have_info;
     uint8_t  flags;      /* AR8030_AIR_* */
     uint8_t  strips;     /* the most strips a picture it sends, 0: not said */
+    uint8_t  strips_now; /* and how many it sends now */
+    char     camlock[12]; /* the fastest fps its camera can be held at to our timing (command 0x46), empty: not said */
     uint16_t camera;     /* AR8030_CAM_*: the settings it applies */
     uint16_t board;      /* 472: Lite+, 482: Lite, 0: not said */
     char     model[32], os[24], version[24], radio_fw[16], sensor[24], radio[24], kernel[32];
@@ -110,6 +115,8 @@ typedef struct {
     uint8_t  scene, saturation, sharpness, angle, focus, dnr, contrast, fps;
     int16_t  awb;        /* 0: auto, kelvin, -1: locked */
     uint16_t width, height;
+    uint8_t  image_ratio, fps1, flicker, strategy;
+    uint16_t width1, height1; /* its second channel */
     /* the flight controller's serial data as the air unit sends it on */
     uint32_t serial_frames, serial_bytes;
     uint8_t  serial_live; /* the reader's: frames came since it last looked */
@@ -134,6 +141,8 @@ typedef struct {
     uint8_t  batt_state;     /* MSP_BATTERY_STATE: 1 warning, 2 critical */
 } ar8030_fc;
 
+typedef void (*ar8030_msp_cb)(uint16_t cmd, const uint8_t *payload, size_t len, void *ctx);
+
 typedef struct {
     ar8030_osd_screen screen;
     ar8030_air_report air;
@@ -142,6 +151,9 @@ typedef struct {
     size_t            msp_len;
     char              info[1024];  /* an info message so far: it can be longer than a packet */
     size_t            info_len, info_want;
+    /* every MSP message with a right checksum, as it came; NULL: nobody wants them. Set after ar8030_osd_init(). */
+    ar8030_msp_cb     on_msp;
+    void             *msp_ctx;
 } ar8030_osd_parser;
 
 /* The figures the flight controller has on its OSD, by the Betaflight symbol next to each: what the HUD shows of them
@@ -165,6 +177,25 @@ uint32_t ar8030_crc32c_raw(const uint8_t *data, size_t len);
 int      ar8030_build_air_cmd(uint8_t seq, uint8_t command,
                               const uint8_t *payload, size_t payload_len,
                               uint8_t *out, size_t out_cap);
+
+/* The air unit's video configuration, as stock sends it at every link-up (and kestrel-gnd after it): the mode of both
+ * channels, the camera's settings and the power. */
+#define AR8030_CONFIG_LEN 59u
+typedef struct {
+    uint16_t width, height, width1, height1;
+    uint8_t  fps, fps1;
+    int8_t   ev_x10;
+    uint8_t  scene, saturation, sharpness, contrast, angle, image_ratio, focus, flicker, strategy;
+    int16_t  awb;
+    uint16_t power_mw; /* has no default: stock's frame says 500 mW AUTO */
+} ar8030_config;
+
+/* Stock's values, without a mode's size meaning anything yet and without power */
+void     ar8030_config_default(ar8030_config *c);
+/* What the air unit's settings report says, over what is there. Nothing without a report; not the power. */
+void     ar8030_config_reported(ar8030_config *c, const ar8030_air_report *a);
+/* The command frame. Returns its length, or negative: no room, or no power or mode. */
+int      ar8030_build_config(uint8_t seq, const ar8030_config *c, uint32_t unix_s, uint32_t unix_us, uint8_t *out, size_t out_cap);
 
 #ifdef __cplusplus
 }

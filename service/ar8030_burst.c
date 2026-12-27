@@ -152,6 +152,23 @@ void ar8030_burst_bend(ar8030_ci16 v[2048], int k, uint32_t b[FPVOS_BEND_WORDS])
     }
 }
 
+void ar8030_burst_row_ant(const ar8030_burst_tables *t, const uint32_t *turns, ar8030_ci16 dc, const ar8030_ci16 *x, int stride, ar8030_ci16 *row) {
+    static ar8030_cf z[2048];
+    const int n = t->fft, half = t->tones / 2, times = 1 << turns[FPVOS_BURST_TIMES];
+    for (int k = 0; k < n; k++) {
+        const ar8030_ci16 s = x[k * stride], v = { (int16_t)(s.i * times - dc.i), (int16_t)(s.q * times - dc.q) };
+        /* Carrier derotation only (unity antenna weight: COARSE[0] is expected to be unity-weight carrier turn). */
+        const ar8030_ci16 w = mul16(half_word(turns[FPVOS_BURST_FINE + k % 64]), half_word(turns[FPVOS_BURST_COARSE + k / 64]));
+        const ar8030_ci16 p = mul16(v, w);
+        z[(k - n / 32) & (n - 1)] = (ar8030_cf){ (float)p.i, (float)p.q };
+    }
+    ar8030_fft(z, n);
+    for (int i = 0; i < t->tones; i++) {
+        const ar8030_cf v = z[i < half ? n - half + i : i - half + 1];
+        row[i] = (ar8030_ci16){ clip16(v.re * 8.0f / (float)n), clip16(v.im * 8.0f / (float)n) };
+    }
+}
+
 void ar8030_burst_row_n(const ar8030_burst_tables *t, const uint32_t *turns, const ar8030_ci16 *dc, const ar8030_ci16 *const *x, int ants, int stride, ar8030_ci16 *row) {
     ar8030_burst_row_bent(t, turns, dc, x, ants, stride, 0, 0, row);
 }
@@ -392,9 +409,63 @@ void ar8030_burst_symbol(const ar8030_burst_tables *t, ar8030_burst_state *st, c
     out[2] = (int32_t)(((uint32_t)re & 0xffffu) | (uint32_t)im << 16);
     out[3] = twice;
 
-    const int shift = num[FPVOS_BURST_SHIFT], left = shift - twice;
-    const uint32_t scaled = shift < 9 ? size >> (9 - shift) : size << (shift - 9);
-    const int32_t q = scaled >> 15 ? 32767 : (int32_t)scaled;
+    /* One louder than that is scaled by half, or a quarter ...: its points are where they belong, and all it loses is weight against the others. (Until
+     * 2026-12-27 its borders stayed behind and its points ran over: a signal that got twice as loud within a burst was lost, however clean.) With twice the
+     * power it should have, something has happened in it or right before (fpvos_ease.h), and it is not to be trusted much: an eighth of the weight. */
+    int shift = num[FPVOS_BURST_SHIFT];
+    uint32_t scaled = shift < 9 ? size >> (9 - shift) : size << (shift - 9);
+    if ((int32_t)(size >> 1) >= num[FPVOS_BURST_DUE] * num[FPVOS_BURST_DUE]) scaled >>= 3, shift -= 3;
+    for (; scaled >> 15; scaled >>= 1) shift--;
+    const int left = shift - twice;
+    const int32_t q = (int32_t)scaled;
+    const int32_t f = q * num[FPVOS_BURST_LESS] >> 15, limit = q * AR8030_SOFT_LIMIT >> 15;
+    for (int i = 0; i < n; i++) {
+        const ar8030_ci16 z = mulc16(x[i], by);
+        x[i].i = left < 0 ? (int16_t)(z.i >> -left) : low16((int32_t)((uint32_t)z.i << left));
+        x[i].q = left < 0 ? (int16_t)(z.q >> -left) : low16((int32_t)((uint32_t)z.q << left));
+    }
+    if (st->near && fpvos_burst_high((uint32_t)num[FPVOS_BURST_RATE])) ar8030_burst_still(n, st->near, num[FPVOS_BURST_RATE] == 7, st->power, f, x);
+    for (int i = 0; i < n; i++) {
+        const int m = -(int)t->turned[d][i], border = st->power[i] * f >> 15;
+        const int v[2] = { x[i].i, x[i].q };
+        for (int a = 0; a < 2; a++) {
+            const int mm = (a == 0 && s % 2 == 0 ? ~m : m) ^ (v[a] < 0 ? -1 : 0), all = abs(v[a]), over = all - border, amount = all < limit ? all : limit;
+            st->soft[a][s][i] = (int16_t)((amount ^ mm) - mm);
+            st->soft[2 + a][s][i] = (int16_t)(over < limit ? over : limit);
+            st->soft[4 + a][s][i] = (int16_t)(abs(st->soft[2 + a][s][i]) - (border >> 1));
+        }
+    }
+}
+
+void ar8030_burst_symbol_eq(const ar8030_burst_tables *t, ar8030_burst_state *st, int k, ar8030_ci16 *x) {
+    if (k < 3) return;
+    const int n = t->tones, d = k - 3, s = d % S, np = t->m * FPVOS_BURST_PILOTS, by_m = t->m / 2;
+    int32_t *num = st->num;
+    int32_t c[2] = { 0, 0 };
+    for (int j = 0; j < np; j++) {
+        c[0] += x[t->pilots[d][j]].i * t->signs[d][j];
+        c[1] += x[t->pilots[d][j]].q * t->signs[d][j];
+    }
+    int32_t re = c[0] >> (4 + by_m), im = c[1] >> (4 + by_m);
+    const uint32_t size = (uint32_t)(re * re + im * im);
+    const int32_t twice = doubled(&re, &im);
+    const ar8030_ci16 by = { (int16_t)re, (int16_t)im };
+    int32_t *out = num + FPVOS_BURST_SUMS + 4 * d;
+    out[0] = c[0];
+    out[1] = c[1];
+    out[2] = (int32_t)(((uint32_t)re & 0xffffu) | (uint32_t)im << 16);
+    out[3] = twice;
+
+    /* A louder one: as in ar8030_burst_symbol(), but only the first is not to be trusted. The weights here do not follow the size, so all
+     * behind it would count for little; there the samples may run over until they are eased. */
+    int shift = num[FPVOS_BURST_SHIFT];
+    uint32_t scaled = shift < 9 ? size >> (9 - shift) : size << (shift - 9);
+    const uint32_t before = d ? st->was : 0u;
+    st->was = size;
+    if ((int32_t)(size >> 1) >= num[FPVOS_BURST_DUE] * num[FPVOS_BURST_DUE] && size >> 1 >= before) scaled >>= 3, shift -= 3;
+    for (; scaled >> 15; scaled >>= 1) shift--;
+    const int left = shift - twice;
+    const int32_t q = (int32_t)scaled;
     const int32_t f = q * num[FPVOS_BURST_LESS] >> 15, limit = q * AR8030_SOFT_LIMIT >> 15;
     for (int i = 0; i < n; i++) {
         const ar8030_ci16 z = mulc16(x[i], by);

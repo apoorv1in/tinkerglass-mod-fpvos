@@ -262,6 +262,62 @@ static uint8_t msp_crc8(const uint8_t *buf, size_t len) {
     return crc;
 }
 
+/* One strip of a picture in two, as kestrel-air sends it */
+static size_t strip_record(uint8_t *out, unsigned pic, const uint8_t *pay, size_t pay_len, unsigned k, int last) {
+    size_t n = build_record(out, (uint16_t)pic, pay, pay_len);
+    uint8_t *h = out + 3u;
+    h[AR8030_REC_SLICE] = (uint8_t)(AR8030_SLICE_STRIP | k | (last ? AR8030_SLICE_LAST : AR8030_SLICE_MORE));
+    h[AR8030_REC_STRIP_OV] = 16u;
+    h[AR8030_REC_TAG] = 'K';
+    unsigned sum = 0;
+    for (unsigned i = 2u; i < AR8030_REC_HEADER_LEN; i++) sum += h[i];
+    h[1] = (uint8_t)sum;
+    return n;
+}
+
+typedef struct { int strips, keys, damaged; uint16_t picture; uint8_t last, index; } strip_sink;
+
+static void on_test_strip(const ar8030_strip *st, const uint8_t *au, size_t len, void *vctx) {
+    strip_sink *c = vctx;
+    assert(len > 4u && au[2] <= 1u && st->overlap == 16u);
+    c->strips++;
+    c->keys += st->key;
+    c->picture = st->picture;
+    c->last = st->last;
+    c->index = st->index;
+}
+
+static void on_strip_damage(void *vctx) { ((strip_sink *)vctx)->damaged++; }
+
+static void test_video_stream_strips(void) {
+    static const uint8_t key[] = { 0, 0, 0, 1, 32u << 1, 1, 0x0c, 0, 0, 0, 1, 19u << 1, 1, 0x80, 0xa5, 0xa5 };
+    static const uint8_t p[] = { 0, 0, 0, 1, 1u << 1, 1, 0x80, 0x5a, 0x5a };
+    uint8_t wire[1024];
+    size_t off = 0;
+    off += strip_record(wire + off, 1, p, sizeof p, 0, 0); /* before its strip's keyframe: held back */
+    off += strip_record(wire + off, 1, p, sizeof p, 1, 1);
+    off += strip_record(wire + off, 2, key, sizeof key, 0, 0);
+    off += strip_record(wire + off, 2, key, sizeof key, 1, 1);
+    off += strip_record(wire + off, 3, p, sizeof p, 0, 0);
+    off += strip_record(wire + off, 3, p, sizeof p, 1, 1);
+
+    ar8030_video_stream vs;
+    strip_sink c = { 0 };
+    assert(ar8030_stream_init(&vs, on_au, on_strip_damage, &c) == 0);
+    vs.on_strip = on_test_strip;
+    ar8030_stream_push(&vs, wire, off);
+    assert(vs.records == 6 && vs.bad_records == 0);
+    assert(c.strips == 4 && c.keys == 2 && c.last == 1u && c.index == 1u && vs.frames_out == 2);
+    const int before = c.damaged;
+
+    /* a picture with a strip missing is damage, and a keyframe is wanted */
+    off = strip_record(wire, 4, p, sizeof p, 0, 0);
+    off += strip_record(wire + off, 5, p, sizeof p, 0, 0);
+    ar8030_stream_push(&vs, wire, off);
+    assert(c.strips == 6 && c.damaged > before && vs.frames_out == 2);
+    ar8030_stream_free(&vs);
+}
+
 static void test_osd_and_air_commands(void) {
     ar8030_osd_parser p;
     ar8030_osd_init(&p);
@@ -414,13 +470,74 @@ static void test_interleaver(void) {
     assert(ar8030_interleaver(4, at) == 0);
 }
 
+static struct {
+    int n;
+    uint16_t cmd[4];
+    uint8_t len[4], first[4];
+} heard_msp;
+
+static void on_msp(uint16_t cmd, const uint8_t *payload, size_t len, void *ctx) {
+    assert(ctx == &heard_msp && heard_msp.n < 4);
+    heard_msp.cmd[heard_msp.n] = cmd;
+    heard_msp.len[heard_msp.n] = (uint8_t)len;
+    heard_msp.first[heard_msp.n++] = len ? payload[0] : 0u;
+}
+
+/* Each of the flight controller's messages with a right checksum goes to the hook, as it came; a damaged one does not */
+static void test_msp_hook(void) {
+    ar8030_osd_parser p;
+    ar8030_osd_init(&p);
+    p.on_msp = on_msp;
+    p.msp_ctx = &heard_msp;
+    uint8_t tel[64] = { 0xfe, 0xa5, 0, 0, 0, 0, 2 };
+    size_t n = 7;
+    for (int bad = 0; bad < 2; bad++) {
+        const uint8_t v1[] = { '$', 'M', '>', 2, 101, 7, 9 };
+        memcpy(tel + n, v1, sizeof v1);
+        n += sizeof v1;
+        tel[n++] = (uint8_t)((2 ^ 101 ^ 7 ^ 9) ^ bad);
+        const uint8_t v2[] = { '$', 'X', '>', 0, 130, 0, 1, 0, 42 };
+        memcpy(tel + n, v2, sizeof v2);
+        n += sizeof v2;
+        tel[n] = (uint8_t)(msp_crc8(tel + n - 6, 6) ^ bad);
+        n++;
+    }
+    tel[4] = (uint8_t)((n - 7) << 4);
+    tel[5] = (uint8_t)((n - 7) >> 4);
+    (void)ar8030_osd_push(&p, tel, n);
+    assert(heard_msp.n == 2);
+    assert(heard_msp.cmd[0] == 101 && heard_msp.len[0] == 2 && heard_msp.first[0] == 7);
+    assert(heard_msp.cmd[1] == 130 && heard_msp.len[1] == 1 && heard_msp.first[1] == 42);
+}
+
+/* The video configuration: for the same values, the frame kestrel-gnd sends (radio/ar8030_handshake.h, ar_hs_5) */
+static void test_config_frame(void) {
+    static const uint8_t want[] = {
+        0xFE, 0xA5, 0xC8, 0x05, 0xC0, 0x03, 0x10, 0x00, 0x37, 0x42, 0x93, 0x6A, 0xCE, 0x4B, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x01, 0x80, 0x07, 0x38, 0x04, 0x78, 0x00, 0x80, 0x07, 0x38, 0x04, 0x3C, 0x03, 0x03, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x05, 0x05, 0x00, 0x05, 0x01, 0x00, 0x00, 0xF5, 0x01, 0x00, 0x01, 0x03, 0x10, 0x00, 0x07,
+        0x15, 0x02, 0x30, 0x00, 0x00, 0x00, 0x00, 0x71, 0x11, 0xEC, 0x97 };
+    ar8030_config c;
+    ar8030_config_default(&c);
+    uint8_t out[sizeof want];
+    assert(ar8030_build_config(5u, &c, 0x6A934237u, 0x00024BCEu, out, sizeof out) < 0); /* no mode, no power */
+    c.width = 1920u, c.height = 1080u, c.fps = 120u;
+    assert(ar8030_build_config(5u, &c, 0x6A934237u, 0x00024BCEu, out, sizeof out) < 0); /* never a power of its own */
+    c.power_mw = 501u;
+    assert(ar8030_build_config(5u, &c, 0x6A934237u, 0x00024BCEu, out, sizeof out) == (int)sizeof want);
+    assert(!memcmp(out, want, sizeof want));
+}
+
 int main(void) {
+    test_msp_hook();
+    test_config_frame();
     test_scrambling();
     test_interleaver();
     test_ldpc_rate(AR8030_LDPC_R34, 576);
     test_ldpc_rate(AR8030_LDPC_R23, 768);
     test_ldpc_encode_decode_clean_and_scrambled();
     test_video_stream_records_and_framing();
+    test_video_stream_strips();
     test_osd_and_air_commands();
     printf("ar8030_codecs_test: all tests passed\n");
     return 0;

@@ -79,7 +79,7 @@ projects:
 
 | Project | What comes from it | License |
 |---|---|---|
-| [fpvOS](https://github.com/gehee/fpvOS) and kestrel-gnd | Ground and air architecture; the HUD, ARENA style and link warning; the menu; the Stats screen; the idle screen; buzzer events; time zones and channel rules; the recorder's telemetry format; the FPVOS OSD glyphs; the icon's wordmark | GPL-3.0 |
+| [fpvOS](https://github.com/gehee/fpvOS) and kestrel-gnd | Ground and air architecture; the HUD, ARENA style and link warning; the menu; the Stats screen; the idle screen; buzzer events; time zones and channel rules; the air unit's configuration at link-up; the recorder's telemetry track; the FPVOS OSD glyphs; the icon's wordmark | GPL-3.0 |
 | [Open8030](https://github.com/gehee/Open8030) | Wireless protocol documentation and codecs | MIT |
 | [fpvDROID](https://github.com/apoorv1in/fpvDROID) | AR8030 PHY, LDPC decoder, H.265 record framing, OSD and command codecs | GPL-2.0-or-later |
 | [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) | SDK, mod template, the `pcdisplay` mod's decoder and screen handling | AGPL-3.0-or-later |

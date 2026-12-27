@@ -23,7 +23,11 @@ void Reset_Handler(void);
 void Default_Handler(void);
 
 void NMI_Handler(void)        __attribute__((weak, alias("Default_Handler")));
+#ifndef S2_CUSTOM_HARDFAULT
 void HardFault_Handler(void)  __attribute__((weak, alias("Default_Handler")));
+#else
+void HardFault_Handler(void);
+#endif
 void MemManage_Handler(void)  __attribute__((weak, alias("Default_Handler")));
 void BusFault_Handler(void)   __attribute__((weak, alias("Default_Handler")));
 void UsageFault_Handler(void) __attribute__((weak, alias("Default_Handler")));

@@ -284,6 +284,10 @@ uint8_t *fpvos_load_l1c_image(size_t *out_len) {
     return load_asset_file("fpvos_l1c_standalone.bin", 65536u, out_len);
 }
 
+uint8_t *fpvos_load_cp_image(size_t *out_len) {
+    return load_asset_file("fpvos_cp.bin", 65536u, out_len);
+}
+
 int fpvos_dsp_image_load(void) {
     size_t bl = 0u, il = 0u;
     uint8_t *b = load_asset_file("fpvos_dsp_boot.bin", 4096u, &bl), *im = load_asset_file("fpvos_dsp.bin", 0x30000u, &il);

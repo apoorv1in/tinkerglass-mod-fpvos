@@ -85,7 +85,9 @@
  * as much as it takes for three in a row to be enough, but not for the two of a single burst. */
 #define FPVOS_FALL_LIMIT    12u     /* quarters of a pass a pair */
 #define FPVOS_FALL_LIMIT6   10u     /* at MCS 10, whose passes run out sooner: 1 dB before the first loss */
-#define FPVOS_FALL_LIMIT6_20 7u     /* the same at 20 MHz. One burst lost is enough there, and half a one at 40: MCS 8 carries nearly as much */
+#define FPVOS_FALL_LIMIT6_20 6u     /* the same at 20 MHz. One burst lost is enough there, and half a one at 40: MCS 8 carries nearly as much. (7 until 2026-12-27:
+                                     * in flight 38 to 59 passes a half burst, 1.8 a pair, and one burst in nine ran out of time) */
+#define FPVOS_FALL_SEEN6    4u      /* half bursts at MCS 10 until their mean counts. An average that begins at 0 took 8 and more, and the trial had lost a burst */
 #define FPVOS_FALL_LIMIT6_40 4u     /* and at 40, where there is time for little more */
 #define FPVOS_FALL_FAILED   8u      /* a pair */
 #define FPVOS_FALL_TIMES    3u      /* the request is this many replies long */
@@ -98,6 +100,7 @@ typedef struct {
     uint32_t bad;                   /* how many were damaged */
     uint32_t policy;                /* the last FPVOS_POLICY() */
     uint32_t ask_left;              /* replies that still ask for the rate */
+    uint32_t level_n;               /* half bursts in `level`, up to 8 */
     uint32_t watched, falls, level; /* the rate that is left when it gets too weak, as the DSP's 5 MHz program counts them, 0: none; times
                                      * it was; 8 averages, in 1/FPVOS_FALL_ONE */
     uint32_t have[FPVOS_SAY_RATE_SETS]; /* bit i: rate i's pattern has come */
@@ -251,21 +254,24 @@ FPVOS_LOOP_FN void fpvos_loop_half(fpvos_reply_loop *l, uint32_t rate, uint32_t 
     const uint32_t watched = w < 0 ? 0u : (uint32_t)k_fpvos_rate[w].stat + 1u;
     if (watched != l->watched) {
         l->watched = watched;
-        l->level = 0u;
+        l->level = l->level_n = 0u;
     }
     if (!watched) return;
     /* A base rate, whole or not: it is down already. A faster one than we want: it is what the air unit still sends after our request,
      * and what fails of it says nothing about the one we asked for. */
     if (rate > FPVOS_WORDS_WIDE || rate > watched || (rate != watched && !failed)) {
-        l->level = 0u;
+        l->level = l->level_n = 0u;
         return;
     }
     if (failed) cost = FPVOS_FALL_FAILED * pairs;
-    l->level += cost * FPVOS_FALL_ONE / pairs - l->level / 8u;
+    const uint32_t ten = k_fpvos_rate[w].mcs == 10;
+    if (l->level_n < 8u) l->level_n++;
+    if (ten) l->level = (l->level * (l->level_n - 1u) + 8u * (cost * FPVOS_FALL_ONE / pairs)) / l->level_n; /* the mean of up to 8, then as below */
+    else l->level += cost * FPVOS_FALL_ONE / pairs - l->level / 8u;
     const int mhz = l->width.steps ? l->width.at[l->width.step] : 5;
-    const uint32_t most = k_fpvos_rate[w].mcs != 10 ? FPVOS_FALL_LIMIT : mhz == 40 ? FPVOS_FALL_LIMIT6_40 : mhz == 20 ? FPVOS_FALL_LIMIT6_20 : FPVOS_FALL_LIMIT6;
-    if (l->level < 8u * most * (FPVOS_FALL_ONE / 4u)) return;
-    l->level = 0u;
+    const uint32_t most = !ten ? FPVOS_FALL_LIMIT : mhz == 40 ? FPVOS_FALL_LIMIT6_40 : mhz == 20 ? FPVOS_FALL_LIMIT6_20 : FPVOS_FALL_LIMIT6;
+    if (l->level < 8u * most * (FPVOS_FALL_ONE / 4u) || (ten && l->level_n < FPVOS_FALL_SEEN6)) return;
+    l->level = l->level_n = 0u;
     l->falls++;
     if (fpvos_rate_fell(&l->rate, w, l->now)) l->ask_left = FPVOS_FALL_TIMES;
 }
