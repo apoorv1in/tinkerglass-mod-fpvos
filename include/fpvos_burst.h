@@ -42,6 +42,7 @@
 #define FPVOS_BURST_SHIFT     9
 #define FPVOS_BURST_DUE       10     /* what the pilots' sum / 16 m should be by the channel */
 #define FPVOS_BURST_BEND      11     /* from the bridge: how squashed the bursts are | 1 << 16 if that is corrected | FPVOS_BEND_NEAR << 24 */
+#define FPVOS_BURST_EASED     12     /* [2], from the bridge: FPVOS_EASE_BITS for each data symbol, fpvos_ease.h */
 #define FPVOS_BURST_SUMS      16     /* [24][4] */
 #define FPVOS_BURST_NUM_WORDS 112
 
@@ -87,7 +88,13 @@
  * antenna 0's address, its ring's end and size; AT_LANES: how many bytes later each antenna's own sample is (0 or more; the capture's
  * lanes are a sample apart). Job 1 leaves what fpvos_comb_read_n(, 4,) reads at AT_COV4. The turn's table has FPVOS_BURST_TURN_WORDS4. */
 #define FPVOS_BURST_AT_QUAD   0x138
+#define FPVOS_BURST_AT_CP_MRC 0x13c   /* 1: per-subcarrier 4-ant MRC/IRC via CP; 0: wideband */
 #define FPVOS_BURST_AT_LANES  0x140   /* [4] */
+#define FPVOS_BURST_AT_CP_W_ADDR 0x150 /* SHARERAM addr of active CP W_BUF slot (W[0..3] + power_dup) */
+#define FPVOS_BURST_AT_CP_W_GEN  0x154 /* CP w_gen matching AT_CP_W_ADDR (reloaded on change) */
+#define FPVOS_BURST_AT_CP_YHEAD  0x15c /* SHARERAM addr for header Y_head[3][4][tones] */
+#define FPVOS_BURST_AT_CP_PILOT  0x160 /* SHARERAM addr for scattered pilots Y_pil[4][24*m] (0=skip) */
+#define FPVOS_BURST_AT_CP_EXCL   0x164 /* 4-bit clip-exclusion mask for header UP peak scan */
 #define FPVOS_BURST_AT_COV4   0x2300  /* [29] */
 #define FPVOS_BURST_STRIDE    179200
 #define FPVOS_BURST_STASH_FROM 15     /* job 2's a1 | FPVOS_BURST_KEEP: only keep these symbols' samples (four antennas); | FPVOS_BURST_KEPT: go on from those */

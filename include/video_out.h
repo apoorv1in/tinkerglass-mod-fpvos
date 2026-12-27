@@ -50,6 +50,19 @@ int fpvos_video_overlay_show(fpvos_video_out *v, const uint32_t *argb);
 /* Submit one Annex-B Access Unit (H.265/H.264 NAL units with 00 00 00 01). */
 int fpvos_video_submit_au(fpvos_video_out *v, const uint8_t *au, size_t len, uint64_t pts_us);
 
+/* A picture in strips (kestrel-air): each strip is its own H.265 stream with a decoder of its own, and the 2D engine
+ * stacks the decoded strips into the picture. `n` strips (2..FPVOS_STRIPS_MAX) are taken from now on; once a strip
+ * decoder is open the number stays. */
+#define FPVOS_STRIPS_MAX 4
+void fpvos_video_strips(fpvos_video_out *v, int n);
+/* Strip k's access unit; overlap: rows coded past each join. pts_us: one value for all strips of a picture, rising.
+ * Not 0: not taken. */
+int fpvos_video_submit_strip(fpvos_video_out *v, unsigned k, unsigned overlap, const uint8_t *au, size_t len, uint64_t pts_us);
+/* The decoder cannot do it: ask the air unit for whole pictures. */
+int fpvos_video_strips_failed(fpvos_video_out *v);
+/* Pictures put together from strips so far */
+uint32_t fpvos_video_strips_joined(const fpvos_video_out *v);
+
 /* Release GUI lease, display plane, and decoder resources. */
 void fpvos_video_close(fpvos_video_out *v);
 
@@ -63,6 +76,12 @@ void fpvos_video_stats(const fpvos_video_out *v, uint32_t *decoded,
 int fpvos_video_follow(fpvos_video_out *v, unsigned fps);
 /* The camera's pictures and the screen's refreshes a second, and over how many seconds they were counted. 0: not yet */
 void fpvos_video_rates(fpvos_video_out *v, double *camera_hz, double *camera_s, double *screen_hz, double *screen_s);
+/* The camera held to the screen's refresh (fpvos_lead.h), where the panel does not follow the camera instead.
+ * fastest_hz: the fastest the air unit's camera goes, as its camlock= says; 0: leave the camera alone. */
+void fpvos_video_lead_camera(fpvos_video_out *v, double fastest_hz);
+/* What to tell the air unit's camera: a frame of its grid (us x 256, 0: let go) and the low 32 bits of a capture time
+ * on it. Returns the number of this request, which is new when there is something to say. */
+uint32_t fpvos_video_lead(fpvos_video_out *v, uint32_t *period_q8, uint32_t *anchor);
 /* The picture in a box of the panel instead of its usual place: every picture scaled into FPVOS_SLOT_W x FPVOS_SLOT_H
  * at x, y (even) by the goggles' 2D engine, at the camera's rate. on 0: back to the usual place. Returns 0 while the
  * engine cannot do it. */

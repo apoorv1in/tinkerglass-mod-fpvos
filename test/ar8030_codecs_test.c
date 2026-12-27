@@ -262,6 +262,62 @@ static uint8_t msp_crc8(const uint8_t *buf, size_t len) {
     return crc;
 }
 
+/* One strip of a picture in two, as kestrel-air sends it */
+static size_t strip_record(uint8_t *out, unsigned pic, const uint8_t *pay, size_t pay_len, unsigned k, int last) {
+    size_t n = build_record(out, (uint16_t)pic, pay, pay_len);
+    uint8_t *h = out + 3u;
+    h[AR8030_REC_SLICE] = (uint8_t)(AR8030_SLICE_STRIP | k | (last ? AR8030_SLICE_LAST : AR8030_SLICE_MORE));
+    h[AR8030_REC_STRIP_OV] = 16u;
+    h[AR8030_REC_TAG] = 'K';
+    unsigned sum = 0;
+    for (unsigned i = 2u; i < AR8030_REC_HEADER_LEN; i++) sum += h[i];
+    h[1] = (uint8_t)sum;
+    return n;
+}
+
+typedef struct { int strips, keys, damaged; uint16_t picture; uint8_t last, index; } strip_sink;
+
+static void on_test_strip(const ar8030_strip *st, const uint8_t *au, size_t len, void *vctx) {
+    strip_sink *c = vctx;
+    assert(len > 4u && au[2] <= 1u && st->overlap == 16u);
+    c->strips++;
+    c->keys += st->key;
+    c->picture = st->picture;
+    c->last = st->last;
+    c->index = st->index;
+}
+
+static void on_strip_damage(void *vctx) { ((strip_sink *)vctx)->damaged++; }
+
+static void test_video_stream_strips(void) {
+    static const uint8_t key[] = { 0, 0, 0, 1, 32u << 1, 1, 0x0c, 0, 0, 0, 1, 19u << 1, 1, 0x80, 0xa5, 0xa5 };
+    static const uint8_t p[] = { 0, 0, 0, 1, 1u << 1, 1, 0x80, 0x5a, 0x5a };
+    uint8_t wire[1024];
+    size_t off = 0;
+    off += strip_record(wire + off, 1, p, sizeof p, 0, 0); /* before its strip's keyframe: held back */
+    off += strip_record(wire + off, 1, p, sizeof p, 1, 1);
+    off += strip_record(wire + off, 2, key, sizeof key, 0, 0);
+    off += strip_record(wire + off, 2, key, sizeof key, 1, 1);
+    off += strip_record(wire + off, 3, p, sizeof p, 0, 0);
+    off += strip_record(wire + off, 3, p, sizeof p, 1, 1);
+
+    ar8030_video_stream vs;
+    strip_sink c = { 0 };
+    assert(ar8030_stream_init(&vs, on_au, on_strip_damage, &c) == 0);
+    vs.on_strip = on_test_strip;
+    ar8030_stream_push(&vs, wire, off);
+    assert(vs.records == 6 && vs.bad_records == 0);
+    assert(c.strips == 4 && c.keys == 2 && c.last == 1u && c.index == 1u && vs.frames_out == 2);
+    const int before = c.damaged;
+
+    /* a picture with a strip missing is damage, and a keyframe is wanted */
+    off = strip_record(wire, 4, p, sizeof p, 0, 0);
+    off += strip_record(wire + off, 5, p, sizeof p, 0, 0);
+    ar8030_stream_push(&vs, wire, off);
+    assert(c.strips == 6 && c.damaged > before && vs.frames_out == 2);
+    ar8030_stream_free(&vs);
+}
+
 static void test_osd_and_air_commands(void) {
     ar8030_osd_parser p;
     ar8030_osd_init(&p);
@@ -481,6 +537,7 @@ int main(void) {
     test_ldpc_rate(AR8030_LDPC_R23, 768);
     test_ldpc_encode_decode_clean_and_scrambled();
     test_video_stream_records_and_framing();
+    test_video_stream_strips();
     test_osd_and_air_commands();
     printf("ar8030_codecs_test: all tests passed\n");
     return 0;

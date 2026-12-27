@@ -59,6 +59,8 @@ jobs:
           /tmp/ar8030_burst_test
           cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude -DFPVOS_BURST_LIB $BURST test/fpvos_wide_test.c -lm -o /tmp/fpvos_wide_test
           /tmp/fpvos_wide_test
+          cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude -Igen -DFPVOS_BURST_LIB $BURST test/fpvos_cp_mrc_test.c -lm -o /tmp/fpvos_cp_mrc_test
+          /tmp/fpvos_cp_mrc_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_again_test.c -o /tmp/fpvos_again_test
           /tmp/fpvos_again_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_order_test.c -o /tmp/fpvos_order_test
@@ -67,6 +69,10 @@ jobs:
           /tmp/fpvos_rate_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_latency_test.c -o /tmp/fpvos_latency_test
           /tmp/fpvos_latency_test
+          cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude test/fpvos_lead_test.c -lm -o /tmp/fpvos_lead_test
+          /tmp/fpvos_lead_test
+          cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude test/fpvos_strips_gate_test.c -o /tmp/fpvos_strips_gate_test
+          /tmp/fpvos_strips_gate_test
           cc -std=c11 -Wall -Wextra -Werror -O2 -rdynamic -Iinclude service/fpvos_enlarge.c test/fpvos_enlarge_test.c -ldl -o /tmp/fpvos_enlarge_test
           /tmp/fpvos_enlarge_test
           cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude test/fpvos_panel_test.c -lm -o /tmp/fpvos_panel_test

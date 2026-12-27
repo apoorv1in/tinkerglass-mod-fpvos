@@ -66,11 +66,12 @@ class NoRegister(Exception):
 
 class Sched:
     """Straight-line vector code: operations on values, put into packets by the longest way to the end, registers given on the way.
-    One VB operation a packet, and two loads or a store and a load; a second operand from vi8 on takes
-    an extension word that nothing else can stand beside. Loads and stores through one pointer keep their order. `beside`: what the SDK's
-    transforms, which run on the goggles, have beside a product may stand there: one load or store on LS0, and a shift."""
+    Schedules VB ALU/shift/minmax, VA 16-bit add/sub (`enc_va_add16`) in parallel with VB, and up to two vector memory ops (or a store
+    and a load). Loads and stores through one pointer keep their order. `beside`: beside a VA.vmpyxp product, allows a non-tailed VB
+    ALU/shift/minmax op and one LS0 load or store (src % 4 == 0), matching CEVA-XC4500 single-0x38E0-tail encoding."""
     beside = False
-    LAT = {"vxor": 2, "ld": 1, "mul": 5}
+    use_va_alu = True
+    LAT = {"vxor": 2, "vmin16": 2, "vmax16": 2, "ld": 1, "mul": 5}
     SHIFT = {"vshiftw": lambda v, vc, d: ca.enc_vb_vshiftw(v, vc, d), "lshiftw": lambda v, vc, d: ca.enc_vb_vshiftw(v, vc, d, logical=True),
              "lshift": lambda v, vc, d: ca.enc_vb_vshift(v, vc, d, logical=True), "ashift": lambda v, vc, d: ca.enc_vb_vshift(v, vc, d)}
 
@@ -126,104 +127,192 @@ class Sched:
                     order[i] = last[p]
                 last[p] = i
         extra = {i: (list(ops[i][1][2]) if ops[i][0] == "scalar" else []) + self.extra.get(i, []) for i in range(n)}
-        lat = lambda i: self.LAT.get(ops[i][0], 3)
+        va_add_ops: set[int] = set()
+
+        def lat(prod: int, cons_kind: str = "") -> int:
+            pk = ops[prod][0]
+            if cons_kind == "st":
+                return 4 if pk == "mul" else 1
+            if prod in va_add_ops or pk == "mul":
+                return 5
+            return self.LAT.get(pk, 3)
+
         prio = [0] * n
         after = {v: k for k, v in order.items()}
         for i in reversed(range(n)):
-            prio[i] = max([prio[u] + lat(i) for u in users[i]] + ([prio[after[i]] + 1] if i in after else []) + [1])
+            prio[i] = max([prio[u] + lat(i, ops[u][0]) for u in users[i]] + ([prio[after[i]] + 1] if i in after else []) + [1])
         for i in range(n):                      # what vector code waits for goes first
             if ops[i][0] == "scalar":
                 prio[i] = 1000 if not ops[i][1][2] or ops[i][1][3] == 0 else 500
         if seed:
             prio = [p + rnd.uniform(0, 1 + seed % 12) for p in prio]
-        when, reg, tailed = {}, {}, set()
+        when, reg = {}, {}
         free = {r: 0 for r in self.regs}            # register: from which packet on it may be written
         left = [len(u) for u in users]
         t, packets = 0, []
+
+        def encode_pkt(pkt_items: list[int]) -> list[list[int]]:
+            enc: list[list[int]] = []
+            has_st = any(ops[x][0] == "st" for x in pkt_items)
+            has_sc_ls = any(ops[x][0] == "scalar" and ops[x][1][0] == "ls" for x in pkt_items)
+            unit = 1 if (has_st or has_sc_ls) else 0
+
+            def rank(x: int) -> int:
+                k = ops[x][0]
+                if k == "st":
+                    return 0
+                if k == "mul" or x in va_add_ops:
+                    return 1
+                if k == "scalar":
+                    return 3
+                if k == "ld":
+                    return 4
+                return 2
+
+            for x in sorted(pkt_items, key=rank):
+                k, args, _ = ops[x]
+                nm = lambda y: reg[y] if isinstance(y, int) else y
+                if k == "scalar":
+                    enc.append(args[1](0) if args[0] == "ls" else args[1]())
+                elif k == "ld":
+                    enc.append(ca.enc_vlddw(args[0], reg[x], mode="s0", unit=unit))
+                    unit += 1
+                elif k == "st":
+                    enc.append(ca.enc_vstdw(reg[args[0]], args[1], mode="s0"))
+                elif k in self.SHIFT:
+                    enc.append(self.SHIFT[k](reg[args[0]], args[1], reg[x]))
+                elif k == "mul":
+                    enc.append(ca.enc_va_vmpyxp(reg[args[0]], nm(args[1]), reg[x], conj=x not in self.plain))
+                elif x in va_add_ops:
+                    enc.append(ca.enc_va_add16(nm(args[0]), nm(args[1]), reg[x], minus=k == "vsub16"))
+                elif k in ca.VB_MINMAX:
+                    enc.append(ca.enc_vb_minmax(k, nm(args[0]), nm(args[1]), reg[x]))
+                else:
+                    enc.append(ca.enc_vb_alu(k, nm(args[0]), nm(args[1]), reg[x]))
+            return enc
+
         while len(when) < n:
-            ready = sorted((i for i in range(n) if i not in when and all(x in when and when[x] + lat(x) <= t for x in val(i))
+            ready = sorted((i for i in range(n) if i not in when and all(x in when and when[x] + lat(x, ops[i][0]) <= t for x in val(i))
                             and (i not in order or when.get(order[i], t) < t)
                             and all(x in when and when[x] + d <= t for x, d in extra[i])), key=lambda i: (-prio[i], i))
-            vb = store = loads = wide = sc = m = va = 0
-            pkt = []
+            vb = store = loads = wide = sc = m = va_mul = va_alu = 0
+            pkt: list[int] = []
             for i in ready:
                 k, args, out = ops[i]
                 if k == "scalar":
                     unit = args[0]
-                    if wide or va or unit == "ls" and loads + store >= 2 or unit == "sc" and sc or unit == "m" and m:
+                    if wide or va_mul or (unit == "ls" and (store or loads >= 2)) or (unit == "sc" and sc) or (unit == "m" and m):
+                        continue
+                    cand_enc = encode_pkt(pkt + [i])
+                    if sum(map(len, cand_enc)) > 8 + (1 if va_alu else 0):
+                        continue
+                    try:
+                        ca.bundle_vliw(cand_enc, 0)
+                    except ValueError:
                         continue
                     when[i] = t
                     loads, sc, m = loads + (unit == "ls"), sc + (unit == "sc"), m + (unit == "m")
                     pkt.append(i)
                     continue
-                if k == "ld" and loads + store >= 2 or k == "st" and (store or loads >= 2) or k not in ("ld", "st") and (va if k == "mul" and self.beside else vb):
+                if k == "ld" and (loads + store >= 2 or (va_mul and loads + store >= 1)):
                     continue
-                shift = k in ("vshiftw", "lshiftw")
-                if va and (loads + store if k in ("ld", "st") else not shift):
+                if k == "st" and (store or loads >= 2 or (va_mul and loads >= 1)):
                     continue
-                num = [ca.resolve_vreg(reg[x] if isinstance(x, int) else x) for x in args if not ((k in ("ld", "st") or k in self.SHIFT) and x is not args[0])] \
-                    if k != "ld" else []
-                if k in ("vadd16", "vadd32", "vand", "vxor") and num[1] >= 8 > num[0]:
-                    ops[i] = (k, args[::-1], out)
-                    num.reverse()
-                long = k in ("vadd16", "vadd32", "vsub16", "vand", "vxor") and num[1] >= 8 or k == "mul"
-                if k == "mul" and self.beside:
-                    if sc or m or loads + store > 1 or any(ops[x][0] not in ("ld", "st", "vshiftw", "lshiftw") for x in pkt) \
-                            or any(ops[x][0] == "st" and ca.resolve_vreg(reg[ops[x][1][0]]) % 4 for x in pkt) or any(x in tailed for x in pkt):
+                use_va_here = False
+                if k == "mul":
+                    if va_mul or va_alu or (not self.beside and (vb or pkt)):
                         continue
-                    long = False
-                elif long and pkt or wide and k in ("st", "ld") or va and k == "st" and num[0] % 4:
+                    if self.beside and (sc or m or loads + store > 1 or wide):
+                        continue
+                elif k not in ("ld", "st"):
+                    can_va_add = self.use_va_alu and k in ("vadd16", "vsub16") and not va_mul and not va_alu
+                    if vb:
+                        if not can_va_add:
+                            continue
+                        use_va_here = True
+                    if not use_va_here and can_va_add:
+                        n0 = ca.resolve_vreg(reg[args[0]] if isinstance(args[0], int) else args[0])
+                        n1 = ca.resolve_vreg(reg[args[1]] if isinstance(args[1], int) else args[1])
+                        if (k == "vsub16" and n1 >= 8) or (k == "vadd16" and n0 >= 8 and n1 >= 8):
+                            use_va_here = True
+                num = [ca.resolve_vreg(reg[x] if isinstance(x, int) else x) for x in args
+                       if not ((k in ("ld", "st") or k in self.SHIFT) and x is not args[0])] if k != "ld" else []
+                if not use_va_here and k in ("vadd16", "vadd32", "vand", "vxor") and num[1] >= 8 > num[0]:
+                    ops[i] = (k, args[::-1], out)
+                    args = ops[i][1]
+                    num.reverse()
+                long = (not use_va_here and k in ("vadd16", "vadd32", "vsub16", "vand", "vxor") and num[1] >= 8) or (k == "mul" and not self.beside)
+                if (long and pkt) or (wide and k in ("st", "ld", "mul")) or (va_mul and k == "st" and num[0] % 4):
                     continue
+                if va_mul and not use_va_here and k not in ("ld", "st", "mul") and (k in ("lshift", "ashift") or long):
+                    continue
+                chosen_r = None
                 if out:
-                    # Loads must leave room for what is under way: the last registers are for the arithmetic
-                    can = [r for r, f in free.items() if f <= t and (k not in ("ld", "mul") and not any(ops[u][0] == "mul" for u in users[i]) or not r.startswith("vo"))]
+                    need_vi = k in ("ld", "mul") or any(ops[u][0] == "mul" for u in users[i])
+                    need_low = any(ops[u][0] in ca.VB_MINMAX for u in users[i])
+                    can = [r for r, f in free.items() if f <= t
+                           and (not need_vi or not r.startswith("vo"))
+                           and (not need_low or ca.resolve_vreg(r) < 8)]
                     if len([r for r, f in free.items() if f <= t]) <= (keep if k == "ld" else 0) or not can:
                         continue
                     stored = any(ops[u][0] == "st" for u in users[i])
                     second = any(ops[u][0] == "vsub16" and ops[u][1][1] == i for u in users[i])
-                    r = max(can, key=lambda r: ((ca.resolve_vreg(r) % 4 == 0) == stored, (ca.resolve_vreg(r) < 8) == second, -free[r]))
-                    if shift and len(self.SHIFT[k](reg[args[0]], args[1], r)) > 2:
-                        if va:
-                            continue
-                        tailed.add(i)
-                    reg[i], free[r] = r, 1 << 30
+                    can.sort(key=lambda r: ((ca.resolve_vreg(r) % 4 == 0) == stored, (ca.resolve_vreg(r) < 8) == second, -free[r]), reverse=True)
+                    for r in can:
+                        reg[i] = r
+                        if use_va_here:
+                            va_add_ops.add(i)
+                        cand_enc = encode_pkt(pkt + [i])
+                        ok = sum(map(len, cand_enc)) <= 8 + (1 if (va_alu or use_va_here) else 0)
+                        if ok:
+                            try:
+                                ca.bundle_vliw(cand_enc, 0)
+                            except ValueError:
+                                ok = False
+                        if use_va_here:
+                            va_add_ops.discard(i)
+                        del reg[i]
+                        if ok:
+                            chosen_r = r
+                            break
+                    if chosen_r is None:
+                        continue
+                else:
+                    cand_enc = encode_pkt(pkt + [i])
+                    if sum(map(len, cand_enc)) > 8 + (1 if va_alu else 0):
+                        continue
+                    try:
+                        ca.bundle_vliw(cand_enc, 0)
+                    except ValueError:
+                        continue
+                if chosen_r is not None:
+                    reg[i], free[chosen_r] = chosen_r, 1 << 30
+                if use_va_here:
+                    va_add_ops.add(i)
+                    va_alu += 1
+                elif k == "mul":
+                    va_mul += 1
+                elif k not in ("ld", "st"):
+                    vb += 1
+                    wide += long
+                else:
+                    store += k == "st"
+                    loads += k == "ld"
                 when[i] = t
-                if k == "mul" and self.beside:
-                    va += 1
-                    pkt.append(i)
-                    continue
-                wide += long
-                vb, store, loads = vb + (k not in ("ld", "st")), store + (k == "st"), loads + (k == "ld")
                 pkt.append(i)
             for i in pkt:
                 for x in val(i):
                     left[x] -= 1
                     if not left[x]:
                         free[reg[x]] = t + 1
-            enc, unit = [], 1 if store else 0
-            for i in sorted(pkt, key=lambda i: {"st": 0, "mul": 1, "ld": 3, "scalar": 4}.get(ops[i][0], 2)):
-                k, args, _ = ops[i]
-                name = lambda x: reg[x] if isinstance(x, int) else x
-                if k == "scalar":
-                    enc.append(args[1](unit) if args[0] == "ls" else args[1]())
-                    unit += args[0] == "ls"
-                elif k == "ld":
-                    enc.append(ca.enc_vlddw(args[0], reg[i], mode="s0", unit=unit))
-                    unit += 1
-                elif k == "st":
-                    enc.append(ca.enc_vstdw(reg[args[0]], args[1], mode="s0"))
-                elif k in self.SHIFT:
-                    enc.append(self.SHIFT[k](reg[args[0]], args[1], reg[i]))
-                elif k == "mul":
-                    enc.append(ca.enc_va_vmpyxp(reg[args[0]], name(args[1]), reg[i], conj=i not in self.plain))
-                else:
-                    enc.append(ca.enc_vb_alu(k, name(args[0]), name(args[1]), reg[i]))
-            packets.append(enc)
+            packets.append(encode_pkt(pkt))
             t += 1
             if t > 400:
                 raise NoRegister
-        # What the scalar operations set for the next pass is ready in time; two empty packets follow a loop's last one
-        wait = max([when[i] + ops[i][1][3] - 2 for i in range(n) if ops[i][0] == "scalar" and ops[i][1][3]] + [0])
+        # What the scalar operations set for the next pass is ready in time; two empty packets follow a loop's last one.
+        # Also guarantee any VA.vadd16/vsub16 or VA.vmpyxp (lat=5) near the end is safe 3 packets after the last packet (after a 2-NOP tail).
+        wait = max([when[i] + ops[i][1][3] - 2 for i in range(n) if ops[i][0] == "scalar" and ops[i][1][3]]
+                   + [when[i] + 3 for i in range(n) if i in va_add_ops or ops[i][0] == "mul"] + [0])
         packets += [[]] * (wait - t)
         for i, enc in enumerate(packets):
             if i == len(packets) - 1 and self.end:
@@ -239,6 +328,7 @@ FREE = [f"vi{i}" for i in range(12)] + [f"vo{i}" for i in range(4)]
 ONE, ONES = 15, -1              # vo3 is all ones in a pass; as an operand
 # Scalar registers. r6 = the table, r7 = what the row said; the kernels have r0..r5
 A_WORD, A_EDGES, A_TWICE, A_STATE, A_MID, A_VALS, A_DOWN, A_ROWS = 3, 2, 5, 8, 9, 10, 11, 12
+A_HALF_IN, A_HALF_OUT, A_ODD, A_FIRST, A_STATE_B = 4, 6, 7, 13, 14
 mov = lambda src, dst: lambda: ca.enc_mov_a_to_sc(src, dst)
 next_word = lambda unit: ca.enc_ldw(6, A_WORD, post_inc=True, unit=unit)
 through = lambda s, ptr: [i for i, (k, a, _) in enumerate(s.ops) if k == "ld" and a[0] == ptr or k == "st" and a[1] == ptr]
@@ -261,15 +351,11 @@ def round_in() -> Round:
 
 def kernel_mid(a: ca.CevaAsm, *how: int, end: str | None = None) -> int:
     """Between: least and next times 1 - 1/2^LESS (vc1 = -LESS): lo and hi. (r3) to (r5): lo, hi + least, the row's sign.
-    Where they were, (r0), goes what the next row begins with; (r4): that for least or next, and for the sign."""
+    p.first is never overwritten (read-only on edge 0), so no state re-initialization stores are needed."""
     s = Sched(FREE[:ONE])
     s.end = end
-    cap, none = s.ld(4), s.ld(4)
     for _ in range(VECS):
         least, nxt, odd = s.ld(3), s.ld(3), s.ld(3)
-        for v, read in ((cap, least), (cap, nxt), (none, odd)):
-            s.st(v, 0)
-            s.need(len(s.ops) - 1, read, 1)
         lo = s.alu("vsub16", least, s.shr(least, 1))
         hi = s.alu("vsub16", nxt, s.shr(nxt, 1))
         for v in (lo, s.alu("vadd16", hi, least), odd):
@@ -293,7 +379,7 @@ def round_out() -> Round:
     return Round(ops, 4, scalars, alone=True, back=(3,))
 
 
-HOW = {"in": 46582, "mid": (31, 3), "out": 14892}      # search()'s
+HOW = {"in": 46582, "mid": (8, 0), "out": 14892}      # search()'s
 SPILL = 6                       # vectors
 
 
@@ -487,15 +573,21 @@ ca_name = lambda r: f"vi{r}" if r < 12 else f"vo{r - 12}"
 
 
 class Place:
-    """Where the decoder's memory is. All in vectors but the tables."""
+    """Where the decoder's memory is. All in vectors but the tables.
+    `state_b` sits in the unused upper tail of `vals` (opposite 16K/32K/64K bank from `state`) and `state_b`/`state`/`mid` are
+    4x64B-bank-phased against `said` and each other to minimize simultaneous LS0||LS1 bank stalls."""
     def __init__(self, llr: int, work: int) -> None:
         self.llr = llr                          # 24 columns, each twice
         self.said = work                        # 88 edges
-        self.vals = self.said + 88 * VECS * 64  # 15 edges: size, value, sign; and what a round begun too often leaves
-        self.first = self.vals + 15 * 3 * VECS * 64 + SPILL * 64     # least, next, sign to begin with
-        self.state = self.first + 3 * VECS * 64
-        self.mid = self.state + 3 * VECS * 64
-        self.sums = self.mid + 3 * VECS * 64
+        self.vals = self.said + 88 * VECS * 64  # 15 edges: size, value (2 vecs/v); upper tail holds state_b
+        self.first = self.vals + 15 * 3 * VECS * 64 + SPILL * 64     # least, next, sign to begin with (read-only!)
+        b_said = (self.said >> 6) & 3
+        align_bank = lambda addr, want: addr + (((want - ((addr >> 6) & 3)) & 3) * 64)
+        self.state_b = align_bank((self.vals + 15 * 2 * VECS * 64 + SPILL * 64 + 63) & ~63, (b_said + 3) & 3)
+        self.mid = align_bank(self.state_b + 3 * VECS * 64, (b_said + 3) & 3)
+        assert self.mid + 3 * VECS * 64 <= self.first
+        self.state = align_bank(self.first + 3 * VECS * 64, (b_said + 1) & 3)
+        self.sums = self.state + 3 * VECS * 64
         self.end = self.sums + 64
 
     def consts(self) -> dict[int, int]:
@@ -503,8 +595,8 @@ class Place:
 
 
 def emit_check(a: ca.CevaAsm, label: str, base: list[list[int]], p: Place) -> None:
-    """a0 = how many checks fail: the low half's word, the high half's << 16. Straight through, 7 packets an edge.
-    vi6..11: a row's sums, vo0..2: the counts."""
+    """a0 = how many checks fail: the low half's word, the high half's << 16.
+    Overlaps row n-1's shift and VA.vadd16 accumulation across row n's first two edges, using vo0..vo3 and ld2dw+M0||M1 reduction."""
     _, chk = tables(base, p.llr)
     rows, i = [], 0
     while i < len(chk):
@@ -515,58 +607,65 @@ def emit_check(a: ca.CevaAsm, label: str, base: list[list[int]], p: Place) -> No
     a.vmovi(-15, 2)
     a.mov32_r(64, "s0")
     a.mov32_r(at[0], 0)
-    for k in range(3):
+    for k in range(4):
         a.vxor(f"vo{k}", f"vo{k}", f"vo{k}")
     e = 0
     ld = lambda e, v: ca.enc_vlddw(e % 2, v, mode="s0", unit=1)
-    nxt = lambda e: a.mov32_r(at[e], e % 2) if e < len(at) else a.nop(1)
+    nxt = lambda e: a.mov32_r(at[e], e % 2) if e < len(at) else None
     for n, r in enumerate(rows):
-        for k in range(VECS):                   # the first edge; the row before is counted
+        for k in range(VECS):                   # the first edge; the row before is shifted out of vi6..11 in parallel
             if n:
-                a.pkt(ca.enc_vb_alu("vadd16", f"vo{k % 3}", f"vi{k}", f"vo{k % 3}"), ld(e, f"vi{6 + k}"))
+                a.pkt(ca.enc_vb_vshiftw(f"vi{6 + k}", 2, f"vi{k}", logical=True), ld(e, f"vi{6 + k}"))
             else:
                 a.vlddw(e % 2, f"vi{6 + k}", mode="s0", unit=1)
             if k == 2:
                 nxt(e + 1)
         e += 1
-        a.vlddw(e % 2, "vi0", mode="s0", unit=1)
+        if n:
+            a.pkt(ca.enc_vb_alu("vadd16", "vo0", "vi0", "vo0"), ld(e, "vi0"))
+        else:
+            a.vlddw(e % 2, "vi0", mode="s0", unit=1)
         for j in range(1, len(r)):
             for k in range(VECS):
                 x = ca.enc_vb_alu("vxor", f"vi{6 + k}", f"vi{k}", f"vi{6 + k}")
                 more = k < VECS - 1 or j < len(r) - 1
-                a.pkt(x, ld(e + (k == VECS - 1), f"vi{(k + 1) % VECS}")) if more else a.emit(x)
+                ops_p = []
+                if n and j == 1 and k < 5:
+                    dst = f"vo{(k + 1) % 4}"
+                    ops_p.append(ca.enc_va_add16(dst, f"vi{k + 1}", dst, minus=False))
+                ops_p.append(x)
+                if more:
+                    ops_p.append(ld(e + (k == VECS - 1), f"vi{(k + 1) % VECS}"))
+                a.pkt(*ops_p)
                 if k == 2:
                     nxt(e + 1)
             e += 1
-        for k in range(VECS):
-            a.vshiftw(f"vi{6 + k}", 2, f"vi{k}", logical=True)
     for k in range(VECS):
-        a.vadd16(f"vo{k % 3}", f"vi{k}", f"vo{k % 3}")
+        a.vshiftw(f"vi{6 + k}", 2, f"vi{k}", logical=True)
+    for k in range(4):
+        a.vadd16(f"vo{k}", f"vi{k}", f"vo{k}")
+    a.pkt(ca.enc_va_add16("vo0", "vi4", "vo0", minus=False), ca.enc_vb_alu("vadd16", "vo1", "vi5", "vo1"))
+    a.nop(1)
+    a.vadd16("vo2", "vo3", "vi2")
     a.nop(2)
     a.vadd16("vo0", "vo1", "vi0")
-    a.nop(2)
-    a.vadd16("vo2", "vi0", "vi0")
     a.mov32_r(p.sums, 1)
-    a.nop(2)
-    a.vstdw("vi0", 1)
-    a.nop(1)
     a.mov32_r(p.sums, 2)
+    a.vadd16("vi0", "vi2", "vi0")
+    a.vstdw("vi0", 1)
+    # 16 words at p.sums: 8 ld2dw pairs + parallel M0||M1 tree reduction
+    for dst in range(0, 14, 2):
+        a.ld2dw(2, dst, mode="inc", unit=0)
+    a.pkt(ca.enc_add(0, 4, 0, unit=0), ca.enc_add(1, 5, 1, unit=1), ca.enc_ld2dw(2, 14, mode="inc", unit=0))
+    a.pkt(ca.enc_add(2, 6, 2, unit=0), ca.enc_add(3, 7, 3, unit=1))
     a.nop(2)
-    # 16 words, four sums by turns
-    for k in range(4):
-        a.ldw(2, k, post_inc=True)
-    a.nop(1)
-    for k in range(4, 16):
-        a.ldw(2, 4 + k % 4, post_inc=True)
-        if k % 4 == 3:
-            a.nop(1)
-        if k % 4 == 3:
-            a.nop(3)
-            for q in range(4):
-                a.add(q, 4 + q, q)
+    a.pkt(ca.enc_add(8, 12, 8, unit=0), ca.enc_add(9, 13, 9, unit=1))
+    a.pkt(ca.enc_add(10, 14, 10, unit=0), ca.enc_add(11, 15, 11, unit=1))
+    a.nop(3)
+    a.pkt(ca.enc_add(0, 8, 0, unit=0), ca.enc_add(1, 9, 1, unit=1))
+    a.pkt(ca.enc_add(2, 10, 2, unit=0), ca.enc_add(3, 11, 3, unit=1))
     a.nop(4)
-    a.add(0, 1, 0)
-    a.add(2, 3, 2)
+    a.pkt(ca.enc_add(0, 1, 0, unit=0), ca.enc_add(2, 3, 2, unit=1))
     a.nop(4)
     a.add(0, 2, 0)
     a.nop(4)
@@ -574,64 +673,132 @@ def emit_check(a: ca.CevaAsm, label: str, base: list[list[int]], p: Place) -> No
     a.nop(2)
 
 
+def _patch_round_modes(pkts: list[list[list[int]]], r3_mode: str, r5_mode: str) -> list[list[list[int]]]:
+    """Rewrite vector 5's wrap stride mode on (r3)+s1 and (r5)+s1 for ping-pong state_a <-> state_b."""
+    out_pkts = []
+    for e in pkts:
+        ne = []
+        for w in e:
+            txt, _ = ca.decode_one(w, 0, 0)
+            if "(r3)+s1" in txt and "vlddw" in txt:
+                m_v = re.search(r"(v[io]\d+)\[0\]", txt)
+                ne.append(ca.enc_vlddw(3, m_v.group(1), mode=r3_mode, unit=1 if "LS1." in txt else 0))
+            elif "(r5)+s1" in txt and "vstdw" in txt:
+                m_v = re.search(r"(v[io]\d+)\[0\]", txt)
+                ne.append(ca.enc_vstdw(m_v.group(1), 5, mode=r5_mode))
+            else:
+                ne.append(w)
+        out_pkts.append(ne)
+    return out_pkts
+
+
 def emit_pass(a: ca.CevaAsm, label: str, p: Place) -> None:
-    """One pass over all rows: r6 = the decoder's table, a12 = its rows, vc1 = -LESS of its code."""
+    """One pass over all rows: r6 = the decoder's table, a12 = its rows, vc1 = -LESS of its code.
+    2-edge unrolled with s1/s2/s3 ping-pong (first -> state_b <-> state_a) for zero state||state bank conflicts and half the bkrep tails."""
+    _, in_begin, in_body = round_in().plan(HOW["in"])
+    in_edge0 = _patch_round_modes(in_body, r3_mode="s3", r5_mode="s1")      # first->state_b (r3), state_b->state_a (r5)
+    in_halfB = _patch_round_modes(in_body, r3_mode="s1", r5_mode="s2")      # state_b->state_a (r3), state_a->state_b (r5)
+    in_halfA = _patch_round_modes(in_body, r3_mode="s2", r5_mode="s1")      # state_a->state_b (r3), state_b->state_a (r5)
+    _, out_begin, out_body = round_out().plan(HOW["out"])
+    put = lambda e: a.pkt(*e) if e else a.nop(1)
+
+    s1_in = (p.state - (p.state_b + 17 * 64)) & 0xFFFFFFFF
+    s2_in = (p.state_b - (p.state + 17 * 64)) & 0xFFFFFFFF
+    s3_in = (p.state_b - (p.first + 17 * 64)) & 0xFFFFFFFF
+    s1_out = (-(3 * VECS - 1) * 64) & 0xFFFFFFFF
+
     a.label(label)
     a.mov32_r(64, "s0")
-    a.mov32_r(-(3 * VECS - 1) * 64 & 0xFFFFFFFF, "s1")
+    a.mov32_r(s2_in, "s2")
+    a.mov32_r(s3_in, "s3")
     a.vmovi(-1, 0)
     a.ldw(6, A_WORD, post_inc=True)
     a.mov32_r(p.said, 7)
-    a.nop(1)
-    a.emit(ca.enc_vb_vfill(0, "vi0"))
-    a.vmovi(-15, 0)
     a.mov32_d(p.state, A_STATE)
+    a.mov32_d(p.state_b, A_STATE_B)
     a.mov32_d(p.mid, A_MID)
     a.mov32_d(p.vals, A_VALS)
     a.mov32_d(COL // 2, A_DOWN)
-    a.vshiftw("vi0", 0, FREE[ONE])
-    # What the first row begins with; every row leaves it for the next
-    a.mov32_r(p.first, 3)
-    a.mov_a_to_sc(A_STATE, "r5")
-    a.nop(4)
-    a.vlddw(3, "vi0", mode="s0")
-    for k in range(3 * VECS):
-        st = ca.enc_vstdw(f"vi{k % 2}", 5, mode="s0")
-        a.pkt(st, ca.enc_vlddw(3, f"vi{(k + 1) % 2}", mode="s0", unit=1)) if k < 3 * VECS - 1 else a.emit(st)
-
-    a.label(f"{label}_row")                     # A_WORD = its edges - 1
-    a.mov_a_to_a(A_EDGES, A_WORD)
-    a.mov_lci0(A_WORD)
-    a.ldw(6, A_WORD, post_inc=True)
-    a.mov_a_to_sc(A_STATE, "r3")
-    a.mov_a_to_sc(A_VALS, "r2")
-    a.mov_r_r(1, 7)
-    a.mov_a_to_sc(A_STATE, "r5")
-    a.nop(1)
-    a.mov_a_to_sc(A_WORD, "r0")
+    a.mov32_d(p.first, A_FIRST)
+    a.emit(ca.enc_vb_vfill(0, "vi0"))
+    a.vmovi(-15, 0)
     a.nop(2)
-    round_in().emit(a, HOW["in"], f"{label}_in")
+    a.vshiftw("vi0", 0, FREE[ONE])
+
+    a.label(f"{label}_row")                     # A_WORD = its edges - 1 (deg in {6, 7, 10, 14, 15})
+    a.mov32_d(1, 15)
+    a.sub_imm(A_WORD, 2, A_HALF_IN)             # (deg - 3) >> 1 = bkrep count for (B, A) pairs after edge 0
+    a.sub_imm(A_WORD, 1, A_HALF_OUT)            # (deg - 2) >> 1 = bkrep count for out pairs
+    a.add_imm(A_WORD, 1, A_ODD)                 # deg & 1 (0 if even, 1 if odd)
+    a.ldw(6, A_WORD, post_inc=True)             # A_WORD = rd[0]
+    a.mov32_r(s1_in, "s1")
+    a.pkt(ca.enc_shift(A_HALF_IN, -1, A_HALF_IN, logical=True), ca.enc_mov_a_to_sc(A_FIRST, "r3"))
+    a.pkt(ca.enc_shift(A_HALF_OUT, -1, A_HALF_OUT, logical=True), ca.enc_mov_a_to_sc(A_STATE_B, "r5"))
+    a.pkt(ca.enc_and(15, A_ODD), ca.enc_mov_a_to_sc(A_VALS, "r2"))
+    a.mov_r_r(1, 7)
+    a.mov_a_to_sc(A_WORD, "r0")
+    a.nop(3)
+    a.cmp_eq_zero(A_ODD, pr=0)                  # pr0 = 1 if even, 0 if odd
+    a.mov_lci0(A_HALF_IN)
+    a.nop(1)
+
+    for e in in_begin:
+        put(e)
+    for e in in_edge0:
+        put(e)
+    a.bkrep(f"{label}_in")
+    for e in in_halfB:
+        put(e)
+    for e in in_halfA[:-1]:
+        put(e)
+    a.label(f"{label}_in")
+    put(in_halfA[-1])
+    a.nop(2)
+    a.br(f"{label}_in_even", cc="pr0")
+    a.nop(2)
+    a.mov_a_to_sc(A_STATE_B, "r3")
+    a.br(f"{label}_in_done")
+    a.nop(2)
+    a.label(f"{label}_in_even")
+    for e in in_halfB:
+        put(e)
     a.mov_a_to_sc(A_STATE, "r3")
+    a.label(f"{label}_in_done")
+
     a.mov_a_to_sc(A_MID, "r5")
-    a.mov_a_to_sc(A_STATE, "r0")
-    a.mov32_r(p.first + 64, 4)
+    a.mov32_r(s1_out, "s1")
     a.nop(2)
     kernel_mid(a, *HOW["mid"])
-    a.mov_lci0(A_EDGES)
+    a.mov_lci0(A_HALF_OUT)
     a.mov_a_to_sc(A_VALS, "r2")
     a.mov_r_r(1, 7)
     a.mov_a_to_sc(A_MID, "r3")
     a.nop(2)
-    round_out().emit(a, HOW["out"], f"{label}_out")
+    for e in out_begin:
+        put(e)
+    a.bkrep(f"{label}_out")
+    for e in out_body:
+        put(e)
+    for e in out_body[:-1]:
+        put(e)
+    a.label(f"{label}_out")
+    put(out_body[-1])
+    a.nop(2)
+    a.br(f"{label}_out_done", cc="pr0")
+    a.nop(2)
+    for e in out_body:
+        put(e)
+    a.label(f"{label}_out_done")
+
     a.sub_imm(A_ROWS, 1, A_ROWS)
     a.mov_r_r(7, 1)
     a.nop(4)
     a.cmp_eq_zero(A_ROWS, pr=0)
-    a.nop(3)
+    a.nop(2)
     a.br(f"{label}_done", cc="pr0")
-    a.nop(4)
+    a.nop(2)
     a.br(f"{label}_row")
-    a.nop(4)
+    a.nop(2)
     a.label(f"{label}_done")
     a.ret()
     a.nop(2)

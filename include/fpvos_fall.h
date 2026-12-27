@@ -8,6 +8,7 @@
 #define FPVOS_FALL_H
 
 #include "fpvos_burst.h"
+#include "fpvos_ease.h"
 #include "fpvos_wide.h"
 
 #include <stddef.h>
@@ -58,7 +59,7 @@ static inline void fpvos_fall_look(fpvos_fall_half *e, const uint32_t *slot, con
     e->late = fpvos_wide_late(&t, num);
     for (uint32_t s = 0u; s < FPVOS_BURST_HALF; s++) {
         const uint32_t *p = num + FPVOS_BURST_SUMS + 4u * (s + (e->half ? FPVOS_BURST_HALF : 0u));
-        const double x = (int32_t)p[0], y = (int32_t)p[1], size = due > 0.0 ? 64.0 * (x * x + y * y) / (due * due) : 0.0; /* 8 times the size, squared */
+        const double x = (int32_t)p[0], y = (int32_t)p[1], by = 1u << fpvos_eased(num, s + (e->half ? FPVOS_BURST_HALF : 0u)), size = due > 0.0 ? 64.0 * by * by * (x * x + y * y) / (due * due) : 0.0; /* 8 times the size, squared: as it came */
         while (e->size[s] < 15u && (e->size[s] + 0.5) * (e->size[s] + 0.5) < size) e->size[s]++;
         e->angle[s] = (uint8_t)(((uint32_t)fpvos_angle((int32_t)p[0], (int32_t)p[1]) + 0x08000000u) >> 28);
     }

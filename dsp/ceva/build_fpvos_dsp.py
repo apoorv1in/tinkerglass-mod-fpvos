@@ -481,50 +481,88 @@ def times_rows(a: ca.CevaAsm, label: str, by: int | None, n: int = ROW_VECS) -> 
     a.mov_lci0(1)
     a.nop(3)
     a.bkrep(f"{label}_end")
-    for i in range(3):
-        if by is None:
-            a.vlddw(0, f"vi{i}", mode="s0")
-        else:
-            a.pkt(ca.enc_vlddw(0, f"vi{i}", mode="s0", unit=0), ca.enc_vlddw(1, f"vi{3 + i}", mode="s0", unit=1))
-    for i in range(3):
-        a.vmpyxp_conj(f"vi{i}", "vi9" if by is None else f"vi{3 + i}", f"vi{6 + i}")
-    a.nop(2)
-    for i in range(3):
-        if i == 2:
-            a.label(f"{label}_end")
-        a.vstdw(f"vi{6 + i}", 2, mode="s0")
+    if by is None:
+        a.vlddw(0, "vi0", mode="s0")
+        a.pkt(ca.enc_va_vmpyxp_conj("vi0", "vi9", "vi4"), ca.enc_vlddw(0, "vi1", mode="s0", unit=0))
+        a.pkt(ca.enc_va_vmpyxp_conj("vi1", "vi9", "vi5"), ca.enc_vlddw(0, "vi2", mode="s0", unit=0))
+        a.vmpyxp_conj("vi2", "vi9", "vi6")
+        a.nop(1)
+        a.vstdw("vi4", 2, mode="s0")
+        a.vstdw("vi5", 2, mode="s0")
+        a.label(f"{label}_end")
+        a.vstdw("vi6", 2, mode="s0")
+    else:
+        a.pkt(ca.enc_vlddw(0, "vi0", mode="s0", unit=0), ca.enc_vlddw(1, "vi3", mode="s0", unit=1))
+        a.pkt(ca.enc_vlddw(0, "vi1", mode="s0", unit=0), ca.enc_vlddw(1, "vi4", mode="s0", unit=1))
+        a.pkt(ca.enc_va_vmpyxp_conj("vi0", "vi3", "vi6"), )
+        a.pkt(ca.enc_vlddw(0, "vi2", mode="s0", unit=0), ca.enc_vlddw(1, "vi5", mode="s0", unit=1))
+        a.vmpyxp_conj("vi1", "vi4", "vi7")
+        a.vmpyxp_conj("vi2", "vi5", "vi8")
+        a.vstdw("vi6", 2, mode="s0")
+        a.nop(1)
+        a.vstdw("vi7", 2, mode="s0")
+        a.label(f"{label}_end")
+        a.vstdw("vi8", 2, mode="s0")
     a.nop(2)
 
 
 def emit_smooth(a: ca.CevaAsm, label: str, dst: int, src: int = SUM, vecs: int = ROW_VECS) -> None:
-    """dst = the row at src, which has room for 5 words on both sides, over 11 tones, mirrored at the ends."""
+    """dst = the row at src, which has room for 5 words on both sides, over 11 tones, mirrored at the ends.
+    Two pipelined Sched(beside=True) passes (near: weights 0..2, far: weights 3..5), sums in the exact same order."""
     n = vecs * 16
+    weights = ("vi9", "vi10", "vi11")
     for i in range(1, 6):
         for to, of in ((-i, i), (n - 1 + i, n - 1 - i)):
             load(a, src + 4 * of, 2)
             store(a, 2, src + 4 * to)
 
-    def first() -> None:
-        a.vmpyxp_conj("vi0", "vi3", "vi2")
-        a.nop(4)
+    def near(k: ldpc.Sched) -> None:
+        x = k.mul(k.ld(0), weights[0])
+        for j in (1, 2):
+            x = k.alu("vadd16", x, k.mul(k.alu("vadd16", k.ld(2 * j - 1), k.ld(2 * j)), weights[j]))
+        k.st(x, 7)
 
-    def more() -> None:
-        a.vadd16("vi0", "vi1", "vi4")
-        a.vlddw(3, "vi5", mode="s0")
-        a.nop(1)
-        a.vmpyxp_conj("vi4", "vi3", "vi6")
-        a.nop(4)
-        a.vadd16("vi5", "vi6", "vi2")
+    def far(k: ldpc.Sched) -> None:
+        x = k.ld(6)
+        for j in range(3):
+            x = k.alu("vadd16", x, k.mul(k.alu("vadd16", k.ld(2 * j), k.ld(2 * j + 1)), weights[j]))
+        k.st(x, 7)
+
+    for part, (body, at) in enumerate(((near, (0, -1, 1, -2, 2)), (far, (-3, 3, -4, 4, -5, 5)))):
+        for w, v in zip(SMOOTH[3 * part:], weights):
+            a.mov32_d(w, 0)
+            fill(a, 0, v)
+        for r, i in enumerate(at):
+            a.mov32_r(src + 4 * i, r)
+            a.nop(1)
+        a.mov32_r(dst, 6)
+        a.mov32_r(dst, 7)
+        a.mov32_r(64, "s0")
+        a.mov32_d(vecs // 3 - 1, 1)
+        a.nop(7)
+        a.mov_lci0(1)
+        a.nop(3)
+        end_lbl = f"{label}_{part}"
+        a.bkrep(end_lbl)
+        k = ldpc.Sched(words_kernel.free(*weights))
+        k.beside = True
+        k.end = end_lbl
+        for _ in range(3):
+            body(k)
+        best = None
+        for keep in range(2, 7):
+            for seed in range(16):
+                ops_bak = list(k.ops)
+                try:
+                    cnt = k.run(ca.CevaAsm(0), seed, keep)
+                except ldpc.NoRegister:
+                    continue
+                finally:
+                    k.ops = ops_bak
+                if best is None or cnt < best[0]:
+                    best = (cnt, seed, keep)
+        k.run(a, *best[1:])
         a.nop(2)
-
-    for i, w in enumerate(SMOOTH):
-        a.mov32_d(w, 0)
-        fill(a, 0, "vi3")
-        if i:
-            a.mov32_r(dst, 3)
-            rows(a, f"{label}_{i}", [src - 4 * i, src + 4 * i], dst, more, vecs)
-        else:
-            rows(a, f"{label}_{i}", [src], dst, first, vecs)
 
 
 def emit_sums(a: ca.CevaAsm, label: str, src: list[int], body, n: int = ROW_VECS, tmp: int = SUMS) -> None:
@@ -554,17 +592,28 @@ def emit_sums(a: ca.CevaAsm, label: str, src: list[int], body, n: int = ROW_VECS
     a.nop(3)
     a.vstdw("vo0", 3, mode="s0")
     a.vstdw("vo1", 3, mode="s0")
-    a.nop(2)
     a.mov32_r(tmp, 3)
-    a.mov32_d(0, 4)
-    a.mov32_d(0, 5)
-    a.nop(5)
-    for i in range(32):
-        a.ldw(3, 2, post_inc=True)
+    a.nop(2)
+    # Reduce two 16-word vectors into a4 (vo0) and a5 (vo1) via ld2dw + M0||M1 (saves ~275 pkts per call!)
+    for idx_vec, acc_reg in ((0, 4), (1, 5)):
+        # Use a0,a1,a2,a3, a6..a15 so a4 is never clobbered during idx_vec == 1!
+        for dst in (0, 2, 6, 8, 10, 12, 14):
+            a.ld2dw(3, dst, mode="inc", unit=0)        # t=0..6: 14 words
+        a.pkt(ca.enc_add(0, 6, 0, unit=0), ca.enc_add(1, 7, 1, unit=1), ca.enc_ld2dw(3, 6, mode="inc", unit=0))  # t=7: a6 dist=5! ld words 14,15 -> a6,a7
+        a.pkt(ca.enc_add(2, 8, 2, unit=0), ca.enc_add(3, 9, 3, unit=1))                                          # t=8: a8 dist=5!
+        a.nop(2)
+        a.pkt(ca.enc_add(10, 14, 10, unit=0), ca.enc_add(11, 15, 11, unit=1))                                    # t=11: a14 dist=5!
+        a.pkt(ca.enc_add(12, 6, 12, unit=0), ca.enc_add(13, 7, 13, unit=1))                                      # t=12: a6 dist=5!
+        a.nop(3)
+        a.pkt(ca.enc_add(0, 10, 0, unit=0), ca.enc_add(1, 11, 1, unit=1))
+        a.pkt(ca.enc_add(2, 12, 2, unit=0), ca.enc_add(3, 13, 3, unit=1))
         a.nop(4)
-        a.add(4 + i // 16, 2, 4 + i // 16)
+        a.pkt(ca.enc_add(0, 1, 0, unit=0), ca.enc_add(2, 3, 2, unit=1))
         a.nop(4)
-    a.nop(1)
+        a.add(0, 2, acc_reg)
+        if idx_vec == 0:
+            a.nop(1)
+    a.nop(4)
 
 
 def emit_highest(a: ca.CevaAsm, label: str, src: int, n: int, top: int, downs: int, tmp: int = SUMS) -> None:
@@ -2832,10 +2881,9 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     emit_sub_less_mean(a, "less_mean")
     emit_sub_turn(a, "turn", TURNED, 512)
     emit_sub_turn(a, "reply_turn", REPLY_SYM, SYMBOL)
-    kern.emit_sub_bitrev_stage0(a, 1, "sub_stage0_v1")
-    for div2 in (False, True):
-        kern.emit_sub_fft_stage(a, 1, div2, f"sub_stage_v1_{'div2' if div2 else 'nosc'}")
-    kern.emit_sub_twiddle_mul(a)
+    kern.emit_sub_r4_stage0_v1(a, True, "sub_r4_stage0_v1_div2")
+    kern.emit_sub_r4_stage2_v1(a, False, "sub_r4_stage2_v1_div2")
+    kern.emit_sub_stage_tw2d_v1(a)
     kern.emit_sub_r4_stage0_v2(a, True, "sub_r4_stage0_v2_div2")
     kern.emit_sub_r4_stage2_v2(a, False, "sub_r4_stage2_v2_div4")     # /2: see FFT512
     words_kernel.emit_subs(a, WORDS)

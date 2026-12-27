@@ -31,6 +31,9 @@ extern "C" {
 #define AR8030_SLICE_INDEX       0x1fu
 #define AR8030_SLICE_MORE        0x20u  /* others follow */
 #define AR8030_SLICE_LAST        0x40u
+#define AR8030_SLICE_STRIP       0x80u  /* kestrel-air: the "slice" is a strip of the picture's rows, its own H.265 stream */
+#define AR8030_REC_STRIP_OV      8u     /* rows each strip codes past each of its joins */
+#define AR8030_STRIPS_MAX        4u
 /* kestrel-air's own additions (protocol/kestrel_air.h): zero from other air units */
 #define AR8030_REC_PTS           18u    /* u64 LE: capture, us of the air unit's clock */
 #define AR8030_REC_TAG           33u    /* 'K' */
@@ -43,6 +46,17 @@ extern "C" {
 
 typedef void (*ar8030_au_cb)(const uint8_t *annexb, size_t len, int is_keyframe, void *ctx);
 typedef void (*ar8030_damage_cb)(void *ctx);
+
+/* One strip of a picture: an access unit of its own stream. Strips stack top to bottom in index order, and the picture is
+ * whole only with all of them. */
+typedef struct {
+    uint8_t  index;
+    uint8_t  last;    /* the picture's bottom strip */
+    uint8_t  overlap; /* rows at each join that are coded and not shown */
+    uint8_t  key;
+    uint16_t picture; /* the strips of one picture have one number */
+} ar8030_strip;
+typedef void (*ar8030_strip_cb)(const ar8030_strip *strip, const uint8_t *annexb, size_t len, void *ctx);
 
 /* When the air unit captured a picture, and how long after that it gave its last slice to the radio */
 typedef struct {
@@ -59,6 +73,7 @@ typedef struct {
 typedef struct {
     ar8030_au_cb     on_au;
     ar8030_damage_cb on_damage;
+    ar8030_strip_cb  on_strip; /* set after init; without it strips are dropped */
     void            *ctx;
 
     uint64_t records;
@@ -88,6 +103,10 @@ typedef struct {
     uint8_t  skipping;
     uint8_t  slices_n;     /* slices in this picture, 0: not known */
     uint32_t slice_mask;   /* those received intact */
+    uint8_t  in_strips;    /* the picture comes in strips */
+    uint8_t  strip_open;   /* bit per strip: its stream has had a keyframe */
+    uint8_t  strip_got;    /* bit per strip of this picture */
+    uint8_t  strips_n;     /* strips of this picture, 0: the last one has not come */
 } ar8030_video_stream;
 
 int  ar8030_stream_init(ar8030_video_stream *s, ar8030_au_cb on_au,

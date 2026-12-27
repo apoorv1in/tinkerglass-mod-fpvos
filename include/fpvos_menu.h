@@ -37,6 +37,7 @@ typedef enum {
     FPVOS_SET_ALERT_AIR, FPVOS_SET_ALERT_GOGGLES, FPVOS_SET_ALERT_REC, FPVOS_SET_ALERT_KEY, FPVOS_SET_ALERT_PAIR, FPVOS_SET_ALERT_START,
     FPVOS_SET_SOURCE, /* 0: the FPV stream, 1: the screen */
     FPVOS_SET_PICTURE, /* percent */
+    FPVOS_SET_SYNC,    /* 1: the air unit's camera follows the screen (fpvos_lead.h) */
     FPVOS_SET_LICENCE, FPVOS_SET_ZONE, /* fpvos_region.h; the zone is kept by its name */
     FPVOS_SET_AREA, FPVOS_SET_COUNTRY,  /* the zone's: not kept */
     /* camera and encoder: sent once, kept here and sent again to an air unit that reports another value */

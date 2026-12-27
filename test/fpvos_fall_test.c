@@ -57,6 +57,12 @@ int main(void) {
     int many = 0;
     for (const char *c = close; (c = strchr(c, '#')); c++) many++;
     assert(many == 6 && !strstr(close, "#26") && strstr(close, " #27") && !strstr(close, "#32") && strstr(close, "h:90,0,"));
+    /* Where the bridge has shifted the samples up by less, the size is still as it came */
+    fpvos_ease_tell(num, 0u, 24u, 0u);
+    fpvos_ease_tell(num, 1u, 1u, 1u);
+    fpvos_fall_half one = { .mhz = 40 };
+    fpvos_fall_look(&one, slot, comb);
+    assert(one.size[0] == 8u && one.size[1] == 15u && one.size[2] == 8u && fpvos_eased(num, 1u) == 1u && fpvos_eased(num, 13u) == 0u);
     fpvos_fall_done(&f);
     for (int i = 0; i < 100; i++) assert(!half(2u, 5u, 0u));
     /* On a link that loses many: one a second, and not for ever */

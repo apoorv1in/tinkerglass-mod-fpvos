@@ -52,6 +52,8 @@ On the bench:
 fpvos_view join --assets=DIR --live-tx --seconds=20 --bind            # pair
 fpvos_view join --assets=DIR --live-tx --seconds=16                   # link, 5 MHz
 fpvos_view join --assets=DIR --live-tx --seconds=16 --width=auto:20   # as the menu starts it
+python3 test/bench_eval.py --serial SERIAL --tg-dir /path/to/tinkerglass          # auto 5->20->40 MHz + live 1080p frame snap/check
+python3 test/bench_eval.py --attach --serial SERIAL --tg-dir /path/to/tinkerglass # check running goggles UI session + live 1080p frames
 ```
 
 - Start the pairing run, then press the air unit's button. The other way round, wait 8 s after its `pairing: start`: before
@@ -59,7 +61,13 @@ fpvos_view join --assets=DIR --live-tx --seconds=16 --width=auto:20   # as the m
 - Without `--live-tx` nothing is transmitted. The other defaults are what the menu uses, but for the width.
 - `--ant=1` is the default: on the bench antennas 0 and 2 clip the converter. It is what the search for the rhythm from samples listens to; once
   the DSP runs, antennas 0 and 1 are added up. `--no-both` keeps to the one.
-- At 20 and 40 MHz the channel follows the pilots within a burst ("Open items"; flown at 20 and 40 MHz). There is no switch for it.
+- At 20 and 40 MHz the channel follows the pilots within a burst ("Open items"; flown at 20 and 40 MHz). With `--quad` across **10, 20, and 40 MHz**, standalone `fpvos_cp.bin` on Sparrow2's 416 MHz CP Cortex-M7 upgrades combining to per-subcarrier 4-antenna MRC + regularized 4x4 MMSE-IRC with per-antenna pilot tracking (`FPVOS_NO_CP_MRC=1` forces wideband fallback; `FPVOS_NO_IRC=1` disables off-diagonal interference nulling). On 40 MHz, software-pipelined CEVA-XC radix-4 FFTs + fused post-FFT `sub_mrc_side` + 24-symbol `CP_STASH` (`0x731c0000`) run at ~48.5 us/sym on silicon (matching the 48.57 us/sym on-air symbol rate) with zero post-lock ring overruns.
+  - Offline moving-multipath benchmark (`ar8030_burst_fade 4 20 8 -10 100 30 40 0 20`, 4-ant 20 MHz MCS 8, 100 ns delay spread, 20 m/s): wideband `by pilots` loses 32.5 / 47.5 % of half-bursts (2.75 passes), oracle wideband `known` loses 0.0 / 2.5 % (1.29 passes), while per-subcarrier CP-MRC loses **0.0 / 0.0 %** (0.90 passes). Under a +12 dB co-channel interferer (`fpvos_cp_mrc_test` & `build_fpvos_burst.py --cp-mrc`), pure MRC fails all 64..96 words while 4x4 MMSE-IRC recovers **0 failed words** (+17.1 dB SINR gain).
+  - Live DJI Goggles 3 bench (CH 15, P1 air unit, `--live-tx --quad`, 2026-12-26): CP boots at 416 MHz (`ver=1`, zero faults), completes header 4x4 MMSE-IRC + weights in **439–530 us** and scattered-pilot updates in **284 us**, sustaining 0 missed bursts / 0 picture errors / `duty_rej=0` across all widths:
+    - **10 MHz CP-MRC+IRC:** `2,452` halves (`1,218` bursts, `missed=0`, `over=0`, `longest=153 us`), CP `10,219/10,219` jobs (`hdr=439 us`), `468/468` pictures (0 errors).
+    - **20 MHz CP-MRC+IRC:** `2,468` halves (`1,233` bursts, `missed=0`, `over=0`), CP `6,688/6688` jobs (`hdr=530 us`), `571/571` pictures (0 errors).
+    - **40 MHz CP-MRC+IRC:** `5,182` halves (`2,590` bursts, `missed=0`, `again=0`, `0/4,870` bad MCS 8 blocks, `longest=195 us`), **17.35 Mbps** live 1080p60 (`802/802` pictures, 0 dropped, 0 errors), CP `8,424/8,424` jobs (`hdr=2,811`, `pil=5,612`, `irc=181`, `hdr=487 us`, `pil=284 us`).
+  - L1C now also applies factory `amt.bin` per-antenna RX trims and per-antenna Band 4 external FEM LNA bypass (10 dB hysteresis, TX RFC RX-restore patching) for near-field headroom without compression.
 - The modem looks for the air unit itself, and again after a loss, once `pair` names it and unless pairing. An air unit switched
   on later is first found from samples, then the modem takes over. `--no-seek` leaves that to the ARM.
 - `--ul-us=3285`, the default, puts most replies on air at about +3307 us. The real start is ~20 us later than the option says,
@@ -701,6 +709,41 @@ A new instruction in a kernel is right only once the kernel itself ran on the go
     The correction of the phase at MCS 10 (18:55, fixed rate, the same with and without it): passes a half burst with a clean signal 0.2 (0.4 to 0.5) at 20 MHz, 0.3 to 0.4 (0.8 to 1.2) at 40 MHz. With the signal fading both begin to fail within
     the same gain step or the next, at 20 MHz as at 40. At full power with the motors running, which it is for, it has not been tried.
     `--width=5` (bench only) crashed the video output: the table for MCS 10 went 5 KB past its buffer.
+
+    **A signal that gets louder within a burst** (2026-12-27, simulator and host tests only, not on the goggles yet). In 4 of the 9 losses of the flight of 2026-12-25 19:22 the pilots got twice as large
+    from data symbol 5 or 9 on and stayed so; in one it went up, down and up again, which no gain write of ours does. What did it is open. That the bursts were lost was ours, however clean the
+    signal: the C model lost 64 of 64 code words at 20 dB, as flown. Three things went by the burst's beginning. (1) The soft values' scale had room for 1.5 to 3 times the power; above it the borders between the
+    points stayed behind and the points ran over 16 bits. Now such a symbol is scaled down, and one with twice the power counts for an eighth, as it is mostly the one it happened in (`ar8030_burst_symbol()`,
+    `emit_symbol()`). (2) The samples ran over 16 bits before the transform, and (3) the amplifier's curve was one for smaller samples. Now the bridge looks at each symbol's pilots and shifts the next samples up by less;
+    for those it has kept already it moves the curve (`include/fpvos_ease.h`). Words lost of 576 at 24 dB, nine levels, twice as loud from symbol 5 or 9 on, as it was / with (1) / with all three: MCS 8 without
+    a curve 512 / 197 / 0; a weak curve 547 / 219 / 77; a strong one 576 / 576 / 11. At 3 times many are still lost (32 to 259). Without a jump nothing changes: fading at 20 and 40 m/s with a direct path 5 dB above the rest loses the same.
+    With no direct path at 40 m/s, where two thirds are lost anyway, it is a few per cent more (77 / 63 %, 72 / 58 before; 60 bursts).
+    When it happens in a first half at MCS 6 or 8, the log says by how much on each antenna ("a burst got louder"), and samples of all four, before and after, go to `jumps.bin` next to `samples.bin`
+    (`fpvos_peek.h`, at most 200). All four by the same: a gain, here or in the air unit. Not by the same: something on the air.
+    With the combining tone by tone only the symbol it happens in counts for an eighth (`ar8030_burst_symbol_eq()`, 2026-12-27): one as loud as the one before is taken as it is. Its weights do not follow the size, so all behind
+    a jump counted for little, most of all at 40 MHz, where all 24 symbols are kept before the bridge sees their pilots. C model, MCS 8 at 16 dB, seven places, four sizes, recorded and made-up channels, 20 and 40 MHz: 166 -> 16 of
+    4,032 half bursts lost. With one weight an antenna the same rule is a little worse (its samples may run over until they are eased): left as it was.
+
+    **Combining tone by tone against one weight an antenna** (2026-12-27, C model, nothing live). Bursts made anew through the channels to the four antennas as recorded on 2026-12-25 (18 at 20 MHz, only 4 at 40, the bench
+    unit at 25 mW), dB: the strongest antenna's signal over noise; "full": the amplifier's curve as measured at full power and a phase line of 8 degrees at 95 kHz. MCS 8, passes a half burst, none lost:
+
+    | | 20 MHz low, 15 / 20 dB | 20 MHz full, 15 / 20 / 26 | 40 MHz low, 15 / 20 | 40 MHz full, 15 / 20 / 26 |
+    |---|---|---|---|---|
+    | one weight, squashing taken back | 9.4 / 0.1 | 16.9 / 8.6 / 4.7 | 20.7 / 14.4 | 27.7 / 16.1 / 6.6 |
+    | tone by tone, as it came | 15.9 / 15.5 | 17.3 / 16.0 / 15.8 | 16.5 / 14.2 | 18.9 / 16.2 / 14.8 |
+    | tone by tone, band's edge mended | 8.8 / 0.7 | 16.5 / 14.3 / 10.1 | 16.0 / 0.3 | 17.3 / 13.5 / 4.9 |
+    | the same, and the squashing taken back | 8.8 / 0.7 | 15.7 / 5.4 / 2.5 | 16.0 / 0.3 | 16.4 / 4.6 / 0.6 |
+
+    The band's edge: the last 15 tones had the last anchor's weight, up to 20 degrees off, a wrong bit in nearly every pair of code words and so a pass each (`fpvos_cp_weights_end()`). At MCS 10 it took
+    13 to 15 passes with a clean signal all the same, until 2026-12-27: (1) the average over three anchors took the inner neighbour twice at the band's ends, 11 degrees off there (`fpvos_cp_smooth3_end()`: a line through the last three
+    instead); (2) behind the last anchor the weights went on along a line, 7 % too large at the end (now along the circle). Now 0.0 as with one weight. MCS 8 gains too (the table is from before): 20 MHz, squashed, 26 dB: 5.8 -> 2.0, one weight 3.3;
+    21 dB: 9.5 -> 6.1, one weight 5.3; 40 MHz: 1.5 -> 0.6 and 6.4 -> 5.3, one weight 3.5 and 15.6. With something else on the air, from one direction and at 20 dB: one weight loses 55 % and more from -5 dB against the signal on, tone by tone none up to +6 dB.
+    The last row is not on the DSP: what was sent is made again out of the combined tones, its size put right, and the difference added; two more transforms a symbol.
+
+    With it: the log may grow to 4 MB (256 KB before: the first 68 s of that flight were gone). `BURST_PASS_US` is 13 (20). That brings hardly more passes, as the bridge reckons the time left anew for each job, but the
+    first half gets its share: at 3 passes a pair at MCS 10 and 20 MHz the first half is read and the second is not, before neither was. **MCS 10 at 20 MHz** in that flight took 38 to 59 passes a half burst
+    of some 60 there is time for, and lost one burst of nine. The modem's average began at 0, so it noticed too late; now it is a true mean from the start, and MCS 10 is left at the fourth half burst
+    when they take more than 1.5 passes a pair (`FPVOS_FALL_LIMIT6_20`). That ends a trial sooner, it does not make MCS 10 hold there: the signal was some 2 dB short.
 
     **The probe** (`FPVOS_JOIN_PROBE`) did not begin on 4e137c9 (the link stayed at MCS 0), likely since the AP makes the requests (c28af87). 293b44b has the host ask by itself again; not tried since.
     On the ground none of 6,045 failed. No overrun. The rate still changed 44 times in 50 s.

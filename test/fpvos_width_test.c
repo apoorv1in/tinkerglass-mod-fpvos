@@ -105,7 +105,7 @@ static void run(link *l, double seconds) {
         l->s.mcs = l->r.received >= 0 ? k_fpvos_rate[l->r.received].mcs : -99;
         /* the modem, some 10 ms after it got too weak: it has asked for the next lower rate before this look */
         if (l->fell) (void)fpvos_rate_fell(&l->r, l->fell, l->now), l->fell = 0;
-        if (l->watch > 0 && l->is == l->watch && (lost > 0.5 || took > (ten ? (l->s.mhz == 40 ? 1.0 : 1.75) : 3.0))) l->fell = l->watch, l->falls++, ask_rate(l, l->watch - 1), l->watch = -1;
+        if (l->watch > 0 && l->is == l->watch && (lost > 0.5 || took > (ten ? (l->s.mhz == 40 ? 1.0 : 1.5) : 3.0))) l->fell = l->watch, l->falls++, ask_rate(l, l->watch - 1), l->watch = -1;
         /* join_width() */
         if (fpvos_width_step(&l->w, l->now, &l->s)) {
             const int first = fpvos_rate_index(l->w.mcs), most = l->r.max;

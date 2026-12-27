@@ -26,6 +26,38 @@
 #define FPVOS_PEEK_FILE_TLM 7936
 typedef char fpvos_peek_fits[64 + 4 * (FPVOS_PEEK_AT + FPVOS_PEEK_INFO + FPVOS_PEEK_SAMPLES) <= FPVOS_PEEK_FILE_TLM ? 1 : -1];
 
+/* Another kind, whenever a signal gets louder within a first half at MCS 6 or 8 (fpvos_ease.h), with four antennas: each antenna's samples as they came, some
+ * of data symbol 0 and some of data symbol 11. Did all of them get louder, or one, and by the same? It goes with the first half's slot, behind its bits */
+#define FPVOS_JUMP_MAGIC   0x504d554au /* 'JUMP', XOR the slot's number */
+#define FPVOS_JUMP_EASED   1    /* FPVOS_BURST_EASED's first word */
+#define FPVOS_JUMP_TIMES   2    /* the samples' shift up, at the burst's beginning */
+#define FPVOS_JUMP_STEP    3
+#define FPVOS_JUMP_WEIGHTS 40   /* as above */
+#define FPVOS_JUMP_POWERS  48
+#define FPVOS_JUMP_EACH    56   /* samples: [2: before, after][4: antenna][56] from FPVOS_PEEK_INFO on */
+#define FPVOS_JUMP_APART   12   /* between two bursts with some, at least */
+typedef char fpvos_jump_fits[2 * 4 * FPVOS_JUMP_EACH == FPVOS_PEEK_SAMPLES &&
+                             64 + FPVOS_BURST_BITS + 16 * 7 * 64 + 4 * (FPVOS_PEEK_INFO + FPVOS_PEEK_SAMPLES) <= FPVOS_BURST_SLOT_TLM ? 1 : -1];
+/* Where in the payload, words; 0: no room */
+static inline uint32_t fpvos_jump_at(uint32_t rate) { return rate == 1u || rate == 2u ? (FPVOS_BURST_BITS + 16u * FPVOS_BURST_VECS(rate) * 64u) / 4u : 0u; }
+static inline void fpvos_jump_put(volatile uint32_t *payload, uint32_t rate, uint32_t seq, const uint32_t raw[FPVOS_PEEK_SAMPLES], uint32_t eased,
+                                  const int32_t w[][2], const int32_t *powers, uint32_t times, int32_t step) {
+    volatile uint32_t *to = payload + fpvos_jump_at(rate);
+    to[FPVOS_JUMP_EASED] = eased;
+    to[FPVOS_JUMP_TIMES] = times;
+    to[FPVOS_JUMP_STEP] = (uint32_t)step;
+    for (uint32_t i = 4u; i < FPVOS_PEEK_INFO; i++) to[i] = 0u;
+    for (uint32_t i = 0u; i < 8u; i++) to[FPVOS_JUMP_WEIGHTS + i] = (uint32_t)w[i / 2u][i % 2u];
+    for (uint32_t i = 0u; i < 4u; i++) to[FPVOS_JUMP_POWERS + i] = (uint32_t)powers[i];
+    for (uint32_t i = 0u; i < FPVOS_PEEK_SAMPLES; i++) to[FPVOS_PEEK_INFO + i] = raw[i];
+    to[0] = FPVOS_JUMP_MAGIC ^ seq;
+}
+/* A slot's (with its head), or 0 */
+static inline const uint32_t *fpvos_jump_there(const uint32_t *slot) {
+    const uint32_t at = slot[7] == FPVOS_BURST_BYTES ? fpvos_jump_at(slot[16 + FPVOS_BURST_RATE]) : 0u;
+    return at && slot[16u + at] == (FPVOS_JUMP_MAGIC ^ slot[0]) ? slot + 16u + at : 0;
+}
+
 /* Which piece the n-th one is: symbols 15 to 26 in turn, and all parts of them */
 static inline uint32_t fpvos_peek_where(uint32_t n) { return (15u + n % 12u) | (n / 12u % 4u * 512u) << 16; }
 

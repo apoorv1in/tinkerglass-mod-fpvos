@@ -55,12 +55,13 @@ static const setting_t SETTINGS[] = {
     { FPVOS_SET_ALERT_START, "Startup Tone", "alert_start", 0, 0, 0 },
     { FPVOS_SET_SOURCE, "Source", "dvr_source", 0, 0, 0 },
     { FPVOS_SET_PICTURE, "Picture Size", "picture_size", 0, 0, 0 },
+    { FPVOS_SET_SYNC, "Refresh Sync", "refresh_sync", 0, 0, 0 },
     { FPVOS_SET_LICENCE, "Amateur Licence", "amateur_licence", 0, 0, 0 },
     { FPVOS_SET_ZONE, "Timezone", "time_zone", 0, 0, 0 },
     { FPVOS_SET_AREA, "Area", "", 0, 0, 0 },
     { FPVOS_SET_COUNTRY, "Country", "", 0, 0, 0 },
     { FPVOS_SET_MAX_KBPS, "Max Bitrate", "max_kbps", 0x40u, 4, 0 },
-    { FPVOS_SET_STRIPS, "Strips", "strips", 0x44u, 1, 0 },
+    { FPVOS_SET_STRIPS, "Strips", "strips", AR8030_CMD_STRIPS, 1, 0 },
     { FPVOS_SET_MAX_EXP, "Max Exposure", "max_exp", 0x43u, 4, 0 },
     { FPVOS_SET_ANTIFLICKER, "Anti-Flicker", "antiflicker", 0x45u, 1, 0 },
     { FPVOS_SET_ROTATE, "Rotate", "rotate", 0x06u, 4, AR8030_CAM_ROTATE },
@@ -242,10 +243,11 @@ static int32_t value_now(const fpvos_menu *m, const fpvos_menu_world *w, int id)
     case FPVOS_SET_ALERT_AIR: case FPVOS_SET_ALERT_REC: return w->no_buzzer ? m->want[id] & 2 : m->want[id];
     case FPVOS_SET_WIDTH: return m->want[id] != FPVOS_MENU_UNSET ? m->want[id] : m->width_default;
     case FPVOS_SET_SOURCE: return m->want[id] != FPVOS_MENU_UNSET ? m->want[id] : m->source_default;
-    case FPVOS_SET_PICTURE: case FPVOS_SET_LICENCE: return m->want[id];
+    case FPVOS_SET_PICTURE: case FPVOS_SET_LICENCE: case FPVOS_SET_SYNC: return m->want[id];
     case FPVOS_SET_ZONE: return zone_of(m);
     case FPVOS_SET_AREA: return zone_of(m) < 0 ? -1 : fpvos_zones[zone_of(m)].area;
     case FPVOS_SET_COUNTRY: return zone_of(m) < 0 ? -1 : fpvos_zones[zone_of(m)].country;
+    case FPVOS_SET_STRIPS: return m->want[id] != FPVOS_MENU_UNSET ? m->want[id] : 1; /* off until chosen */
     case FPVOS_SET_ROTATE: return rep ? a->angle != 0 : FPVOS_MENU_UNSET;
     case FPVOS_SET_SCENE: return rep ? a->scene : FPVOS_MENU_UNSET;
     case FPVOS_SET_EV: return rep ? a->ev_x10 : FPVOS_MENU_UNSET;
@@ -299,6 +301,7 @@ void fpvos_menu_list(const fpvos_menu *m, const fpvos_menu_world *w, int id, fpv
         }
         break;
     case FPVOS_SET_SOURCE: add(c, 0, "FPV"); add(c, 1, "SCREEN"); break;
+    case FPVOS_SET_SYNC: add(c, 0, "OFF"); add(c, 1, "LEAD"); break;
     case FPVOS_SET_LICENCE: add(c, 0, "NO"); add(c, 1, "YES"); break;
     case FPVOS_SET_AREA:
         add(c, -1, "NOT SET");
@@ -659,8 +662,10 @@ static void other_rows(const fpvos_menu *m, const fpvos_menu_world *w, int tab, 
         control(m, w, out, n, FPVOS_SET_HUD_UP, NULL);
         control(m, w, out, n, FPVOS_SET_HUD_INSET, NULL);
         control(m, w, out, n, FPVOS_SET_NO_SIGNAL, NULL);
-        LATER("#ADVANCED",
-              "Calibrate Screen", "Screen Mode", "Refresh Sync", "Sync Margin", "Frame Mode");
+        LATER("#ADVANCED", "Calibrate Screen", "Screen Mode");
+        control(m, w, out, n, FPVOS_SET_SYNC, !w->linked ? R_NO_LINK : !w->air->have_info ? R_NO_REPORT :
+                w->air->camlock[0] ? NULL : R_NOT_HERE);
+        LATER("Sync Margin", "Frame Mode");
         break;
     case FPVOS_TAB_DVR:
         control(m, w, out, n, FPVOS_SET_SOURCE, w->recording ? "Stop recording first." : NULL);
@@ -756,6 +761,7 @@ static const char *help_of(const char *name) {
         { "HUD Height", "Moves the HUD's panels up the screen." },
         { "HUD Inset", "Brings the HUD's panels in from the edges, for optics that cut them off." },
         { "Source", "What REC captures: the FPV stream, or the screen." },
+        { "Refresh Sync", "LEAD: the camera takes its pictures in time with this screen, so each waits less to be shown." },
         { "Picture Size", "Shrink the whole picture if your optics clip the edges." },
         { "Record", "Starts or stops a recording; the record button does the same." },
         { "Folder", "Where the video as received is written. DJI's recorder has its own place." },
@@ -1107,6 +1113,7 @@ void fpvos_menu_init(fpvos_menu *m) {
     for (int id = FPVOS_SET_VOLTS; id <= FPVOS_SET_DEBUG; id++) m->want[id] = 0;
     m->want[FPVOS_SET_HUD_SCALE] = 10;
     m->want[FPVOS_SET_PICTURE] = 100;
+    m->want[FPVOS_SET_SYNC] = 1;
     m->want[FPVOS_SET_LICENCE] = 0;
     m->want[FPVOS_SET_ALERT_LINK] = 1;
     m->side = 1;

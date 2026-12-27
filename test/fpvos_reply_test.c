@@ -375,6 +375,20 @@ static void test_rate(void) {
         assert(l.falls == is + down && l.failed[stat] == bad + 5u);
         assert(l.rate.target == (down ? fpvos_rate_lower(&l.rate, at) : at)); /* (a wide link does without MCS 5) */
     }
+    /* MCS 10 at 20 MHz as the flight of 2026-12-25 19:22 had it, passes a half burst: it was left after the burst that ran out of time. Now that is seen
+     * at the fourth. One that goes by with less stays, also if it begins with a few more. */
+    static const uint8_t k_flown[] = { 38, 38, 50, 42, 28, 33, 37, 29 }, k_holds[] = { 40, 36, 24, 20, 28, 30, 22, 26 };
+    const uint32_t ten = (uint32_t)k_fpvos_rate[top].stat + 1u;
+    for (int good = 0; good < 2; good++) {
+        uint32_t left = 0u;
+        fpvos_rate_go(&l.rate, top, now);
+        l.watched = 0u;
+        const uint32_t is = l.falls;
+        for (uint32_t i = 0u; i < 40u && l.falls == is; i++, left++) fpvos_loop_half(&l, ten, 24u, (good ? k_holds : k_flown)[i % 8u], 0u);
+        printf("rate: MCS 10 at 20 MHz, %s: %s after %u half bursts\n", good ? "with something in reserve" : "as flown", l.falls == is ? "still there" : "left", left);
+        assert(good ? l.falls == is && left == 40u : l.falls == is + 1u && left == 4u);
+    }
+    fpvos_rate_go(&l.rate, fpvos_rate_index(8), now);
     fpvos_rate_go(&l.rate, top, now);
     LOOK();
     assert(l.rate.target == top);

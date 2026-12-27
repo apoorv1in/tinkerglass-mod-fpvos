@@ -1393,6 +1393,31 @@ def enc_vb_vaddint(va: int | str, parallel: bool = False) -> list[int]:
     return [0xFFF3 if parallel else 0xBFF3, 0x5800 | (a << 5)]
 
 
+def enc_vm_vxor(voa: int | str, vob: int | str, vd: int | str, parallel: bool = False) -> list[int]:
+    """
+    `VM.vxor{8op} voA[0], voB[0], dst[0]` (`0xB699`/`0xF699`, `0x601C|(B<<7)|A`, optional `0x3800|D`).
+    16-wide 32-bit bitwise XOR on the third vector unit `VM` (runs in parallel with `VA` + `VB` + `LS`).
+    Sources must be `vo0..vo3` (12..15); destination may be any `vi0..vi11` or `vo0..vo3`.
+    When `vd == vi0` (0), emits the compact 2-word form with zero `0x38xx` tail.
+    """
+    a, b, d = resolve_vreg(voa), resolve_vreg(vob), resolve_vreg(vd)
+    if not (12 <= a <= 15 and 12 <= b <= 15):
+        raise ValueError(f"VM.vxor sources must be vo0..vo3, got ({voa}, {vob})")
+    w1 = 0x601C | ((b - 12) << 7) | (a - 12)
+    if d == 0:
+        return [0xF699 if parallel else 0xB699, w1]
+    return [0xF699, w1, 0x3800 | d]
+
+
+def enc_va_vabs16(va: int | str, vd: int | str, parallel: bool = False) -> list[int]:
+    """
+    `VA.vabs16{8op} vA[0], vD[0]` (`0xAFA9`/`0xEFA9`, `0x60E0|(A<<8)|D`).
+    16-wide packed int16 absolute value on `VA` (2 words, zero extension tail, any `vi0..vo3`).
+    """
+    a, d = resolve_vreg(va), resolve_vreg(vd)
+    return [0xEFA9 if parallel else 0xAFA9, 0x60E0 | (a << 8) | d]
+
+
 def enc_vliw_hdr(pc: int, n32: int, n16: int) -> int:
     """
     Encode a CEVA-XC4500 `0x3Dxx` multi-issue VLIW bundle header.
@@ -1450,16 +1475,8 @@ def bundle_vliw(ops: list[list[int]], pc: int) -> list[int]:
     if len(prefixes) > 1:
         raise ValueError("At most one 32-bit F8xx prefix (vswasw/vtransdw) allowed per VLIW packet")
 
-    # Allow VB.vaddsub16 (38E0..38EF) and VA.vmpyxp (38E0) to share a single 38Ex tail!
-    shared_38e = False
-    if len(tails) == 2 and all((t & 0xFFF0) == 0x38E0 for t in tails):
-        has_vas = any((m[0] & 0xBFFF) == 0xBFF2 and (m[1] & 0xF000) == 0xD000 for m in mains)
-        has_vm = any((m[0] & 0xBFF8) == 0x96A8 for m in mains)
-        if has_vas and has_vm and 0x38E0 in tails:
-            merged = tails[0] if tails[0] != 0x38E0 else tails[1]
-            tails = [merged]
-            shared_38e = True
-
+    # Hardware-verified on Goggles 3 silicon (2026-12-26): VB.vaddsub16 (38Ex) and
+    # VA.vmpyxp (38E0) cannot share a 38Ex extension tail (even when vd_dif == vi0 / 38E0).
     if len(tails) > 1 and not all((t & 0xF800) != 0x3800 for t in tails):
         raise ValueError(
             "Multiple 38xx/3Exx extension tails in one VLIW packet require dedicated F6xx packing; "
@@ -1472,12 +1489,12 @@ def bundle_vliw(ops: list[list[int]], pc: int) -> list[int]:
         is_38 = (tail & 0xFC00) == 0x3800
         for idx_m, m in enumerate(mains):
             op0 = m[0] & 0xBFFF
-            # SC.adds (0xB390..0xB393) consumes a shared 38xx tail as high immediate bits,
-            # corrupting both the SC immediate and the sibling VA/VB instruction!
-            # (3Exx tails used by LS0.vstdw low-2-bit reg ext do NOT collide with SC.adds.)
-            if (op0 & 0xFFFC) == 0xB390 and is_38:
+            # SC.adds (0xB390..0xB393) and SC.mov aN,rM (0xB3D8) consume a shared 38xx tail,
+            # corrupting the SC op and/or sibling VA/VB instruction (Goggles 3 silicon 2026-12-26).
+            # (3Exx tails used by LS0.vstdw low-2-bit reg ext do NOT collide with SC.)
+            if ((op0 & 0xFFFC) == 0xB390 or op0 == 0xB3D8) and is_38:
                 raise ValueError(
-                    f"VLIW conflict: SC.adds cannot share 0x{tail:04x} extension tail"
+                    f"VLIW conflict: SC (0x{op0:04x}) cannot share 0x{tail:04x} extension tail"
                 )
             # A VB operand vi8 and up has its bit 3 in the tail (0x3808). Beside LS1.vlddw the load takes the tail and VB reads
             # vi0..vi3 instead (Goggles 3, 2026-12-23: vadd16 vo3,vi9 || LS1.vlddw added vi1).
@@ -1485,16 +1502,24 @@ def bundle_vliw(ops: list[list[int]], pc: int) -> list[int]:
                 (x[0] & 0xBFFF) in (0xBFE4, 0xBFE5, 0xBFE6) for x in mains
             ):
                 raise ValueError("VLIW conflict: VB with vb >= 8 cannot share its 0x3808 tail with LS1.vlddw (reads vb - 8)")
+            # VM.vxor with dst >= 8 (0x3808..0x380F, bit 3 set) corrupts sibling VB ALU / vminw / vmaxw vb[3]!
+            if op0 in (0xBFE4, 0xBFE5, 0xBFE6, 0xBFD1, 0xBFD3) and is_38 and (tail & 0x0008) and any(
+                (x[0] & 0xBFFF) == 0xB699 for x in mains
+            ):
+                raise ValueError(
+                    f"VLIW conflict: VM.vxor tail 0x{tail:04x} (dst>=8) corrupts sibling VB ALU/minmax operand bit 3"
+                )
             # LS1.vlddw (0xA76x / 0xA7Fx) reads 38xx bits [7:5] as g-reg + lane offset
             if ((op0 & 0xFFF8) == 0xA760 or (op0 & 0xFFF8) == 0xA7F0) and is_38 and (tail & 0x00E0):
                 raise ValueError(
                     f"VLIW conflict: LS1.vlddw cannot share 0x{tail:04x} tail (corrupts ptr/lane)"
                 )
-            # LS0.vlddw (0x876x / 0x87Fx) reads 38xx low 4 bits as lane offset and must follow single VA/VB
+            # LS0.vlddw (0x876x / 0x87Fx) reads 38xx low 4 bits as lane offset and must follow single VA/VB.
+            # Hardware-verified on Goggles 3 silicon (2026-12-26): VB.vaddsub16 (38Ex) cannot share 38E0 with LS0.vlddw.
             if ((op0 & 0xFFF8) == 0x8760 or (op0 & 0xFFF8) == 0x87F0) and is_38:
-                if shared_38e:
+                if any((x[0] & 0xBFFF) == 0xBFF2 and (x[1] & 0xF000) == 0xD000 for x in mains):
                     raise ValueError(
-                        "VLIW conflict: LS0.vlddw degrades VB.vaddsub16 || VA.vmpyxp to {1op} when sharing 38Ex"
+                        "VLIW conflict: VB.vaddsub16 cannot share 0x38Ex tail with LS0.vlddw"
                     )
                 if (tail & 0x000F) != 0:
                     raise ValueError(
@@ -1525,11 +1550,19 @@ def bundle_vliw(ops: list[list[int]], pc: int) -> list[int]:
                 raise ValueError(
                     "VLIW conflict: SC.adds cannot share an F8xx prefix with VB.vswasw/vtransdw/mov32"
                 )
+            # SC.mov #imm32 (0xB3B4/0xB3B5) F8xx prefix is consumed by sibling VB ALU/minmax,
+            # corrupting VB operand registers and truncating the 32-bit immediate (TRACE32-verified).
+            if any((x[0] & 0xBFFE) == 0xB3B4 for x in mains) and op0 in (0xBFE4, 0xBFE5, 0xBFE6, 0xBFD1, 0xBFD3):
+                raise ValueError(
+                    "VLIW conflict: SC.mov #imm32 F8xx prefix corrupts sibling VB ALU/minmax"
+                )
             # Check vswasw F8xx vs LS0.vstdw/LS0.vlddw/LS1.vlddw
+            # Hardware-verified on Goggles 3 silicon (2026-12-26): LS0.vstdw cannot share an F8xx prefix
+            # with VB.vtransdw or VB.vswasw even when pfx[0]&0xB==0.
             if any((x[0] & 0xBFFF) == 0xBFF3 and (x[1] & 0xFE00) == 0x5200 for x in mains):
-                if (op0 & 0xFFFE) == 0x87C0 and (pfx[0] & 0x000B) != 0:
+                if (op0 & 0xFFFE) == 0x87C0:
                     raise ValueError(
-                        "VLIW conflict: VB.vswasw with vd0>=4 or (vd1&2)!=0 corrupts LS0.vstdw vreg/r->g"
+                        "VLIW conflict: LS0.vstdw cannot share F8xx prefix with VB.vswasw"
                     )
                 if (op0 & 0xFFF8) == 0x8760:
                     raise ValueError("VLIW conflict: VB.vswasw cannot share F8xx prefix with LS0.vlddw")
@@ -1537,11 +1570,11 @@ def bundle_vliw(ops: list[list[int]], pc: int) -> list[int]:
                     raise ValueError(
                         "VLIW conflict: VB.vswasw with vd0>=4 shifts LS1.vlddw destination lane offset"
                     )
-            # Check vtransdw F8xx vs LS0.vstdw/LS1.vlddw (shares pfx[0]&0xB / &3)
+            # Check vtransdw F8xx vs LS0.vstdw/LS1.vlddw
             if any((x[0] & 0xBFFF) == 0xBFED for x in mains):
-                if (op0 & 0xFFFE) == 0x87C0 and (pfx[0] & 0x000B) != 0:
+                if (op0 & 0xFFFE) == 0x87C0:
                     raise ValueError(
-                        "VLIW conflict: VB.vtransdw F8xx bits 3,1,0 corrupt LS0.vstdw vreg/r->g"
+                        "VLIW conflict: LS0.vstdw cannot share F8xx prefix with VB.vtransdw"
                     )
                 if (op0 & 0xFFF8) == 0xA760 and (pfx[0] & 0x0003) != 0:
                     raise ValueError(
@@ -1561,6 +1594,9 @@ def bundle_vliw(ops: list[list[int]], pc: int) -> list[int]:
 
     # Pure 32-bit or 32-bit + single 16-bit tail (no 0x3Dxx header required)
     if len(tails) <= 1 and (not tails or (tails[0] & 0xF800) == 0x3800):
+        # VM.vxor (0xB699) without a 0x38xx tail must have bit 14 set (0xF699), so it cannot be the last 32-bit slot!
+        if len(mains) >= 2 and not tails and (mains[-1][0] & 0xBFFF) == 0xB699:
+            raise ValueError("VLIW order: place VM.vxor (dst=vi0) before another slot (e.g. LS0/LS1), never last")
         out: list[int] = []
         if prefixes:
             out.extend(prefixes[0])
@@ -2163,6 +2199,11 @@ def decode_one(words: list[int], i: int, pc: int) -> tuple[str, int]:
                 hi10 -= 0x400
             imm = ((hi10 << 2) | ((v >> 1) & 3)) * 16
             return f"   {unit}.vlddw{{8dw}} (r{ptr})+{imm:#x}, {format_vreg(vk)}", 3
+        if v == 0xF699 and (w1 & 0xFE7C) == 0x601C and (w2 & 0xFFF0) == 0x3800:
+            voa = 12 + (w1 & 3)
+            vob = 12 + ((w1 >> 7) & 3)
+            vd = w2 & 0xF
+            return f"   VM.vxor{{8op}} {format_vreg(voa)}, {format_vreg(vob)}, {format_vreg(vd)}", 3
         if (v & 0xFFF8) == 0xD6A8 and w2 == 0x38E0 and (w1 & 0x00E0) == 0x0000:
             va = ((v & 7) << 1) | ((w1 >> 15) & 1)
             vb = (w1 >> 8) & 0xF
@@ -2262,6 +2303,14 @@ def decode_one(words: list[int], i: int, pc: int) -> tuple[str, int]:
         par = "|| " if (v & 0x4000) else "   "
         v_np = v & 0xBFFF
 
+        if v_np == 0xB699 and (w1 & 0xFE7C) == 0x601C:
+            voa = 12 + (w1 & 3)
+            vob = 12 + ((w1 >> 7) & 3)
+            return f"{par}VM.vxor{{8op}} {format_vreg(voa)}, {format_vreg(vob)}, vi0[0]", 2
+        if v_np == 0xAFA9 and (w1 & 0xF0E0) == 0x60E0:
+            va = (w1 >> 8) & 0xF
+            vd = w1 & 0xF
+            return f"{par}VA.vabs16{{8op}} {format_vreg(va)}, {format_vreg(vd)}", 2
         if v_np == 0x8DE2:
             return f"{par}S.mov  #{w1:#06x}, modg", 2
         if v_np == 0xB3E0 and (v_np, w1) in SC_LBF_REV:

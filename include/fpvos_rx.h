@@ -61,6 +61,7 @@ typedef struct {
     ar8030_au_cb       on_au;           /* optional H.265 Annex-B Access Unit callback */
     FILE              *video_save;      /* optional: the video bytes as they leave the link layer (bench) */
     ar8030_damage_cb   on_damage;       /* optional H.265 stream damage callback */
+    ar8030_strip_cb    on_strip;        /* optional: a strip of a picture that comes in strips */
     fpvos_rx_burst_cb  on_burst;        /* optional decoded burst telemetry callback */
     fpvos_rx_beacon_cb on_beacon;       /* optional: the base rate's idle beacons */
     fpvos_rx_mac_cb    on_mac;          /* optional decoded 0x58 MAC packet callback */

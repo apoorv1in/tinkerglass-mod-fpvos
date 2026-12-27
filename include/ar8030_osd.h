@@ -32,6 +32,8 @@ extern "C" {
 
 /* Ground -> air FE A5 command IDs */
 #define AR8030_CMD_VIDEO_MODE 0x08u /* payload: channel (0: live view), u16 LE width, height, u8 pictures a second. It is kept there */
+#define AR8030_CMD_STRIPS     0x44u /* u8: strips a picture is encoded in, 1: whole pictures */
+#define AR8030_CMD_CAM_LOCK   0x46u /* u8 on, u32 frame (us x 256), u32 capture time on the grid (us), its own clock */
 #define AR8030_CMD_CONFIG    0x10u /* payload: AR8030_CONFIG_LEN bytes, ar8030_build_config() */
 #define AR8030_CMD_KEYFRAME  0x20u
 #define AR8030_CMD_MOVE      0x21u /* payload: 0, 0, u32 LE kHz. It is not kept over a restart */
@@ -100,6 +102,8 @@ typedef struct {
     uint8_t  have_info;
     uint8_t  flags;      /* AR8030_AIR_* */
     uint8_t  strips;     /* the most strips a picture it sends, 0: not said */
+    uint8_t  strips_now; /* and how many it sends now */
+    char     camlock[12]; /* the fastest fps its camera can be held at to our timing (command 0x46), empty: not said */
     uint16_t camera;     /* AR8030_CAM_*: the settings it applies */
     uint16_t board;      /* 472: Lite+, 482: Lite, 0: not said */
     char     model[32], os[24], version[24], radio_fw[16], sensor[24], radio[24], kernel[32];

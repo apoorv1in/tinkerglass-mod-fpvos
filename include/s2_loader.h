@@ -28,6 +28,8 @@ typedef struct {
     size_t         ap_len;
     const uint8_t *l1c;               /* L1C M7 firmware @ 0x71000000 */
     size_t         l1c_len;
+    const uint8_t *cp;                /* Optional CP M7 MRC/IRC coprocessor @ 0x70000000 */
+    size_t         cp_len;
 } s2_load_plan;
 
 typedef struct {

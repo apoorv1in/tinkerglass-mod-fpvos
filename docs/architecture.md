@@ -10,16 +10,18 @@ What works today, how to run it and what is open: [status.md](status.md).
 
 ```text
 Sparrow2 radio (volatile RAM, stock O4 restored on exit)
-  L1C (M7)            l1c_fpvos.c: runs the RF, timed TX, fills the IQ dump ring
-                      (ant 0/1 are off while our reply is on air)
+  L1C (M7)            l1c_fpvos.c: runs the RF (with factory amt.bin trims + per-antenna FEM LNA
+                      bypass), timed TX, fills the IQ dump ring (ant 0/1 off while our reply is on air)
+  CP (M7, 416 MHz)    cp_fpvos.c: per-subcarrier 4-antenna MRC + regularized 4x4 MMSE-IRC
+                      coprocessor for wide links (10/20/40 MHz) + per-antenna pilot tracking
   our DSP image       fetches each 1 ms block of the IQ dump ring, finds the air unit in it, adds up
                       antennas 0 and 1 (`--no-both`: takes the one of `--ant=`),
                       mixes and resamples 11.2 -> 5.6 MS/s; once linked, also cuts out
                       the burst's symbols, transforms (FFT) and equalises them, and corrects
                       the errors (LDPC) at every rate
                       and makes the symbols of our replies
-  AP (M7)             ap_fpvos.c: USB bulk both ways, DSP jobs, follows the bursts, runs the replies,
-                      chooses the rate and the width, asks for what was lost again and for a
+  AP (M7)             ap_fpvos.c: USB bulk both ways, DSP & CP jobs, follows the bursts, runs the
+                      replies, chooses the rate and the width, asks for what was lost again and for a
                       keyframe when it stays lost
         |  internal USB bulk
 Goggles Linux SoC, fpvos_view
@@ -163,6 +165,10 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
   little signal changes nothing. The program for 20 and 40 MHz always does it (`fpvos_burst_follows()`), that for 10 MHz cannot. By the simulator it is about 5,100 of a data
   symbol's 22,150 packets, some 120,000 a burst, which is what 7 or 8 correction passes take at 40 MHz. A symbol should take the DSP 33 to 42 us with fetching it at
   40 MHz (from the packets; not measured on the goggles), and one comes every 48.6. If it falls behind, the ring holds 2 ms.
+- *Per-subcarrier 4-antenna MRC + regularized 4x4 MMSE-IRC on CP (`cp_fpvos.c`, `fpvos_cp_mrc.h`).* When `--quad` is active on 10, 20, or 40 MHz and standalone `fpvos_cp.bin` is loaded on Sparrow2's idle 416 MHz Cortex-M7 CP (`0x70000000`, control mailbox at uncached DTCM `0x70200100`, 256 KiB Normal Non-Cacheable SHARERAM workspace at `0x73180000`, plus 192 KiB 24-symbol `CP_STASH` at `0x731c0000`), CEVA-XC runs per-antenna FFTs (`OP_SYMBOLS` with `FPVOS_BURST_AT_CP_MRC=1`) instead of wideband pre-FFT combining:
+  - Header symbols `0..2` are DDMA'd per antenna (`Y_head[3][4][tones]`) to `0x73180000`. CP computes the regularized 4x4 spatial precision matrix `Q = (R_nn + lambda*I)^-1` from the pre-burst quiet-gap covariance (falling back cleanly to diagonal inverse-noise MRC when spatial correlation is low or `FPVOS_NO_IRC=1`), estimates per-antenna channels `H_a[k]` on 108 frequency anchors (step 16 at 20/40 MHz, step 8 at 10 MHz) using ARMv7E-M SIMD (`SMUAD`/`SMLAD`/`SHADD16`) in `~439–530 us` on 416 MHz silicon, and writes Q15 per-subcarrier weights `W_a[k] = round(beta * (Q * h_k)_a)` and matched-filter effective power `power[k] = sum_a (H_a[k] * W_a^*[k]) >> 15` into double-buffered `W_BUF` (`0x731a4000` / `0x731ad000`).
+  - Data symbols `3..26` run software-pipelined 4x radix-4 FFTs + fused post-FFT SIMD accumulation `Z[k] = sum_a mulc16(Y_a[k], W_a[k])` on CEVA-XC (`~48.5 us/sym` at 40 MHz on silicon, beating the 48.57 us/sym on-air symbol rate) and dump 4x scattered pilots (`0x73198000`) for asynchronous per-antenna channel tracking on CP (`~284 us`) in parallel with CEVA-XC demapping and LDPC. On 40 MHz (where the 4-antenna `DOOR2` sample ring holds 1.0 ms), AP stashes all 24 combined symbols `Z[3..26]` into `CP_STASH` (`0x731c0000`) before running Half 0 and Half 1 `KEPT` demapping + LDPC (`burst_keeps_all()`). If CP is absent or disabled (`FPVOS_NO_CP_MRC=1`), AP falls back transparently to wideband combining.
+- *L1C RX front-end trims & per-antenna FEM LNA bypass (`l1c_fpvos.c`, `fpvos_l1c_lite.h`).* L1C applies per-antenna factory `amt.bin` RX gain trims during Band 4 tunes and gain updates, switches each external Band 4 FEM LNA into bypass (`-18 dB` with `+18 dB` RFIC step compensation and 10 dB hysteresis) when near-field attenuation reaches `<= -1 dB`, and patches TX RFC Bank 1 RX-restore words before cold-switch validation so TX bursts never clobber active per-antenna bypass states.
 - *What the air unit's transmitter does to the signal* (`fpvos_bend.h`, 20 and 40 MHz). Two things, neither for one unit in particular:
   - At full power its amplifier squashes the peaks. The DSP undoes it sample by sample on the antennas' sum, before the transform. It also sums up |x|^2
     and |x|^4 of two data symbols, and out of these the AP makes the curve for the next burst; below a threshold nothing is touched.
@@ -226,6 +232,17 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
 for a reply's data takes up to 2.7 ms, so it has to count back over blocks it did not see. When it cannot tell the time it
 must look again at once. It must not sleep: a tick is as long as a block and locked to it, so the pointer is at the same
 place each time.
+
+### Stripes and Refresh Sync
+
+**Stripes.** The air unit can send a picture as several strips, each decoded by a decoder of its own, so decoding starts
+before the whole picture is here. A session feeds one kind of decoder only (`fpvos_strips_gate.h`): DJI's `vc_decoder`
+has panicked the kernel when a decoder began its first picture while another had already decoded. With strips chosen,
+whole pictures are held back for up to 5 s until strips come; if they stop coming, the session starts anew.
+
+**Refresh Sync** (`fpvos_lead.h`). The screen's timing is left alone. From each picture's capture time and the time it was
+ready, the goggles work out a frame length and a capture time and ask the air unit to hold its camera to them
+(kestrel-air, `camlock=`). It needs a refresh rate that is a whole multiple of the camera's frame rate.
 
 ### OSD
 

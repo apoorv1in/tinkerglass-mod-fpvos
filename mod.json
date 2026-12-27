@@ -145,6 +145,11 @@
         "src": "dsp/m7/l1c_fpvos.c",
         "ld": "dsp/m7/l1c_fpvos.ld",
         "max": 65536
+      },
+      "fpvos_cp.bin": {
+        "src": "dsp/m7/cp_fpvos.c",
+        "ld": "dsp/m7/cp_fpvos.ld",
+        "max": 65536
       }
     }
   },

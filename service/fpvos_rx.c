@@ -1636,6 +1636,7 @@ fpvos_rx *fpvos_rx_create(const fpvos_rx_config *cfg) {
 
     if (ar8030_stream_init(&rx->vstream, cfg->on_au, cfg->on_damage, cfg->cb_ctx) == 0) {
         rx->vstream_ok = 1;
+        rx->vstream.on_strip = cfg->on_strip;
     }
     ar8030_osd_init(&rx->osd);
     rx->osd.on_msp = cfg->on_msp;

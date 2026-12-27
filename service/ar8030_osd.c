@@ -191,9 +191,9 @@ static void take_info(ar8030_osd_parser *p) {
     const char *s = p->info, *end = s + p->info_len, *v;
     int listed = 0;
     a->have_info = 1;
-    a->flags = a->strips = 0u;
+    a->flags = a->strips = a->strips_now = 0u;
     a->camera = 0u;
-    a->model[0] = a->os[0] = a->version[0] = a->radio_fw[0] = a->sensor[0] = a->radio[0] = a->kernel[0] = a->modes[0] = a->fov[0] = 0;
+    a->model[0] = a->os[0] = a->version[0] = a->radio_fw[0] = a->sensor[0] = a->radio[0] = a->kernel[0] = a->modes[0] = a->fov[0] = a->camlock[0] = 0;
     while (s < end) {
         const char *eol = memchr(s, '\n', (size_t)(end - s));
         if (!eol) eol = end;
@@ -206,10 +206,12 @@ static void take_info(ar8030_osd_parser *p) {
         else if ((v = value_of(s, eol, "radio"))) copy_value(a->radio, sizeof a->radio, v, eol, NULL);
         else if ((v = value_of(s, eol, "kernel"))) copy_value(a->kernel, sizeof a->kernel, v, eol, NULL);
         else if ((v = value_of(s, eol, "fov"))) copy_value(a->fov, sizeof a->fov, v, eol, NULL);
+        else if ((v = value_of(s, eol, "camlock"))) copy_value(a->camlock, sizeof a->camlock, v, eol, NULL);
         else if ((v = value_of(s, eol, "board"))) a->board = v < eol && eol - v >= 3 ? (uint16_t)((v[0] - '0') * 100 + (v[1] - '0') * 10 + (v[2] - '0')) : 0u;
         else if ((v = value_of(s, eol, "strips"))) { /* "N/M" */
             const char *m = memchr(v, '/', (size_t)(eol - v));
             if (m && m + 1 < eol && m[1] >= '0' && m[1] <= '9') a->strips = (uint8_t)(m[1] - '0');
+            if (v < eol && *v >= '0' && *v <= '9') a->strips_now = (uint8_t)(*v - '0');
         } else if ((v = value_of(s, eol, "cam_ctrl")) || (v = value_of(s, eol, "cam"))) {
             a->camera = camera_of(v, eol);
             listed = 1;

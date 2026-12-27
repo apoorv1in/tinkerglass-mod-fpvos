@@ -22,6 +22,8 @@
 #define CM7_SCB_CPUID    0xe000ed00u
 #define CM7_SCB_VTOR     0xe000ed08u
 #define CM7_SCB_CCR      0xe000ed14u
+#define CM7_SCB_CFSR     0xe000ed28u
+#define CM7_SCB_HFSR     0xe000ed2cu
 #define CM7_SCB_CCSIDR   0xe000ed80u
 #define CM7_SCB_CSSELR   0xe000ed84u
 #define CM7_SCB_CPACR    0xe000ed88u
@@ -52,6 +54,7 @@
 #define CM7_MPU_PRIVDEFENA      (1u << 2)
 
 #define CM7_RASR_SIZE_64K       (15u << 1)
+#define CM7_RASR_SIZE_256K      (17u << 1)
 #define CM7_RASR_SIZE_512K      (18u << 1)
 #define CM7_RASR_SIZE_1M        (19u << 1)
 #define CM7_RASR_SIZE_2M        (20u << 1)
@@ -61,6 +64,7 @@
 /* Attributes (TEX/C/B/S/AP/XN + ENABLE) */
 #define CM7_RASR_ATTR_ITCM_RX     0x06080001u  /* Normal RO, executable */
 #define CM7_RASR_ATTR_RAM_RW_XN   0x13080001u  /* Normal non-cacheable RW, XN */
+#define CM7_RASR_ATTR_WBWA_RW_XN  0x130b0001u  /* Normal WB-WA cacheable RW, XN (TEX=1, C=1, B=1) */
 #define CM7_RASR_ATTR_DEV_RW_XN   0x13010001u  /* Device RW, XN */
 #define CM7_RASR_ATTR_PPB_RW_XN   0x13000001u  /* Strongly-ordered RW, XN */
 
@@ -71,6 +75,37 @@ static inline void cm7_nop(void) { __asm__ volatile("nop"); }
 static inline void cm7_wfi(void) { __asm__ volatile("wfi" ::: "memory"); }
 static inline void cm7_irq_disable(void) { __asm__ volatile("cpsid i" ::: "memory"); }
 static inline void cm7_irq_enable(void)  { __asm__ volatile("cpsie i" ::: "memory"); }
+
+static inline void cm7_dcache_invalidate_range(uint32_t addr, uint32_t len)
+{
+    uint32_t start = addr & ~31u;
+    uint32_t end   = (addr + len + 31u) & ~31u;
+    cm7_dsb();
+    for (uint32_t a = start; a < end; a += 32u) {
+        S2_REG32(CM7_SCB_DCIMVAC) = a;
+    }
+    cm7_dsb();
+    cm7_isb();
+}
+
+static inline void cm7_dcache_enable(void)
+{
+    if (S2_REG32(CM7_SCB_CCR) & (1u << 16)) return;
+    S2_REG32(CM7_SCB_CSSELR) = 0u;
+    cm7_dsb();
+    uint32_t ccsidr = S2_REG32(CM7_SCB_CCSIDR);
+    uint32_t sets = ((ccsidr >> 13) & 0x7fffu) + 1u;
+    uint32_t ways = ((ccsidr >> 3) & 0x3ffu) + 1u;
+    for (uint32_t s = 0u; s < sets; s++) {
+        for (uint32_t w = 0u; w < ways; w++) {
+            S2_REG32(CM7_SCB_DCISW) = (w << 30) | (s << 5);
+        }
+    }
+    cm7_dsb();
+    S2_REG32(CM7_SCB_CCR) |= (1u << 16);
+    cm7_dsb();
+    cm7_isb();
+}
 
 static inline void cm7_dcache_clean_range(uint32_t addr, uint32_t len)
 {
@@ -150,6 +185,44 @@ static inline void s2_ap_mpu_init_fpvos(void)
 
     /* Clear any leftover regions R11..R15 from LK */
     for (uint32_t r = 11u; r < 16u; r++) {
+        S2_REG32(CM7_MPU_RNR)  = r;
+        S2_REG32(CM7_MPU_RBAR) = 0u;
+        S2_REG32(CM7_MPU_RASR) = 0u;
+    }
+
+    S2_REG32(CM7_MPU_CTRL) = CM7_MPU_ENABLE | CM7_MPU_PRIVDEFENA;
+    cm7_dsb();
+    cm7_isb();
+}
+
+/*
+ * MPU setup for standalone fpvOS CP (416 MHz Cortex-M7):
+ *   - Local ITCM/DTCM (0x00000000 / 0x20000000): 0-wait-state TCMs (all hot working state
+ *     and uncached control block @ 0x20000100 live directly in 440 KiB DTCM)
+ *   - Full SHARERAM 0x73000000 (4 MiB): Normal Non-Cacheable RW/XN (Cortex-M7 write-combining
+ *     bursts for sequential W_BUF stores with zero RFO thrashing, zero 8x strided Y_HEAD
+ *     cache-line overfetch, and zero DCIMVAC/DCCMVAC maintenance loops).
+ */
+static inline void s2_cp_mpu_init_fpvos(uint32_t mrc_shm_base)
+{
+    (void)mrc_shm_base;
+    cm7_dsb();
+    S2_REG32(CM7_MPU_CTRL) = 0u;
+
+    cm7_mpu_set_region(0u,  0x00000000u, CM7_RASR_SIZE_1M,   CM7_RASR_ATTR_ITCM_RX);
+    cm7_mpu_set_region(1u,  0x20000000u, CM7_RASR_SIZE_1M,   CM7_RASR_ATTR_RAM_RW_XN);
+    cm7_mpu_set_region(2u,  0x40000000u, CM7_RASR_SIZE_512M, CM7_RASR_ATTR_DEV_RW_XN);
+    cm7_mpu_set_region(3u,  0x61000000u, CM7_RASR_SIZE_2M,   CM7_RASR_ATTR_RAM_RW_XN);
+    cm7_mpu_set_region(7u,  0x72000000u, CM7_RASR_SIZE_512K, CM7_RASR_ATTR_RAM_RW_XN);
+    cm7_mpu_set_region(8u,  0x73000000u, CM7_RASR_SIZE_4M,   CM7_RASR_ATTR_RAM_RW_XN);
+    cm7_mpu_set_region(9u,  0xe0000000u, CM7_RASR_SIZE_1M,   CM7_RASR_ATTR_PPB_RW_XN);
+
+    for (uint32_t r = 4u; r < 7u; r++) {
+        S2_REG32(CM7_MPU_RNR)  = r;
+        S2_REG32(CM7_MPU_RBAR) = 0u;
+        S2_REG32(CM7_MPU_RASR) = 0u;
+    }
+    for (uint32_t r = 10u; r < 16u; r++) {
         S2_REG32(CM7_MPU_RNR)  = r;
         S2_REG32(CM7_MPU_RBAR) = 0u;
         S2_REG32(CM7_MPU_RASR) = 0u;

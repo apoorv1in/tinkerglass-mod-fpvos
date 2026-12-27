@@ -70,6 +70,16 @@ int main(void) {
     assert(fpvos_lat_shown(&L, 5000001500u, 400000u, 0u) == 1);
     assert(L.last.worst[FPVOS_LAT_DECODER] == 400000u && fpvos_lat_ms(&L.last, FPVOS_LAT_DECODER, 50) > 249.0);
 
+    /* in strips: the decoder is timed from the first strip, the radio up to the last, and the wait counts once */
+    memset(&L, 0, sizeof L);
+    fpvos_lat_arrived(&L, 1000000u, 500u, 18000u, 1009000u); /* complete 9 ms after the first strip */
+    fpvos_lat_whole(&L, 9000u);
+    fpvos_lat_one one;
+    assert(fpvos_lat_take(&L, 1000000u, 14000u, 8000u, &one) == 1);
+    assert(one.us[FPVOS_LAT_DECODER] == 5000u && one.us[FPVOS_LAT_SUM] == 18000u + FPVOS_LAT_BURST_US + 5000u + 8000u);
+    fpvos_lat_arrived(&L, 2000000u, 1000500u, 18000u, 2009000u); /* whole: nothing to take out */
+    assert(fpvos_lat_take(&L, 2000000u, 14000u, 8000u, &one) == 1 && one.us[FPVOS_LAT_DECODER] == 14000u);
+
     printf("fpvos_latency_test: ok\n");
     return 0;
 }

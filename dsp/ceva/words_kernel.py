@@ -182,6 +182,7 @@ def kernel_points(a: ca.CevaAsm, *how: int, end: str | None = None, left: bool =
     """r0: soft values, r1: signs, r2: power; r3: values, r5: sizes less the border. vc0 = the shift, vc1 = -15; vi7 = the
     limit's negative, vi11 = the border's factor."""
     s = ldpc.Sched(free("vi7", "vi11"))
+    s.beside = True
     s.end = end
 
     def least(v: int) -> int:
@@ -203,6 +204,7 @@ def kernel_middle(a: ca.CevaAsm, *how: int, end: str | None = None) -> int:
     """64-QAM: r0: sizes less the border, r2: power; r1: how far those are from it, less half the border. vc1 = -15, vc2 = -1; vi11 =
     the border's factor."""
     s = ldpc.Sched(free("vi11"))
+    s.beside = True
     s.end = end
     for _ in range(3):
         x = s.ld(0)
@@ -278,9 +280,9 @@ def kernel_halves(a: ca.CevaAsm, *how: int, end: str | None = None) -> int:
     return s.run(a, *how)
 
 
-HOW = {"left4": (9, 4), "right4": (9, 4), "left2": (0, 3), "right2": (0, 3), "cells": (70, 8), "unpack": (0, 3), "data": (0, 3),
-       "parity": (0, 3), "axes": (0, 5), "halves": (2, 8),
-       "middle": (0, 3)}   # search()'s: 55, 55, 37, 37, 39, 28, 16, 13, 42, 24 packets
+HOW = {"left4": (37, 3), "right4": (37, 3), "left2": (5, 2), "right2": (5, 2), "cells": (7, 8), "unpack": (0, 2), "data": (0, 2),
+       "parity": (0, 2), "axes": (1, 5), "halves": (1, 2),
+       "middle": (15, 2)}  # search()'s with upgraded Sched (VA.vadd16/vsub16 + beside=True): 37, 37, 32, 32, 39, 26, 14, 13, 34, 21, 15 packets
 KERNELS = {"left4": (kernel_points, dict(left=True, four=True)), "right4": (kernel_points, dict(left=False, four=True)),
            "left2": (kernel_points, dict(left=True, four=False)), "right2": (kernel_points, dict(left=False, four=False)), "middle": (kernel_middle, {}),
            "cells": (kernel_cells, {}), "unpack": (kernel_unpack, {}),
@@ -408,23 +410,32 @@ def emit_axes(a: ca.CevaAsm, label: str, w: Where) -> None:
     a.vshift("vi0", 1, "vi2", logical=True)
     a.nop(2)
     a.vadd32("vo0", "vi1", "vo0")
-    a.vadd32("vo1", "vi2", "vo1")
     a.label(f"{label}_wide")
-    a.nop(1)
+    a.vadd32("vo1", "vi2", "vo1")
     a.nop(2)
     a.vstdw("vo0", 3, mode="s0")
     a.vstdw("vo1", 3, mode="s0")
-    a.nop(2)
     a.mov32_r(w.place.llr, 3)
-    a.mov32_d(0, 0)
-    a.mov32_d(0, 1)
-    a.nop(5)
-    for i in range(32):
-        a.ldw(3, 2, post_inc=True)
+    a.nop(2)
+    # Sum two 16-word vectors into a0 (first 16) and a1 (second 16) using ld2dw + parallel M0||M1!
+    for idx_vec, acc_reg in ((0, 0), (1, 1)):
+        for dst in range(2, 16, 2):
+            a.ld2dw(3, dst, mode="inc", unit=0)         # t=0..6: a2..a15 (14 words)
+        a.pkt(ca.enc_add(2, 6, 2, unit=0), ca.enc_add(3, 7, 3, unit=1), ca.enc_ld2dw(3, 6, mode="inc", unit=0))  # t=7: a6 dist=5! ld words 14,15 -> a6,a7
+        a.pkt(ca.enc_add(4, 8, 4, unit=0), ca.enc_add(5, 9, 5, unit=1))                                          # t=8: a8 dist=5!
+        a.nop(2)
+        a.pkt(ca.enc_add(10, 14, 10, unit=0), ca.enc_add(11, 15, 11, unit=1))                                    # t=11: a14 dist=5!
+        a.pkt(ca.enc_add(12, 6, 12, unit=0), ca.enc_add(13, 7, 13, unit=1))                                      # t=12: a6 dist=5!
+        a.nop(3)
+        a.pkt(ca.enc_add(2, 10, 2, unit=0), ca.enc_add(3, 11, 3, unit=1))
+        a.pkt(ca.enc_add(4, 12, 4, unit=0), ca.enc_add(5, 13, 5, unit=1))
         a.nop(4)
-        a.add(i // 16, 2, i // 16)
+        a.pkt(ca.enc_add(2, 3, 2, unit=0), ca.enc_add(4, 5, 4, unit=1))
         a.nop(4)
-    a.nop(1)
+        a.add(2, 4, acc_reg)
+        if idx_vec == 0:
+            a.nop(1)
+    a.nop(4)
     a.ret()
     a.nop(2)
 
@@ -433,50 +444,63 @@ def emit_divide(a: ca.CevaAsm, num: int) -> None:
     """a6 = num / a4, which is above num >> 15; uses a5 and a7 to a9."""
     a.mov32_d(num >> 15, 5)
     a.mov32_d(0, 6)
-    a.nop(5)
+    a.nop(4)
     for i in range(14, -1, -1):
-        a.add(5, 5, 5)
-        a.add(6, 6, 6)
-        a.nop(5)
+        a.pkt(ca.enc_add(5, 5, 5, unit=0), ca.enc_add(6, 6, 6, unit=1))
+        a.nop(4)
         if num >> i & 1:
             a.add_imm(5, 1, 5)
-            a.nop(5)
+            a.nop(4)
         a.sub(5, 4, 7)
-        a.nop(5)
-        a.shift(7, -31, 8)
-        a.nop(5)
-        a.add_imm(6, 1, 6)
-        a.mov_a_to_a(9, 8)
-        a.nop(5)
+        a.nop(4)
+        a.pkt(ca.enc_shift(7, -31, 8), ca.enc_add_imm(6, 1, 6))
+        a.nop(4)
+        a.pkt(ca.enc_mov_a_to_a(9, 8), ca.enc_add(6, 8, 6, unit=1))
+        a.nop(4)
         a.band(4, 9)
-        a.add(6, 8, 6)
-        a.nop(5)
+        a.nop(4)
         a.add(7, 9, 5)
-        a.nop(5)
+        a.nop(4)
 
 
 def emit_pack(a: ca.CevaAsm, code: str, base: list[list[int]], place: ldpc.Place) -> None:
-    """The signs of the data columns, unturned, to r1: vector q to word q % vecs, the last ones in the highest bits"""
+    """The signs of the data columns, unturned, to r1: vector q to word q % vecs, the last ones in the highest bits.
+    Pipelined at 2 packets/vector using VA.vadd16 (bit-exact for disjoint bit 15 + bits 0..14, never saturates!) || VB.vshiftw || LS1.vlddw."""
     cols, vecs = DATA_COLS[code], OUT_VECS[code]
     fill_const(a, 0x80008000, "vi7")
     a.vmovi(-1, 1)
     a.mov32_r(64, "s0")
-    a.nop(3)
-    turn, q = ldpc.frames(base), 0
-    acc = lambda q: f"vi{q % vecs}"
+    turn = ldpc.frames(base)
+    col_addr = [place.llr + c * ldpc.COL + 4 * ((96 - turn[c]) % 96) for c in range(cols)]
+    a.mov32_r(col_addr[0], 0)
     for v in range(vecs):
         a.vxor(f"vi{v}", f"vi{v}", f"vi{v}")
-    for c in range(cols):
-        a.mov32_r(place.llr + c * ldpc.COL + 4 * ((96 - turn[c]) % 96), 0)
-        a.nop(2)
-        for _ in range(ldpc.VECS):
-            a.vlddw(0, "vi8", mode="s0")
-            a.pkt(ca.enc_vb_vshiftw(acc(q), 1, "vi9", logical=True))
-            a.vand("vi8", "vi7", "vi10")
-            a.nop(2)
-            a.vxor("vi9", "vi10", acc(q))
-            q += 1
-    a.nop(3)
+    if cols > 1:
+        a.mov32_r(col_addr[1], 2)
+    acc = lambda q: f"vi{q % vecs}"
+    ld_r = ("vi8", "vi9")
+    sh_r = ("vi10", "vi11", "vo0")
+    an_r = ("vo1", "vo2", "vo3")
+    total = cols * ldpc.VECS
+    for q in range(total):
+        c, idx = divmod(q, ldpc.VECS)
+        ptr = 0 if c % 2 == 0 else 2
+        # pkt 0: [VA.vadd16 for q-2] || VB.vshiftw(acc(q)) || LS1.vlddw(ptr, ld[q&1])
+        ops0 = []
+        if q >= 2:
+            ops0.append(ca.enc_va_add16(sh_r[(q - 2) % 3], an_r[(q - 2) % 3], acc(q - 2), minus=False))
+        ops0.append(ca.enc_vb_vshiftw(acc(q), 1, sh_r[q % 3], logical=True))
+        ops0.append(ca.enc_vlddw(ptr, ld_r[q & 1], mode="s0", unit=1))
+        a.pkt(*ops0)
+        # pkt 1: VB.vand(ld[q&1], vi7, an[q%3])
+        a.vand(ld_r[q & 1], "vi7", an_r[q % 3])
+        if idx == ldpc.VECS - 1 and c + 2 < cols:
+            a.mov32_r(col_addr[c + 2], ptr)
+    # Drain last two vectors (total - 2 and total - 1)
+    a.nop(1)
+    a.emit(ca.enc_va_add16(sh_r[(total - 2) % 3], an_r[(total - 2) % 3], acc(total - 2), minus=False))
+    a.nop(1)
+    a.emit(ca.enc_va_add16(sh_r[(total - 1) % 3], an_r[(total - 1) % 3], acc(total - 1), minus=False))
     for v in range(vecs):
         a.vstdw(f"vi{v}", 1, mode="s0")
 
@@ -486,40 +510,54 @@ def emit_words(a: ca.CevaAsm, w: Where, dma_in: str) -> None:
     lab = lambda s: f"words_{s}"
     a.mov32_r(64, "s0")
 
-    # ---- the channel's power, and its mean as a factor
+    # ---- the channel's power, and its mean as a factor (3-vector pipelined power loop + ld2dw/M0||M1 sum)
     fill_const(a, 0xFFFF, "vi6")
     a.vmovi(16, 1)
     a.vxor("vo0", "vo0", "vo0")
     a.mov32_r(w.chan, 0)
     a.mov32_r(w.power, 1)
     a.nop(3)
-    repeat(a, ROW_VECS, lab("power"))
+    repeat(a, ROW_VECS // 3, lab("power"))
     a.vlddw(0, "vi0", mode="s0")
-    a.nop(1)
-    a.vmpyxp_conj("vi0", "vi0", "vi1")
-    a.nop(4)
-    a.vand("vi1", "vi6", "vi2")
-    a.vshift("vi1", 1, "vi3", logical=True)
+    a.pkt(ca.enc_va_vmpyxp("vi0", "vi0", "vi3", conj=True), ca.enc_vlddw(0, "vi1", mode="s0", unit=0))
+    a.pkt(ca.enc_va_vmpyxp("vi1", "vi1", "vi4", conj=True), ca.enc_vlddw(0, "vi2", mode="s0", unit=0))
+    a.vmpyxp_conj("vi2", "vi2", "vi5")
     a.nop(2)
+    a.vand("vi3", "vi6", "vi0")
+    a.vshift("vi3", 1, "vi7", logical=True)
+    a.vand("vi4", "vi6", "vi1")
+    a.vshift("vi4", 1, "vi8", logical=True)
+    a.vand("vi5", "vi6", "vi2")
+    a.vxor("vi7", "vi0", "vi7")
+    a.vshift("vi5", 1, "vi9", logical=True)
+    a.pkt(ca.enc_vstdw("vi7", 1, mode="s0"), ca.enc_vb_alu("vxor", "vi8", "vi1", "vi8"))
+    a.vadd32("vi0", "vi1", "vi0")
+    a.pkt(ca.enc_vstdw("vi8", 1, mode="s0"), ca.enc_vb_alu("vxor", "vi9", "vi2", "vi9"))
     a.vadd32("vo0", "vi2", "vo0")
-    a.vxor("vi2", "vi3", "vi4")
     a.nop(2)
     a.label(lab("power"))
-    a.vstdw("vi4", 1, mode="s0")
+    a.pkt(ca.enc_vstdw("vi9", 1, mode="s0"), ca.enc_vb_alu("vadd32", "vo0", "vi0", "vo0"))
     a.nop(2)
     a.mov32_r(w.sums, 1)
-    a.nop(5)
+    a.nop(3)
     a.vstdw("vo0", 1, mode="s0")
-    a.nop(2)
     a.mov32_r(w.sums, 1)
-    a.mov32_d(0, 4)
-    a.nop(5)
-    for _ in range(16):
-        a.ldw(1, 2, post_inc=True)
-        a.nop(4)
-        a.add(4, 2, 4)
-        a.nop(4)
-    a.nop(1)
+    a.nop(2)
+    for dst in range(0, 14, 2):
+        a.ld2dw(1, dst, mode="inc", unit=0)
+    a.pkt(ca.enc_add(0, 4, 0, unit=0), ca.enc_add(1, 5, 1, unit=1), ca.enc_ld2dw(1, 14, mode="inc", unit=0))
+    a.pkt(ca.enc_add(2, 6, 2, unit=0), ca.enc_add(3, 7, 3, unit=1))
+    a.nop(2)
+    a.pkt(ca.enc_add(8, 12, 8, unit=0), ca.enc_add(9, 13, 9, unit=1))
+    a.pkt(ca.enc_add(10, 14, 10, unit=0), ca.enc_add(11, 15, 11, unit=1))
+    a.nop(3)
+    a.pkt(ca.enc_add(0, 8, 0, unit=0), ca.enc_add(1, 9, 1, unit=1))
+    a.pkt(ca.enc_add(2, 10, 2, unit=0), ca.enc_add(3, 11, 3, unit=1))
+    a.nop(4)
+    a.pkt(ca.enc_add(0, 1, 0, unit=0), ca.enc_add(2, 3, 2, unit=1))
+    a.nop(4)
+    a.add(0, 2, 4)
+    a.nop(4)
     a.shift(4, -4, 4)                   # a4 = the divisor; 191010960 / it, or 1.0
     a.mov32_d(5829, 5)
     a.mov32_d(32767, 6)
@@ -574,16 +612,13 @@ def emit_words(a: ca.CevaAsm, w: Where, dma_in: str) -> None:
     a.nop(5)
     for _ in range(23):                 # one more as long as it is below bit 23: at most to 15
         a.sub(12, 10, 9)
-        a.nop(5)
-        a.shift(9, -31, 9)
-        a.nop(5)
-        a.sub(11, 9, 11)
-        a.mov_a_to_a(8, 12)
-        a.nop(5)
-        a.band(9, 8)
-        a.nop(5)
+        a.nop(4)
+        a.pkt(ca.enc_shift(9, -31, 9), ca.enc_add_imm(12, 0, 8))
+        a.nop(4)
+        a.pkt(ca.enc_sub(11, 9, 11), ca.enc_and(9, 8))
+        a.nop(4)
         a.add(12, 8, 12)
-        a.nop(5)
+        a.nop(4)
     store(a, 11, w.up)
     a.mov32_d(0xFFFF, 0)                # the borders' factors: (size << up >> 9) * the channel's
     a.nop(5)
@@ -1260,7 +1295,7 @@ def verify(rates: list[int]) -> None:
                         assert got == llr[p][j] & 0xFFFF | (llr[p + pairs][j] & 0xFFFF) << 16, (rate, half, p, c, i)
                 sim.run(start_addr=first, stop_at={after}, max_packets=10 ** 6)
                 before, here = sim.pkt, after
-            assert (taken[0] > (40000 if rate == SIX else 33000)) == (rate >= BASE or (rate, noise) in FLAT), "the base rates' tables"
+            assert (taken[0] > (34000 if rate == SIX else 29000)) == (rate >= BASE or (rate, noise) in FLAT), f"the base rates' tables ({taken[0]})"
             sim.run(start_addr=here, stop_at={a.labels["stop"]}, max_packets=10 ** 6)
             head = [sim.read_u32(w.result + 4 * i) for i in range(16)]
             assert head[:3] == [rate, half, pairs], head
