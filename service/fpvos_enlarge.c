@@ -61,14 +61,14 @@ int fpvos_enlarge_open(fpvos_enlarge *e, void *hal) {
     return create(dev, config, &e->inst) == 0 ? 0 : -1;
 }
 
-int fpvos_enlarge_picture(fpvos_enlarge *e, void *to, void *from) {
+int fpvos_enlarge_picture(fpvos_enlarge *e, void *to, void *from, int w, int h) {
     const uint64_t t0 = mono_us();
     c2d_param p;
     memset(&p, 0, sizeof p);
     p.enable[0] = 1u;
     p.plane[0].frame = from;
     p.cap = C2D_OUT_WINDOW;
-    p.window = (c2d_rect){ 0u, 0u, FPVOS_ENLARGE_TO_W, FPVOS_ENLARGE_TO_H };
+    p.window = (c2d_rect){ 0u, 0u, (uint32_t)w, (uint32_t)h };
     p.format = C2D_NV12;
     p.one = 1u;
     p.out = to;

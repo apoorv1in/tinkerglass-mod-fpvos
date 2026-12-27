@@ -128,7 +128,7 @@ static void covariance(const ar8030_ci16 x[MOST][LEN], int at, fpvos_comb_cov *r
 
 typedef struct { int half[2]; long passes; } lost;
 
-enum { AS_IS, KNOWN, PILOTS, WAYS };
+enum { AS_IS, KNOWN, PILOTS, TONES, TONES_PILOTS, WAYS };
 
 /* The receiver gets another channel, turned and shaped as it is now but as strong in all as the header's. So the pilots' sum goes on
  * telling how loud a symbol is, for the borders of 16-QAM and for how much the symbol counts. */
@@ -143,8 +143,58 @@ static void put(ar8030_burst_state *st, const cd *h, int n, double was) {
     }
 }
 
+/* What it would be with a weight for each antenna at each tone (the DSP does not do this: it has one a burst): each antenna's row on its own,
+ * its channel from symbol 0 alone (`said`: the row of it as it was sent), smoothed as the receiver smooths, and the rows added by
+ * conj(h) / sqrt(all |h|^2), which leaves the noise as it was. */
+static void by_tone(const ar8030_burst_tables *t, const ar8030_ci16 x[MOST][LEN], int k, double loud, const ar8030_ci16 *said, cd weight[MOST][AR8030_BURST_TONES],
+                    ar8030_ci16 *row) {
+    static ar8030_ci16 each[MOST][AR8030_BURST_TONES];
+    static const double s[6] = { 10922, 10191, 8192, 5461, 2731, 732 };
+    const int n = t->tones;
+    for (int a = 0; a < g_ants; a++) {
+        const ar8030_ci16 *from[MOST];
+        int32_t one[MOST][2] = { { 0 } };
+        uint32_t turns[FPVOS_BURST_TURN_WORDS4];
+        ar8030_ci16 dc[MOST];
+        one[a][0] = 16384;
+        for (int i = 0; i < g_ants; i++) from[i] = x[i] + LEAD + 8 + t->fft / 32 + k * t->symbol;
+        burst_test_turns_n(0.0, loud, (const int32_t (*)[2])one, g_ants, t->symbol, turns, dc);
+        ar8030_burst_row_n(t, turns, dc, from, g_ants, 1, each[a]);
+    }
+    if (k == 0) {
+        static cd h[MOST][AR8030_BURST_TONES];
+        for (int a = 0; a < g_ants; a++) {
+            cd at[AR8030_BURST_TONES];
+            for (int i = 0; i < n; i++) at[i] = mul((cd){ each[a][i].i, each[a][i].q }, (cd){ said[i].i, -said[i].q });
+            for (int i = 0; i < n; i++) {
+                cd sum = { 0.0, 0.0 };
+                for (int j = -5; j <= 5; j++) {
+                    const int from = i + j < 0 ? -(i + j) : i + j >= n ? 2 * n - 2 - (i + j) : i + j;
+                    sum.re += s[abs(j)] * at[from].re, sum.im += s[abs(j)] * at[from].im;
+                }
+                h[a][i] = sum;
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            double all = 1e-9;
+            for (int a = 0; a < g_ants; a++) all += h[a][i].re * h[a][i].re + h[a][i].im * h[a][i].im;
+            for (int a = 0; a < g_ants; a++) weight[a][i] = (cd){ h[a][i].re / sqrt(all), -h[a][i].im / sqrt(all) };
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        cd sum = { 0.0, 0.0 };
+        for (int a = 0; a < g_ants; a++) {
+            const cd v = mul(weight[a][i], (cd){ each[a][i].i, each[a][i].q });
+            sum.re += v.re, sum.im += v.im;
+        }
+        row[i] = (ar8030_ci16){ (int16_t)lround(fmax(-32000.0, fmin(32000.0, sum.re))), (int16_t)lround(fmax(-32000.0, fmin(32000.0, sum.im))) };
+    }
+}
+
 static void receive(const ar8030_burst_tables *t, const ar8030_ci16 x[MOST][LEN], const uint32_t *turns, const ar8030_ci16 *dc, const int32_t w[MOST][2],
-                    const path *p, double rate, int way, lost *to) {
+                    const path *p, double rate, int way, double loud, const ar8030_ci16 *said, lost *to) {
+    static cd weight[MOST][AR8030_BURST_TONES];
+    const int tones = way == TONES || way == TONES_PILOTS;
     static ar8030_ci16 row[AR8030_BURST_TONES];
     static ar8030_burst_state st;
     static uint8_t packed[FPVOS_BURST_PAIRS * 7 * 64];
@@ -153,11 +203,12 @@ static void receive(const ar8030_burst_tables *t, const ar8030_ci16 x[MOST][LEN]
     const int n = t->tones, pairs = 4 * t->m;
     double was = 0.0;
     memset(&st, 0, sizeof st);
-    st.follow = way == PILOTS;
+    st.follow = way == PILOTS || way == TONES_PILOTS;
     for (int k = 0; k < 27; k++) {
         const ar8030_ci16 *from[MOST];
         for (int a = 0; a < g_ants; a++) from[a] = x[a] + LEAD + 8 + t->fft / 32 + k * t->symbol;
-        ar8030_burst_row_n(t, turns, dc, from, g_ants, 1, row);
+        if (tones) by_tone(t, x, k, loud, said, weight, row);
+        else ar8030_burst_row_n(t, turns, dc, from, g_ants, 1, row);
         if (k == 3) for (int i = 0; i < n; i++) h[i] = (cd){ st.h[i].i, st.h[i].q }, was += h[i].re * h[i].re + h[i].im * h[i].im;
         if (k >= 3 && way == KNOWN) { /* for the weights there are, in the middle of the window */
             const double at = LEAD + 8 + t->fft / 32 + k * t->symbol + t->fft / 2;
@@ -234,13 +285,28 @@ int main(int argc, char **argv) {
             if (g_ants > 1) fpvos_comb_weigh(&c, &burst, 3);
             uint32_t turns[FPVOS_BURST_TURN_WORDS4];
             ar8030_ci16 dc[MOST];
-            burst_test_turns_n(0.0, sqrt((double)top / 88.0), (const int32_t (*)[2])c.w, g_ants, t.symbol, turns, dc);
-            for (int way = 0; way < WAYS; way++) receive(&t, (const ar8030_ci16 (*)[LEN])x, turns, dc, (const int32_t (*)[2])c.w, p, rate, way, &got[way]);
+            const double level = sqrt((double)top / 88.0);
+            burst_test_turns_n(0.0, level, (const int32_t (*)[2])c.w, g_ants, t.symbol, turns, dc);
+            static ar8030_ci16 said[AR8030_BURST_TONES];
+            {
+                static ar8030_ci16 clean[MOST][LEN];
+                const ar8030_ci16 *from[MOST];
+                int32_t one[MOST][2] = { { 16384, 0 } };
+                uint32_t its[FPVOS_BURST_TURN_WORDS4];
+                ar8030_ci16 none[MOST];
+                for (int i = 0; i < len; i++) clean[0][i] = (ar8030_ci16){ (int16_t)lround(air[i].re * 300.0), (int16_t)lround(air[i].im * 300.0) };
+                for (int a = 0; a < g_ants; a++) from[a] = clean[a] + LEAD + 8 + t.fft / 32;
+                burst_test_turns_n(0.0, 300.0, (const int32_t (*)[2])one, g_ants, t.symbol, its, none);
+                memset(none, 0, sizeof none);
+                ar8030_burst_row_n(&t, its, none, from, g_ants, 1, said);
+            }
+            for (int way = 0; way < WAYS; way++) receive(&t, (const ar8030_ci16 (*)[LEN])x, turns, dc, (const int32_t (*)[2])c.w, p, rate, way, level, said, &got[way]);
         }
         const double all = 100.0 / bursts, pairs = 2.0 * 4.0 * t.m * bursts;
         printf("%d ant %2d MHz MCS %d K %+3.0f dB %4.0f ns SNR %4.1f dB %3.0f m/s |", g_ants, mhz, mcs, k_db, spread, snr_db, speed);
         for (int way = 0; way < WAYS; way++) {
-            printf(" %s %5.1f %5.1f %% %4.2f%s", way == AS_IS ? "as it is" : way == KNOWN ? "known" : "by pilots", all * got[way].half[0],
+            static const char *const name[WAYS] = { "as it is", "known", "by pilots", "per tone", "per tone+pilots" };
+            printf(" %s %5.1f %5.1f %% %4.2f%s", name[way], all * got[way].half[0],
                    all * got[way].half[1], (double)got[way].passes / pairs, way + 1 < WAYS ? " |" : "\n");
         }
         fflush(stdout);

@@ -9,6 +9,7 @@
 #include <stdlib.h>
 
 #include "fpvos_panel.h"
+#include "fpvos_hz.h"
 
 #define LEAD 500.0
 #define MOST 100000
@@ -69,7 +70,21 @@ static void show(const char *what, result r) {
     printf("%-40s median %4.1f, 90%% %4.1f ms, %5.1f %% seen, locked %d times\n", what, r.median, r.p90, r.seen, r.locks);
 }
 
+/* The rates for the log: a 59.94 camera with jitter on arrival and some pictures lost, and a start anew after a gap */
+static void test_hz(void) {
+    fpvos_hz h = { 0 };
+    const double period = 1e6 / 59.94;
+    for (int i = 0; i < 3600; i++) {
+        if (i % 97 == 5 || i % 97 == 6) continue;
+        fpvos_hz_add(&h, 500.0 + i * period, 1000.0 + i * period + (i * 7919) % 3000);
+    }
+    assert(fabs(fpvos_hz_of(&h) - 59.94) < 0.01 && fpvos_hz_over(&h) > 59.0);
+    fpvos_hz_add(&h, 1e9, 1e9);
+    assert(h.n == 0 && fpvos_hz_of(&h) == 0.0);
+}
+
 int main(void) {
+    test_hz();
     fpvos_panel p;
     int h = 0, v = 0;
 

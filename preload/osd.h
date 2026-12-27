@@ -32,8 +32,11 @@ int  stock_osd_in_session(void);
 /* record.c: the goggles' recorder during a session. step(): every round */
 void record_start(const tg_host *host);
 int  record_runs(void);
-void record_step(int on, int armed);
+/* stream_mode: Record makes the camera stream recorder's file, asked for with the file `request` */
+void record_step(int on, int armed, int stream_mode, const char *request);
 int record_on(void); /* a recording runs */
+void record_toggle(void); /* starts one, or stops the one that runs */
+int record_failed(void); /* whether a start failed since the last look */
 /* the menu's Record: starts or stops, as the Record button */
 
 /* clip_poll.c: DJI's question for the last background clip, answered from memory during a session */
@@ -42,6 +45,10 @@ void *clip_recorder_handle(void); /* NULL until DJI has asked it something */
 
 /* aircraft.c: the FPVOS row in Select Aircraft */
 void aircraft_start(const tg_host *host);
+
+/* beep.c: DJI's buzzer, on a thread of its own. start(): 0, or -1 without it. play(): an FPVOS_TONE_*, from any thread */
+int  beep_start(const tg_host *host);
+void beep_play(int tone);
 
 /* guard.c */
 void guard_start(const tg_host *host);

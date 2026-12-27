@@ -11,14 +11,15 @@ recorded ones.
 
 How it works: [architecture.md](architecture.md).
 
-**Goggles N3:** this file is about the Goggles 3. On the N3 the port is receive only (transmit off, so no pairing, link or
+**Goggles N3:** this file is about the Goggles 3. The repository's N3 build is receive only (transmit off, so no pairing, link or
 live video): [n3.md](n3.md). Remaining tests: [n3-test-plan.md](n3-test-plan.md). Transmit: [n3-tx.md](n3-tx.md). ADB
 and debugging: [n3-debug.md](n3-debug.md).
 
 ## Running it
 
 From the goggles: FPVOS in Select Aircraft starts the last channel; Mods > fpvOS has the channel list and, next to it, Pair. Another
-aircraft in Select Aircraft ends it. BACK does not on the G3; on the N3, with the HUD's menu closed, it does (not tried yet). It needs the assets below in `/data/tinkerglass/data/fpvos`
+aircraft in Select Aircraft ends it. BACK, with the HUD's menu closed, does too
+(not tried yet; on the G3 neither the HUD nor this has ever run). It needs the assets below in `/data/tinkerglass/data/fpvos`
 and a paired air unit.
 
 AP and L1C run our own firmware only, since 2026-12-25. The way back to DJI's with our hooks (`ap_bridge.c`, `l1c_bridge.c`,

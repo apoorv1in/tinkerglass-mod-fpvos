@@ -285,6 +285,15 @@ static void test_osd_and_air_commands(void) {
     assert(p.air.temp_c == 52);
     assert(p.air.power == 100);
     assert(p.air.low_power == 1 && p.air.encoder == 0 && p.air.paused == 1);
+    assert(p.air.camera_off == 0);
+    rep[35] |= 8; /* the camera switched off for the heat */
+    {
+        static __typeof__(p) again;
+        again = p;
+        assert(ar8030_osd_push(&again, rep, sizeof rep) == 0);
+        assert(again.air.camera_off == 1 && again.air.low_power == 1);
+    }
+    rep[35] &= (uint8_t)~8u;
     assert(p.air.no_picture == 7 && p.air.not_sent == 3);
     assert(p.air.dbm > 20.9f && p.air.dbm < 21.1f);
 

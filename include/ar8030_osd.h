@@ -80,6 +80,7 @@ typedef struct {
     uint16_t power;     /* configured power setting */
     float    dbm;       /* smoothed TSSI dBm, 0 if unreported */
     int8_t   low_power; /* 1 = standby/low-power, 0 = normal, -1 = unknown */
+    int8_t   camera_off; /* 1: it has switched its camera off for the heat, 0: not, -1 = unknown */
     int8_t   low_setting; /* 1: its setting is low power while disarmed, 0: not, -1 = unknown (type 4, every 2 s) */
     int8_t   encoder;   /* 1: its video encoder runs, -1 = unknown */
     int8_t   paused;    /* 1: it holds the video back until told to start, -1 = unknown */
@@ -112,6 +113,7 @@ typedef struct {
     /* the flight controller's serial data as the air unit sends it on */
     uint32_t serial_frames, serial_bytes;
     uint8_t  serial_live; /* the reader's: frames came since it last looked */
+    uint32_t serial_fps, serial_bps; /* the reader's: frames and bytes in its last second */
     uint64_t count;
 } ar8030_air_report;
 
@@ -129,6 +131,7 @@ typedef struct {
     char     mode[5];        /* "ACRO", "ANGL", ...; empty: not known yet */
     uint32_t flags;
     uint8_t  have_flags, n_boxes, box[32];
+    uint8_t  batt_state;     /* MSP_BATTERY_STATE: 1 warning, 2 critical */
 } ar8030_fc;
 
 typedef struct {
@@ -147,6 +150,7 @@ typedef struct {
     int volt_mv; /* the highest voltage shown: the pack's, where that is on screen, else a cell's */
     int amps_ca; /* 0.01 A */
     int rc_lq;   /* the radio control's link quality, percent */
+    int warn;    /* the battery warning on screen: 1 low, 2 critical, 0 none */
 } ar8030_osd_figures;
 ar8030_osd_figures ar8030_osd_read(const ar8030_osd_screen *s);
 

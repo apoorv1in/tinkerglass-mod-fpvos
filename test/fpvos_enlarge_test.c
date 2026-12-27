@@ -39,12 +39,12 @@ int main(void) {
     void *self = dlopen(NULL, RTLD_NOW);
     fpvos_enlarge e;
     assert(fpvos_enlarge_open(&e, self) == 0);
-    assert(fpvos_enlarge_picture(&e, &g_frame_to, &g_frame_from) == 0 && fpvos_enlarge_picture(&e, &g_frame_to, &g_frame_from) == 0);
+    assert(fpvos_enlarge_picture(&e, &g_frame_to, &g_frame_from, 1920, 1080) == 0 && fpvos_enlarge_picture(&e, &g_frame_to, &g_frame_from, 1920, 1080) == 0);
     assert(e.n == 2u && g_draws == 2 && e.us_worst <= e.us_sum);
     g_fail_at = 3; /* the call fails */
-    assert(fpvos_enlarge_picture(&e, &g_frame_to, &g_frame_from) == -5 && e.n == 2u);
+    assert(fpvos_enlarge_picture(&e, &g_frame_to, &g_frame_from, 1920, 1080) == -5 && e.n == 2u);
     g_result_at = 4; /* it works, but the kernel reports an error */
-    assert(fpvos_enlarge_picture(&e, &g_frame_to, &g_frame_from) == 7 && e.n == 2u);
+    assert(fpvos_enlarge_picture(&e, &g_frame_to, &g_frame_from, 1920, 1080) == 7 && e.n == 2u);
     g_open = -1;
     assert(fpvos_enlarge_open(&e, self) == -1);
     printf("fpvos_enlarge_test: ok\n");

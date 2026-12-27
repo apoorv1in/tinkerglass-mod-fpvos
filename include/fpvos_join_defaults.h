@@ -9,7 +9,7 @@
 
 #include "ar8030_tx.h"
 
-/* What --tx-gain may ask for, here and in tx-cal: the N3 is capped until its output is known (contract.json) */
+/* What --tx-gain may ask for, here and in tx-cal: the N3's cap is in contract.json */
 static inline int fpvos_tx_gain_allowed(uint8_t gain, int n3) {
     return gain <= (n3 ? TG_S2DSP_TX_SAFE_GAIN_MAX : AR8030_S2_TX_GAIN_SAFE_MAX);
 }
@@ -26,8 +26,8 @@ static inline void fpvos_join_tx_defaults(ar8030_s2_rfc_tx_fe_opts *fe, uint8_t 
     fe->fem_bank1_tx = AR8030_S2_FEM_5G_TX;
     fe->fem_bank1_rx = AR8030_S2_FEM_5G_RX;
     if (n3) {
-        /* The lowest gain until its output is known, and GPIO bank 2 is left alone. */
-        *gain = AR8030_S2_TX_GAIN_SAFE_MIN;
+        /* The G3's gain (nominal +12 dBm in DJI's table, not measured here); GPIO bank 2 is left alone. */
+        *gain = TG_S2DSP_TX_SAFE_GAIN_MAX;
         fe->tx_off_first = 1u;
         fe->rx_off = 2u; /* ant 0/1 are on the chip that transmits */
     } else {

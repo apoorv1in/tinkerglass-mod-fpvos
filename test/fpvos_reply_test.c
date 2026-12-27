@@ -200,6 +200,11 @@ static void test_rate(void) {
     LOOK();
     assert(l.rate.target == fpvos_rate_index(8) && l.rate.received == l.rate.target && !l.ask_left);
     assert(FPVOS_RATE_REPORT(l.rate.target, l.rate.received, l.rate.requests, l.policy) == (6u | 6u << 4 | l.policy << 24));
+    /* another limit and profile apply as the link runs: nothing begins anew */
+    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_POLICY, FPVOS_POLICY(1, 1, top - 1, 1) | FPVOS_POLICY_PROFILE(FPVOS_PROFILE_QUALITY), ++no)) == 1u);
+    assert(l.rate.max == top - 1 && l.rate.profile == FPVOS_PROFILE_QUALITY && l.rate.target == fpvos_rate_index(8) && l.blocks[3] != 0u);
+    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_POLICY, FPVOS_POLICY(1, 1, top, 1), ++no)) == 1u);
+    assert(l.rate.max == top && l.rate.profile == FPVOS_PROFILE_BALANCED);
     /* odd ones name the rate we have, whatever the number */
     fpvos_link high = k, low = k, lower = k;
     high.mcs = 8;

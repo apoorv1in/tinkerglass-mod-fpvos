@@ -104,17 +104,34 @@ static void flying_step(const char *path) {
     was = now;
 }
 
+/* DVR Source is the FPV stream: as chosen in fpvos_view's menu (`chosen`, NULL outside a session), else the
+ * Recorder setting is at "Camera stream" */
+static int stream_mode(const char *chosen) {
+    char text[1024];
+    if (chosen && read_text(chosen, text, sizeof text) == 0 && (*text == '0' || *text == '1')) return *text == '0';
+    if (read_text(TG_PATH_CONFIG "/" TG_FPVOS_SETTINGS_FILE, text, sizeof text) != 0) return 0;
+    for (const char *p = text; p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : NULL)
+        if (!strncmp(p, TG_FPVOS_RECORDER_KEY "=Camera", sizeof TG_FPVOS_RECORDER_KEY "=Camera" - 1u)) return 1;
+    return 0;
+}
+
 static void *guard_thread(void *arg) {
     (void)arg;
-    char radio[256], lock[256], flying[256], armed[256], status[256], recording[320];
+    char radio[256], lock[256], flying[256], armed[256], status[256], recording[320], request[320], failed[320], asked[320], source[320];
     if (file(radio, sizeof radio, TG_FPVOS_RADIO_FILE) || file(lock, sizeof lock, TG_FPVOS_LOCK_FILE) ||
         file(flying, sizeof flying, TG_FPVOS_FLYING_FILE) || file(armed, sizeof armed, TG_FPVOS_ARMED_FILE) ||
         file(recording, sizeof recording, TG_FPVOS_RECORDING_FILE) ||
-        file(status, sizeof status, TG_HOME_STATUS)) return NULL;
+        file(request, sizeof request, TG_FPVOS_STREAM_REC_FILE) || file(failed, sizeof failed, TG_FPVOS_REC_FAILED_FILE) ||
+        file(asked, sizeof asked, TG_FPVOS_REC_REQUEST_FILE) ||
+        file(source, sizeof source, TG_FPVOS_REC_SOURCE_FILE) || file(status, sizeof status, TG_HOME_STATUS)) return NULL;
     (void)unlink(flying);
     if (!fpvos_lock_held(lock)) (void)unlink(status); /* why an earlier session failed */
     int ui = 0, blind = 0, recorded = 0;
     (void)unlink(recording);
+    (void)unlink(request);
+    (void)unlink(failed);
+    (void)unlink(asked);
+    (void)unlink(source);
     for (;;) {
         /* The OSD and recorder can be turned off per platform (TG_OSD_UI_ENABLED). The look for an armed
          * aircraft needs no offset, only functions by name, and runs without them, as does the restore below. */
@@ -128,7 +145,12 @@ static void *guard_thread(void *arg) {
         stock_osd_session(on);
         if (ui) stock_osd_watch();
         if (ui && TG_OSD_UI_ENABLED) {
-            record_step(on, on && access(armed, F_OK) == 0);
+            record_step(on, on && access(armed, F_OK) == 0, stream_mode(on ? source : NULL), request);
+            if (unlink(asked) == 0 && on) record_toggle(); /* from fpvos_view's menu */
+            if (record_failed() && on) { /* for fpvos_view's tone */
+                const int fd = open(failed, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+                if (fd >= 0) close(fd);
+            }
             const int now_recording = on && record_on(); /* for the HUD: DJI's own mark is not seen */
             if (now_recording != recorded) {
                 recorded = now_recording;

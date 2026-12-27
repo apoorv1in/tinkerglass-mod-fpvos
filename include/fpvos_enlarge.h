@@ -27,7 +27,7 @@ typedef struct {
 
 /* `hal`: libduml_hal.so, initialized. Returns -1 if there is no engine. One thread only from here on. */
 int fpvos_enlarge_open(fpvos_enlarge *e, void *hal);
-/* `to`, `from`: DJI's duss_frame_buffer. Waits until it is done; not 0: an error of the engine. */
-int fpvos_enlarge_picture(fpvos_enlarge *e, void *to, void *from);
+/* `to`, `from`: DJI's duss_frame_buffer; `to` is w x h and the whole of `from` is scaled to it. Waits until it is done; not 0: an error of the engine. */
+int fpvos_enlarge_picture(fpvos_enlarge *e, void *to, void *from, int w, int h);
 
 #endif /* FPVOS_ENLARGE_H */

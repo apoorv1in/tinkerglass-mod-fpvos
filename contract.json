@@ -11,6 +11,17 @@
     "flying_file": "flying",
     "armed_file": "armed",
     "recording_file": "recording",
+    "version": "0.1.0",
+    "rec_failed_file": "rec_failed",
+    "rec_request_file": "rec_request",
+    "rec_source_file": "rec_source",
+    "no_buzzer_file": "no_buzzer",
+    "stream_rec_file": "stream_rec",
+    "recorder_key": "recorder",
+    "card_mount": "/mnt/media_rw/sdcard0",
+    "card_media_dir": "/mnt/media_rw/sdcard0/DCIM/100MEDIA",
+    "record_max_bytes": 3758096384,
+    "hud_layout_file": "/mnt/media_rw/sdcard0/fpvos_hud.conf",
     "leave_file": "leave",
     "conf_file": "fpvos.conf",
     "settings_file": "fpvos.conf",
@@ -100,7 +111,7 @@
     "tx_slot0_base": 1930428416,
     "tx_slot1_base": 1930551296,
     "tx_sched_base": 1933542656,
-    "tx_safe_gain_max": 3,
+    "tx_safe_gain_max": 21,
     "tx_watchdog_max_ms": 500,
     "rf_nvram_base": 1929390080,
     "amt_shm_base": 1929400320,
@@ -170,5 +181,13 @@
     "rxdfe_door2_blocks": 4,
     "lk_quiet_ms": { "zv902": 20, "zv300": 3 },
     "board_n3": { "zv902": 0, "zv300": 1 }
+  },
+  "clock": {
+    "$comment": "The screen's pixel clock, only read (include/fpvos_panel_clock.h): media0_pll, found through the device tree. version is the kernel driver's name for this PLL's register layout (dji,clk-version); fixed is the mark that the kernel leaves its rate alone.",
+    "node": "/proc/device-tree/clocks/media0_pll",
+    "reference": "/proc/device-tree/clocks/clk_tcxo/clock-frequency",
+    "mem": "/dev/mem",
+    "version": 32,
+    "fixed": "dji,no-change-rate"
   }
 }

@@ -18,7 +18,7 @@
 #include "ar8030_osd.h"
 
 #define FPVOS_MENU_ROWS    32
-#define FPVOS_MENU_CHOICES 40
+#define FPVOS_MENU_CHOICES 72
 #define FPVOS_MENU_ACTS    24
 #define FPVOS_MENU_UNSET   INT32_MIN
 #define FPVOS_MENU_SIDE_TABS 5
@@ -32,20 +32,26 @@ typedef enum { /* goggles */ FPVOS_TAB_HUD, FPVOS_TAB_DISPLAY, FPVOS_TAB_DVR, FP
  * are kept too, once chosen: they then count before tinkerglass's settings. */
 typedef enum {
     /* goggles */
-    FPVOS_SET_HUD, FPVOS_SET_OSD, FPVOS_SET_THEME, FPVOS_SET_WIDTH, FPVOS_SET_REC_ARM, FPVOS_SET_CROSSHAIR,
+    FPVOS_SET_HUD, FPVOS_SET_OSD, FPVOS_SET_THEME, FPVOS_SET_WIDTH, FPVOS_SET_MAX_MCS, FPVOS_SET_PROFILE, FPVOS_SET_REC_ARM, FPVOS_SET_CROSSHAIR, FPVOS_SET_NO_SIGNAL,
+    FPVOS_SET_VOLTS, FPVOS_SET_CLOCK, FPVOS_SET_HUD_UP, FPVOS_SET_HUD_INSET, FPVOS_SET_HUD_SCALE, FPVOS_SET_DEBUG, FPVOS_SET_ALERT_LINK,
+    FPVOS_SET_ALERT_AIR, FPVOS_SET_ALERT_GOGGLES, FPVOS_SET_ALERT_REC, FPVOS_SET_ALERT_KEY, FPVOS_SET_ALERT_PAIR, FPVOS_SET_ALERT_START,
+    FPVOS_SET_SOURCE, /* 0: the FPV stream, 1: the screen */
+    FPVOS_SET_PICTURE, /* percent */
+    FPVOS_SET_LICENCE, FPVOS_SET_ZONE, /* fpvos_region.h; the zone is kept by its name */
+    FPVOS_SET_AREA, FPVOS_SET_COUNTRY,  /* the zone's: not kept */
     /* camera and encoder: sent once, kept here and sent again to an air unit that reports another value */
     FPVOS_SET_MAX_KBPS, FPVOS_SET_STRIPS, FPVOS_SET_MAX_EXP, FPVOS_SET_ANTIFLICKER, FPVOS_SET_ROTATE, FPVOS_SET_SCENE,
     FPVOS_SET_EV, FPVOS_SET_WB, FPVOS_SET_SAT, FPVOS_SET_CONTRAST, FPVOS_SET_SHARP, FPVOS_SET_DNR, FPVOS_SET_FOCUS,
     FPVOS_SET_KEPT,
     /* kept by the air unit itself */
     FPVOS_SET_MODE = FPVOS_SET_KEPT, FPVOS_SET_ASPECT, FPVOS_SET_PWR_MODE, FPVOS_SET_PWR, FPVOS_SET_STANDBY,
-    FPVOS_SET_CHANNEL, FPVOS_SET_BIND, FPVOS_SET_SEARCH,
+    FPVOS_SET_CHANNEL, FPVOS_SET_BIND, FPVOS_SET_SEARCH, FPVOS_SET_RECORD, FPVOS_SET_STATS,
     FPVOS_SET_COUNT,
     FPVOS_SET_NONE = -1
 } fpvos_menu_set;
 
 /* What the menu asks of its owner */
-typedef enum { FPVOS_ACT_SEND, FPVOS_ACT_BIND, FPVOS_ACT_MOVE, FPVOS_ACT_SAVE, FPVOS_ACT_SEARCH } fpvos_act_type;
+typedef enum { FPVOS_ACT_SEND, FPVOS_ACT_BIND, FPVOS_ACT_MOVE, FPVOS_ACT_SAVE, FPVOS_ACT_SEARCH, FPVOS_ACT_RECORD } fpvos_act_type;
 typedef struct {
     uint8_t type, cmd, len, data[6]; /* SEND: an air command */
     int     channel;                 /* MOVE */
@@ -56,19 +62,25 @@ typedef struct {
     int  heading, disabled, editable, action;
     char name[24], value[48];
     const char *reason; /* why it is disabled, or NULL */
+    const char *help;   /* what the row does, or NULL */
 } fpvos_menu_row;
 
 typedef struct {
     int     n, current; /* current: the index of the value in force, -1: not known or not listed */
     int32_t value[FPVOS_MENU_CHOICES];
-    char    label[FPVOS_MENU_CHOICES][16];
+    char    label[FPVOS_MENU_CHOICES][24];
 } fpvos_menu_choices;
 
 /* What the goggles know; the owner sets it before each use. */
 typedef struct {
     int linked, can_send, binding, armed;
+    int no_buzzer; /* DJI's buzzer was not found */
+    int recording;                      /* a recording is being written */
+    const char *folder;                 /* where recordings go, or NULL */
+    int free_mb;                        /* room left there, -1: not known */
     int searching;                      /* the number of the channel a search is listening on, 0: none */
     int channel;                        /* the one in use */
+    int width_mhz;                      /* the link's, 0: not known */
     const uint8_t *channels;            /* the ones it can move to */
     const uint16_t *mhz;
     int channel_count;
@@ -80,9 +92,14 @@ typedef struct {
     int     side;          /* 0: goggles, 1: air unit */
     int     tab[2];        /* the tab of each side, kept */
     int     row, choice;   /* choice: the one shown while editing */
+    int32_t before;        /* a live row being edited: the value BACK puts back */
+    int     was_armed;
     int32_t want[FPVOS_SET_COUNT];
     int     resent;        /* the kept values went to this link's air unit */
     int     width_default; /* Max Bandwidth until one is chosen here */
+    int     source_default; /* DVR Source until one is chosen here: tinkerglass's Recorder setting */
+    int     stats_open;     /* fpvOS's Stats screen, over the menu: it takes the keys */
+    int     stats_window;   /* its time span, fpvos_stats_window_s() */
     fpvos_menu_act act[FPVOS_MENU_ACTS];
     unsigned act_head, act_tail;
 } fpvos_menu;
@@ -94,6 +111,10 @@ int  fpvos_menu_rows(const fpvos_menu *m, const fpvos_menu_world *w, int tab, fp
 void fpvos_menu_list(const fpvos_menu *m, const fpvos_menu_world *w, int id, fpvos_menu_choices *out);
 const char *fpvos_menu_tab_name(int tab);
 void fpvos_menu_key(fpvos_menu *m, const fpvos_menu_world *w, fpvos_btn key);
+/* Closes it; a value only tried out goes back */
+void fpvos_menu_close(fpvos_menu *m, const fpvos_menu_world *w);
+/* 1: the row changes the screen while its values are stepped through, before OK */
+int  fpvos_menu_live(int id);
 /* About once a second: closes on arming, and brings a newly linked air unit to the kept values. */
 void fpvos_menu_tick(fpvos_menu *m, const fpvos_menu_world *w);
 /* 1 and the next thing to do, or 0 */

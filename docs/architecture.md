@@ -35,7 +35,11 @@ Goggles Linux SoC, fpvos_view
   part that links to an air unit (below).
 - `fpvos.so` in `dji_glasses` adds the FPVOS row to Select Aircraft, fits DJI's UI to a session, shows the OSD and looks
   after the radio when a session cannot (below). Telemetry is parsed
-  (`ar8030_osd.c`) but not shown yet.
+  (`ar8030_osd.c`) and shown in the HUD.
+- **HUD, menu and Stats** (both models; on the Goggles 3 built, never run) (`fpvos_hud.c`, `fpvos_menu.c`, `fpvos_stats*.c`): drawn by `fpvos_view` on a second
+  display layer above the video, following fpvOS. While a session runs, the goggles' buttons open and drive this menu.
+  For the Stats screen the 2D engine scales each picture into a box of that page (`fpvos_video_slot()`), at the camera's
+  rate, and the video layer is moved there; if the engine fails, the box stays dark.
 - `ap_fpvos.c`, `l1c_fpvos.c` and the DSP image are described in [dsp/README.md](../dsp/README.md).
 
 ### Session
@@ -60,6 +64,16 @@ be closed within one, and a crash of the receiver must not leave our firmware on
   goggles' chip serial (`fpvos_ground.h`), so it is the same after our files are gone; a `pair` file from before keeps its own.
 - **Screen.** DJI's UI stays, without what it shows of an O4 link, and the goggles stay awake (`stock_osd.c`). All
   buttons are DJI's, BACK too, as with Analog: a session ends from Select Aircraft only.
+- **Camera stream recorder** (`service/fpvos_streamrec.c`), the other choice of the Recorder setting: the air unit's
+  H.265 pictures as received, in `DJI_nnnn.MP4` in the card's `DCIM/100MEDIA`, with no HUD or OSD. `record.c` leaves
+  DJI's recorder alone then and the guard keeps a request file while a recording is wanted; `fpvos_view` removes it if
+  it cannot record (no card, card full, a write error; `fpvos.log` says which). A thread of its own writes, a fragment
+  a second, so a power cut costs about the last second; a stop adds one index and the file is an ordinary MP4. Pictures
+  are timed by the air unit's capture clock. A keyframe is asked for to begin with. A new file every 3.5 GB and at a
+  change of resolution. Beside it `DJI_nnnn.MP4.telemetry.jsonl` holds the flight controller's screen (53x20 glyph
+  codes) and the HUD's readings against the video's time, in fpvOS's format, so an OSD can be drawn on later
+  (walksnail-osd-tool reads it). fpvOS's own HUD (`hud_v1`) is not in it. Not yet tried on goggles, DJI's own player
+  included.
 - **Recording.** The Record button leads to the goggles' own recorder (`record.c`), which ends with the session.
 - **Recovery.** `run/fpvos/radio` holds the boot id from before the radio is loaded until DJI's firmware is back. The
   supervisor restores the radio after a child that crashed. If the supervisor is killed, the child gets SIGTERM; if both
@@ -189,7 +203,9 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
   ask for a width, `FPVOS_SAY_WIDTH`, and when the replies are due at each, `FPVOS_BURST_ORDER_SHIFT`. It allows more than 5 MHz once this air unit's symbol 0 is in
   the image; the bridge reports what it wants, for the log). Up step by step, as far as the setting goes: 5 MHz, 20, 40; 10 MHz only if that is the most allowed, because it needs
   another build of the program. The rate has its own policy, the same at every width, so a weaker signal costs rate first. The measure for both is how many passes the
-  error correction takes, which tells the reserve long before a block fails. To 20 MHz, beginning at MCS 3, after 1 s with enough reserve at MCS 6 or more; to 40
+  error correction takes, which tells the reserve long before a block fails. To 20 MHz, beginning at MCS 3, after 1 s with enough reserve at MCS 6 or more.
+  On the move among reflections 5 MHz loses half bursts at the faster rates however strong the signal is, mostly the second ones, and no rate stays for a second; so there the second also
+  goes on over the rate's changes, by the first halves alone, with more in reserve asked of the slower rates (then beginning at MCS 0 from a rate below 5). To 40
   after 1 s with enough at MCS 8, which is at most 0.5 passes a pair (8 a half burst; with 0.9 it went up on a middling signal and came back four times in 30 s). Down one step at a time: from 40 to 20 after 0.2 s with less than 2.5 dB left at MCS 8 and none failed.
   When half bursts fail there, the rate goes first and the width waits: 1.2 s for MCS 8 to be back (`FPVOS_WIDTH_DIP_US`), less if MCS 6 does not hold either, and not at the third
   such dip with less than 5 s from one to the next, because each breaks a picture. A dip that is over leaves no block behind. From 20 to 5
@@ -199,6 +215,10 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
   Pairing takes 5 MHz and the host's search; once the air unit has taken us the modem searches by itself and the width goes up as in any session.
 - *Whether it is back.* The base rates come at 5 MHz whatever width the air unit is set to, so they do not tell. After a return the bridge goes on asking for
   5 MHz until 8 half bursts at MCS 3 or up have come right (`fpvos_width_owes()`). Else the first faster burst is a wide one again and nothing but the base rates works.
+- *Max MCS and Link Profile* (HUD menu, RADIO; read once a second, sent along with `FPVOS_SAY_POLICY` and applied while linked). Max MCS lowers how high
+  automatic goes (a link over 5 MHz does without MCS 5, so MCS 5 there means up to 3). BALANCED, the default, stops at MCS 8 at 40 MHz, as fpvOS does.
+  LOW LATENCY needs one failure less for a step down, leaves a rate that failed alone twice as long and does without MCS 10. QUALITY tries MCS 10 at every
+  width and puts up with one failure more. Checked by PC tests only.
 - *The setting* is read once a second. A change to or from 10 MHz ends the receiver, and the session starts it again; any other is made while linked.
 
 **Blocks finished unseen.** `ring_next()` dates a block by the subframe in which the write pointer is seen inside it. A poll

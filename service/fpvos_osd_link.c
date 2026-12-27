@@ -70,6 +70,13 @@ int fpvos_osd_link_say(fpvos_osd_link *l, int what, int value) {
     return ok;
 }
 
+void fpvos_osd_link_beep(fpvos_osd_link *l, int tone) {
+    const fpvos_osd_msg m = { .magic = FPVOS_OSD_MAGIC, .type = FPVOS_OSD_BEEP, .kbps = tone };
+    pthread_mutex_lock(&l->mu);
+    (void)post(l, &m, FPVOS_OSD_HEADER);
+    pthread_mutex_unlock(&l->mu);
+}
+
 void fpvos_osd_link_close(fpvos_osd_link *l) {
     const fpvos_osd_msg m = { .magic = FPVOS_OSD_MAGIC, .type = FPVOS_OSD_BYE };
     if (l->last_ms) (void)post(l, &m, FPVOS_OSD_HEADER);

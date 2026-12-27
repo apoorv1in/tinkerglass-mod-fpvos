@@ -77,6 +77,16 @@ jobs:
           /tmp/fpvos_sps_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_rec_arm_test.c -o /tmp/fpvos_rec_arm_test
           /tmp/fpvos_rec_arm_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_beep_test.c -o /tmp/fpvos_beep_test
+          /tmp/fpvos_beep_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_arena_test.c -o /tmp/fpvos_arena_test
+          /tmp/fpvos_arena_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude service/fpvos_region.c service/fpvos_region_data.c test/fpvos_region_test.c -o /tmp/fpvos_region_test
+          /tmp/fpvos_region_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_picture_test.c -o /tmp/fpvos_picture_test
+          /tmp/fpvos_picture_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_layout_test.c -o /tmp/fpvos_layout_test
+          /tmp/fpvos_layout_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_bridge_cmd_test.c -o /tmp/fpvos_bridge_cmd_test
           /tmp/fpvos_bridge_cmd_test
           cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude test/fpvos_combine_test.c -o /tmp/fpvos_combine_test -lm
@@ -116,8 +126,12 @@ jobs:
             -DN3_TX_LIVE test/fpvos_n3_host_test.c -lm -lpthread -o /tmp/fpvos_host_n3_tx_test
           /tmp/fpvos_host_n3_tx_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen \
-            service/fpvos_menu.c service/ar8030_osd.c test/fpvos_menu_test.c -o /tmp/fpvos_menu_test
+            service/fpvos_menu.c service/ar8030_osd.c service/fpvos_region.c service/fpvos_region_data.c test/fpvos_menu_test.c -o /tmp/fpvos_menu_test
           /tmp/fpvos_menu_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude service/fpvos_stats.c test/fpvos_stats_test.c -lm -o /tmp/fpvos_stats_test
+          /tmp/fpvos_stats_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_streamrec_test.c service/ar8030_osd.c -lpthread -o /tmp/fpvos_streamrec_test
+          /tmp/fpvos_streamrec_test
   # one zip for each goggles model in mod.json (zv902, zv300). All three pins are the head of tinkerglass pull request
   # 285, which was closed unmerged; move them to a commit on tinkerglass main that reads contract.json's per-model values.
   build:

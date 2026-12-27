@@ -10,6 +10,17 @@
 #define TG_FPVOS_FLYING_FILE "flying"
 #define TG_FPVOS_ARMED_FILE "armed"
 #define TG_FPVOS_RECORDING_FILE "recording"
+#define TG_FPVOS_VERSION "0.1.0"
+#define TG_FPVOS_REC_FAILED_FILE "rec_failed"
+#define TG_FPVOS_REC_REQUEST_FILE "rec_request"
+#define TG_FPVOS_REC_SOURCE_FILE "rec_source"
+#define TG_FPVOS_NO_BUZZER_FILE "no_buzzer"
+#define TG_FPVOS_STREAM_REC_FILE "stream_rec"
+#define TG_FPVOS_RECORDER_KEY "recorder"
+#define TG_FPVOS_CARD_MOUNT "/mnt/media_rw/sdcard0"
+#define TG_FPVOS_CARD_MEDIA_DIR "/mnt/media_rw/sdcard0/DCIM/100MEDIA"
+#define TG_FPVOS_RECORD_MAX_BYTES 3758096384
+#define TG_FPVOS_HUD_LAYOUT_FILE "/mnt/media_rw/sdcard0/fpvos_hud.conf"
 #define TG_FPVOS_LEAVE_FILE "leave"
 #define TG_FPVOS_CONF_FILE "fpvos.conf"
 #define TG_FPVOS_SETTINGS_FILE "fpvos.conf"
@@ -91,7 +102,7 @@
 #define TG_S2DSP_TX_SLOT0_BASE 1930428416
 #define TG_S2DSP_TX_SLOT1_BASE 1930551296
 #define TG_S2DSP_TX_SCHED_BASE 1933542656
-#define TG_S2DSP_TX_SAFE_GAIN_MAX 3
+#define TG_S2DSP_TX_SAFE_GAIN_MAX 21
 #define TG_S2DSP_TX_WATCHDOG_MAX_MS 500
 #define TG_S2DSP_RF_NVRAM_BASE 1929390080
 #define TG_S2DSP_AMT_SHM_BASE 1929400320
@@ -161,5 +172,11 @@
 #define TG_S2DSP_RXDFE_DOOR2_BLOCKS 4
 #define TG_S2DSP_LK_QUIET_MS 20
 #define TG_S2DSP_BOARD_N3 0
+
+#define TG_CLOCK_NODE "/proc/device-tree/clocks/media0_pll"
+#define TG_CLOCK_REFERENCE "/proc/device-tree/clocks/clk_tcxo/clock-frequency"
+#define TG_CLOCK_MEM "/dev/mem"
+#define TG_CLOCK_VERSION 32
+#define TG_CLOCK_FIXED "dji,no-change-rate"
 
 #endif /* TG_FPVOS_CONTRACT_H */

@@ -28,6 +28,8 @@ typedef struct fpvos_video_out fpvos_video_out;
  * own size in it (`width`, `height` count only for H.264); 1280x720 is enlarged to the whole panel.
  * hide_gui: 0 no lease. While the UI shows it gets all the buttons.
  * Returns NULL on failure (e.g. non-goggles host or display unavailable). */
+/* "Picture Size": pictures opened from now on are this many percent of the panel's */
+void fpvos_video_picture_size(int percent);
 fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui);
 
 /* DJI's UI over the picture: hidden (no button reaches it), shown, or unseen: invisible, but with the buttons the lease
@@ -35,7 +37,7 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
 enum { FPVOS_UI_HIDDEN, FPVOS_UI_SHOWN, FPVOS_UI_UNSEEN };
 void fpvos_video_show_ui(fpvos_video_out *v, int ui);
 
-/* The buttons the lease keeps from DJI's UI: none, OK (which opens the menu) and back, or all six for an open menu, which
+/* The buttons the lease keeps from DJI's UI: none; OK (which opens the menu), back and up; or all six for an open menu, which
  * also hides the UI. */
 enum { FPVOS_KEYS_NONE, FPVOS_KEYS_OK, FPVOS_KEYS_MENU };
 void fpvos_video_claim_keys(fpvos_video_out *v, int keys);
@@ -59,6 +61,14 @@ void fpvos_video_stats(const fpvos_video_out *v, uint32_t *decoded,
 /* Locks the panel to a camera with `fps` pictures a second (fpvos_panel.h). It needs fpvos_video_captured() for the pictures.
  * The panel gets its own timing back in fpvos_video_close(), or from the guard process (panel_out.h). -1: not at that rate. */
 int fpvos_video_follow(fpvos_video_out *v, unsigned fps);
+/* The camera's pictures and the screen's refreshes a second, and over how many seconds they were counted. 0: not yet */
+void fpvos_video_rates(fpvos_video_out *v, double *camera_hz, double *camera_s, double *screen_hz, double *screen_s);
+/* The picture in a box of the panel instead of its usual place: every picture scaled into FPVOS_SLOT_W x FPVOS_SLOT_H
+ * at x, y (even) by the goggles' 2D engine, at the camera's rate. on 0: back to the usual place. Returns 0 while the
+ * engine cannot do it. */
+#define FPVOS_SLOT_W 586
+#define FPVOS_SLOT_H 330
+int fpvos_video_slot(fpvos_video_out *v, int on, int x, int y);
 /* Before it is submitted: the picture with this pts_us was captured then, by the air unit's clock */
 void fpvos_video_captured(fpvos_video_out *v, uint64_t pts_us, uint64_t capture_us);
 /* `fpvos_view panel-guard`: the panel's own timing again */

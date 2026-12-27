@@ -53,7 +53,8 @@ extern "C" {
 
 /* Band-4 5.8 GHz TX gain clamp: RFIC bank-0 TX gain register 0x17 (ch0) / 0x3f (ch1) codes.
  * The live Band-4 TX table (rf_nvram + 0x914 + 4 * 0x13c = 0x73003604, idx = 70 - P[0.5 dB])
- * ends with codes 0x15..0x00 (PA state 1, ~+5.5..+0.5 dBm) and 0x14..0x04 (PA state 2, 0..-4 dBm);
+ * has codes 0x00..0x15 with no digital shift at about +6..+12 dBm nominal (0x15: +12 dBm), and ends
+ * with the same codes shifted down digitally for lower powers. None of this is measured here;
  * its high-power part (PA state 0, idx 0..58) starts at 0x41. The bench clamp stays below that.
  * (0x25/0x2d with the 0x16..0x80 table at rf_nvram + 0x354 are the RX gain, not TX.) */
 #define AR8030_S2_TX_GAIN_SAFE_MIN    0x00u

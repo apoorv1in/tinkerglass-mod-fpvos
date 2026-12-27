@@ -225,6 +225,39 @@ int main(void) {
     run(&r, 12, 1);
     assert(A.rate == 6);
 
+    /* the profiles: how high automatic goes, and how soon it steps down */
+    begin(&r, "auto", 6, 6);
+    assert(r.profile == FPVOS_PROFILE_BALANCED && fpvos_rate_top(&r, 0) == 6 && fpvos_rate_top(&r, 1) == 5);
+    r.profile = FPVOS_PROFILE_QUALITY;
+    assert(fpvos_rate_top(&r, 1) == 6);
+    r.profile = FPVOS_PROFILE_LOW;
+    assert(fpvos_rate_top(&r, 0) == 5);
+    run(&r, 3, 1);
+    assert(r.target == 5 && A.rate == 5);
+    fpvos_rate_block(&r, 5, A.now);
+    assert(r.block_us[5] == 2u * FPVOS_RATE_BLOCK_US);
+    begin(&r, "10", 6, 6); /* a fixed rate is not the profile's matter */
+    r.profile = FPVOS_PROFILE_LOW;
+    assert(fpvos_rate_top(&r, 1) == 6);
+    for (int profile = FPVOS_PROFILE_BALANCED; profile <= FPVOS_PROFILE_QUALITY; profile++) {
+        /* one failed half burst in a window: only low latency steps down */
+        uint64_t n[FPVOS_RATE_STATS] = { 0 }, bad[FPVOS_RATE_STATS] = { 0 };
+        fpvos_rate_parse(&r, "auto");
+        r.profile = profile;
+        const int stat = k_fpvos_rate[4].stat;
+        r.received = 4;
+        fpvos_rate_go(&r, 4, 1000000u);
+        r.last_block = r.fine = 1000000u;
+        uint64_t now = 1000000u;
+        for (int i = 0; i < 6 && r.target == 4; i++) {
+            now += 50000u;
+            n[stat] += 12u;
+            if (i == 0) bad[stat] += 1u;
+            (void)fpvos_rate_step(&r, now, n, bad, 1);
+        }
+        assert((r.target < 4) == (profile == FPVOS_PROFILE_LOW));
+    }
+
     /* a keyframe once a gap is over, not for a few lost ones and not while more get lost */
     fpvos_gap g = { 0 };
     assert(!fpvos_gap_over(&g, 18u, 0u) && !fpvos_gap_over(&g, 36u, 7u) && !fpvos_gap_over(&g, 54u, 7u));

@@ -6,7 +6,7 @@ $fonts = [Drawing.Text.PrivateFontCollection]::new()
 $fonts.AddFontFile((Resolve-Path (Join-Path $dir 'ChakraPetch-SemiBold.ttf')).Path)
 $family = $fonts.Families[0]
 $style = [Drawing.FontStyle]::Regular
-foreach ($s in @(@('small', 30), @('mid', 44), @('label', 12), @('note', 17), @('row', 18), @('unit', 25), @('state', 38), @('big', 56))) {
+foreach ($s in @(@('small', 30), @('mid', 44), @('label', 12), @('note', 17), @('row', 18), @('unit', 25), @('state', 38), @('big', 56), @('arena', 21), @('s19', 19), @('s20', 20), @('s23', 23), @('s36', 36))) {
     $name, $px = $s
     $em = $family.GetEmHeight($style)
     $ascent = [int][Math]::Ceiling($px * $family.GetCellAscent($style) / $em)

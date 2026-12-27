@@ -191,7 +191,7 @@ static inline uint32_t fpvos_sched_hold(uint32_t lat_total, uint32_t w, uint32_t
  * and the program must end with both 5G TX chains off. */
 #if defined(S2_BOARD_N3)
 #include "../gen/tg_fpvos_contract.h"
-/* The N3 has not been measured: keep its power low, here in the radio chip as well as in the host programs. */
+/* The N3's cap, here in the radio chip as well as in the host programs. */
 #define FPVOS_SCHED_TX_GAIN_MAX TG_S2DSP_TX_SAFE_GAIN_MAX
 #else
 #define FPVOS_SCHED_TX_GAIN_MAX 0x15u

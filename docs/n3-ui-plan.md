@@ -1,8 +1,9 @@
 # N3 flight UI: HUD, menus, navigation, theme
 
-A plan, not yet implemented. The screenshots are mockups drawn on a PC over a
-made-up sky and ground, with invented readings. Nothing here has run on the
-goggles. Open [n3-ui/screens.html](n3-ui/screens.html) to see them together.
+The plan the HUD and menu were started from, kept for reference. They have been
+built since and then aligned with kestrel-gnd, so they differ from it: for what
+is there now see [n3-todo.md](n3-todo.md). The screenshots are mockups drawn on
+a PC over a made-up sky and ground, with invented readings. Open [n3-ui/screens.html](n3-ui/screens.html) to see them together.
 
 The look follows fpvOS's ground station (`gehee/kestrel-gnd`, GPL-3.0). The
 Chakra Petch font in `service/hud_font/` is under the OFL.

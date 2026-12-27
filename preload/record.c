@@ -10,8 +10,10 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <fcntl.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include "fpvos_sym.h"
 #include "fpvos_rec_arm.h"
 #include "osd.h"
@@ -22,9 +24,15 @@ enum { IDLE = 1, STARTING, RECORDING, STOPPING };       /* media_rec_record_stat
 static const tg_host *H;
 static struct { void *(*get)(void); int (*start)(void *), (*stop)(void *), (*state)(void *); } R;
 static volatile int g_ours;     /* started during the session */
+/* The camera stream recorder is in fpvos_view and records while the guard keeps its request file (record_step) */
+static volatile int g_stream_mode, g_stream; /* the setting; a recording of it is wanted */
+static int g_asked;                          /* the guard thread's: the file was made */
+static volatile int g_failed;                /* a recording would not start */
+
+static int able(void) { return R.get || g_stream_mode; }
 
 static int state(void) { return R.get ? R.state(R.get()) : IDLE; }
-int record_runs(void) { const int s = state(); return s == STARTING || s == RECORDING; }
+int record_runs(void) { const int s = state(); return g_stream || s == STARTING || s == RECORDING; }
 
 /* With no O4 aircraft DJI's recorder is left at 50 pictures a second, and the panel gives it 60: its files then play a
  * fifth too slow and unevenly. It is set to 60 for a recording of ours and back afterwards. media_rec_param as
@@ -65,11 +73,17 @@ static void rate_set(uint32_t from, uint32_t to, int ours)
 
 static int go(int want, int by)
 {
+    if (want ? g_stream_mode : g_stream) {
+        g_stream = want;
+        TG_LOG(H, TG_INFO, "recording: camera stream %s (by %d)", want ? "start" : "stop", by);
+        return 0;
+    }
     const int s = state();
     if (s == STOPPING) return -1;
     if (want && s == IDLE) { g_idle_rounds = 0; rate_set(50u, 60u, 1); }
     const int r = want ? R.start(R.get()) : R.stop(R.get());
     if (r == 0) g_ours = want;
+    else if (want) g_failed = 1;
     TG_LOG(H, r ? TG_WARN : TG_INFO, "recording: %s (by %d, was %d): %d", want ? "start" : "stop", by, s, r);
     return r;
 }
@@ -78,7 +92,7 @@ static fpvos_rec_arm g_arm; /* the guard thread's; record_press() only takes its
 
 static int record_press(int trigger, int long_press)
 {
-    if (!R.get || !stock_osd_in_session()) return 0;
+    if (!able() || !stock_osd_in_session()) return 0;
     if (!long_press && trigger != BY_MOTOR_UP && trigger != BY_MOTOR_OFF) {
         fpvos_rec_arm_by_hand(&g_arm);
         go(!record_runs(), trigger);
@@ -100,14 +114,14 @@ __attribute__((visibility("default"))) int DuQuickBarRecordCaptureItem_configFra
 {
     static int (*real)(void *);
     if (!real) *(void **)&real = tg_sym_next("DuQuickBarRecordCaptureItem_configFrameNumber", NULL);
-    return (R.get && stock_osd_in_session()) || !real ? 0 : real(self);    /* 0: white */
+    return (able() && stock_osd_in_session()) || !real ? 0 : real(self);    /* 0: white */
 }
 
 __attribute__((visibility("default"))) void DuQuickBarRecordCaptureItem_OnSetActive(void *self, unsigned char active)
 {
     static void (*real)(void *, unsigned char);
     if (!real) *(void **)&real = tg_sym_next("DuQuickBarRecordCaptureItem_OnSetActive", NULL);
-    if (real) real(self, R.get && stock_osd_in_session() ? (unsigned char)record_runs() : active);
+    if (real) real(self, able() && stock_osd_in_session() ? (unsigned char)record_runs() : active);
 }
 
 __attribute__((visibility("default"))) void DuQuickBarRecordCaptureItem_onTap(void *self, void *sender)
@@ -118,11 +132,42 @@ __attribute__((visibility("default"))) void DuQuickBarRecordCaptureItem_onTap(vo
     else if (real) real(self, sender);
 }
 
-int record_on(void) { return R.get && record_runs(); }
+int record_on(void) { return able() && record_runs(); }
 
-void record_step(int on, int armed)
+/* "Record" in the HUD's menu: as a press of the button */
+void record_toggle(void)
 {
-    if (!R.get) return;
+    if (!able()) { g_failed = 1; return; }
+    fpvos_rec_arm_by_hand(&g_arm);
+    go(!record_runs(), BY_QUICK_BAR);
+}
+
+int record_failed(void)
+{
+    const int f = g_failed;
+    g_failed = 0;
+    return f;
+}
+
+/* The file fpvos_view records by. It removes it when it cannot record. */
+static void stream_step(int on, const char *request)
+{
+    if (!on) g_stream = 0;
+    if (g_asked && access(request, F_OK) != 0) g_failed |= g_stream, g_asked = 0, g_stream = 0;
+    else if (g_stream && !g_asked) {
+        const int fd = open(request, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+        if (fd >= 0) close(fd), g_asked = 1;
+    } else if (!g_stream && g_asked) {
+        (void)unlink(request);
+        g_asked = 0;
+    }
+}
+
+void record_step(int on, int armed, int stream_mode, const char *request)
+{
+    g_stream_mode = stream_mode;
+    stream_step(on, request);
+    if (!able()) return;
     if (state() != IDLE) g_idle_rounds = 0;
     else if (g_rate_ours && (++g_idle_rounds >= BACK_ROUNDS || !on)) { g_rate_ours = 0; rate_set(60u, 50u, 0); }
     if (on) {

@@ -660,14 +660,10 @@ static void test_n3_watchdog(void)
 }
 #endif
 
-/* The radio's own power limit: 3 on the N3, 0x15 on the Goggles 3. */
+/* The radio's own power limit: 0x15, on the N3 as on the Goggles 3. */
 static void test_tx_gain_limit(void)
 {
-#if defined(S2_BOARD_N3)
-    const uint32_t max = 3u;
-#else
     const uint32_t max = 0x15u;
-#endif
     for (uint32_t v = 0u; v < 256u; v++) {
         const uint32_t ch0[2] = { 0x7c00u, 0x1700u | v }, ch1[2] = { 0x7c00u, 0x3f00u | v };
         CHECK(fpvos_sched_spi_safe(ch0, 2u) == (v <= max));

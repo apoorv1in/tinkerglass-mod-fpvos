@@ -65,6 +65,7 @@ static void take_fc(ar8030_fc *fc, unsigned func, const uint8_t *d, size_t n) {
         fc->cells = d[0];
         fc->pack_mv = cv ? cv * 10 : d[3] * 100;
         fc->amps_ca = le16s(d + 6);
+        fc->batt_state = d[8];
         fc->heard |= AR8030_FC_BATT;
     } else if (func == 109u && n >= 4u) { /* MSP_ALTITUDE, cm */
         const int32_t cm = (int32_t)((uint32_t)d[0] | (uint32_t)d[1] << 8 | (uint32_t)d[2] << 16 | (uint32_t)d[3] << 24);
@@ -258,7 +259,7 @@ void ar8030_osd_init(ar8030_osd_parser *p) {
     if (!p) return;
     memset(p, 0, sizeof *p);
     p->air.temp_c = AR8030_NO_TEMP;
-    p->air.low_power = p->air.encoder = p->air.paused = -1;
+    p->air.low_power = p->air.camera_off = p->air.encoder = p->air.paused = -1;
     p->air.low_setting = -1;
 }
 
@@ -286,6 +287,7 @@ int ar8030_osd_push(ar8030_osd_parser *p, const uint8_t *d, size_t n) {
                 p->air.dbm = (p->air.dbm != 0.0f) ? (p->air.dbm + (cur - p->air.dbm) / 4.0f) : cur;
             }
             p->air.low_power = (len >= 30u && i + 36u <= n) ? (int8_t)(d[i + 35u] & 1u) : (int8_t)-1;
+            p->air.camera_off = (len >= 30u && i + 36u <= n) ? (int8_t)(d[i + 35u] >> 3 & 1u) : (int8_t)-1;
             const int state = len >= 30u && i + 36u <= n;
             p->air.encoder = state ? (int8_t)(d[i + 35u] >> 1 & 1u) : (int8_t)-1;
             p->air.paused = state ? (int8_t)(d[i + 35u] >> 2 & 1u) : (int8_t)-1;
@@ -376,13 +378,23 @@ static int osd_number(const uint8_t *row, int end) {
 }
 
 ar8030_osd_figures ar8030_osd_read(const ar8030_osd_screen *s) {
-    ar8030_osd_figures f = { -1, -1, -1 };
+    ar8030_osd_figures f = { -1, -1, -1, 0 };
     for (int r = 0; r < AR8030_OSD_ROWS; r++) {
         const uint8_t *row = s->cell[r];
+        /* the battery warning as fpvOS reads it (kestrel-gnd msp/msp_osd.cpp): its words, or the voltage blinking */
+        char line[AR8030_OSD_COLS + 1];
+        for (int c = 0; c < AR8030_OSD_COLS; c++) line[c] = row[c] >= 32u && row[c] <= 126u ? (char)row[c] : ' ';
+        line[AR8030_OSD_COLS] = 0;
+        if (strstr(line, "LAND NOW")) f.warn = 2;
+        else if (strstr(line, "LOW BATTERY") && f.warn < 1) f.warn = 1;
         for (int c = 0; c < AR8030_OSD_COLS; c++) {
             if (row[c] == 0x06u) { /* volts */
                 const int v = osd_number(row, c);
                 if (v >= 0 && v * 10 > f.volt_mv) f.volt_mv = v * 10;
+                if (s->attr[r][c] & 0x40u) { /* blinking */
+                    const int w = (s->attr[r][c] & 3u) == 3u ? 2 : 1;
+                    if (w > f.warn) f.warn = w;
+                }
             } else if (row[c] == 0x9au) { /* amps */
                 const int v = osd_number(row, c);
                 if (v >= 0) f.amps_ca = v;

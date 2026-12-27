@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "fpvos_menu.h"
+#include "fpvos_region.h"
 
 static ar8030_osd_parser p;
 static fpvos_menu m;
@@ -154,6 +155,31 @@ static void test_rows(void) {
 }
 
 /* what the air unit says of itself, on the INFO, SERIAL and SYSTEM tabs */
+static void test_choice_lists(void) {
+    start();
+    fpvos_menu_choices c;
+    static const int off_on[] = { FPVOS_SET_DEBUG, FPVOS_SET_ALERT_GOGGLES, FPVOS_SET_ALERT_KEY, FPVOS_SET_ALERT_PAIR,
+                                  FPVOS_SET_ALERT_START, FPVOS_SET_REC_ARM, FPVOS_SET_CROSSHAIR };
+    for (unsigned i = 0; i < sizeof off_on / sizeof off_on[0]; i++) {
+        fpvos_menu_list(&m, &w, off_on[i], &c);
+        assert(c.n == 2 && !strcmp(c.label[0], "OFF") && !strcmp(c.label[1], "ON"));
+    }
+    fpvos_menu_list(&m, &w, FPVOS_SET_HUD, &c);
+    assert(c.n == 4 && !strcmp(c.label[3], "ARENA FULL"));
+    fpvos_menu_list(&m, &w, FPVOS_SET_PICTURE, &c);
+    assert(c.n == 9 && c.value[0] == 60 && c.value[8] == 100 && c.current == 8);
+
+    /* DVR Source follows tinkerglass's Recorder until one is chosen here */
+    assert(!strcmp(find(FPVOS_TAB_DVR, "Source")->value, "FPV"));
+    m.source_default = 1;
+    assert(!strcmp(find(FPVOS_TAB_DVR, "Source")->value, "SCREEN") && find(FPVOS_TAB_DVR, "Source")->editable);
+    m.want[FPVOS_SET_SOURCE] = 0;
+    assert(!strcmp(find(FPVOS_TAB_DVR, "Source")->value, "FPV"));
+    w.recording = 1;
+    assert(find(FPVOS_TAB_DVR, "Source")->disabled);
+    w.recording = 0;
+}
+
 static void test_info_rows(void) {
     start();
     w.linked = w.can_send = 1;
@@ -172,10 +198,13 @@ static void test_info_rows(void) {
     message(0x50u, (const uint8_t *)info, sizeof info - 1u);
     assert(!strcmp(find(FPVOS_TAB_INFO, "Radio Driver")->value, "ar_libre 1.4"));
     assert(!strcmp(find(FPVOS_TAB_INFO, "Kernel")->value, "4.9"));
-    assert(find(FPVOS_TAB_INFO, "Exposure Cap") && !find(FPVOS_TAB_INFO, "Capabilities"));
-    assert(!strcmp(find(FPVOS_TAB_SERIAL, "Receiving")->value, "NO"));
+    assert(strstr(find(FPVOS_TAB_INFO, "Capabilities")->value, "Exposure Cap"));
+    assert(!strcmp(find(FPVOS_TAB_SERIAL, "Receiving")->value, "NOTHING"));
     p.air.serial_live = 1;
-    assert(!strcmp(find(FPVOS_TAB_SERIAL, "Receiving")->value, "YES"));
+    assert(!strcmp(find(FPVOS_TAB_SERIAL, "Receiving")->value, "MSP"));
+    p.air.serial_frames = 90, p.air.serial_fps = 30, p.air.serial_bytes = 4096, p.air.serial_bps = 1536;
+    assert(!strcmp(find(FPVOS_TAB_SERIAL, "Frames")->value, "90 (30/s)"));
+    assert(!strcmp(find(FPVOS_TAB_SERIAL, "Data")->value, "4 KB (1.5 KB/s)"));
     assert(find(FPVOS_TAB_SYSTEM, "Build")->value[0] != '-');
 }
 
@@ -214,7 +243,7 @@ static void test_send(void) {
 
     go(1, "Channel");
     key(FPVOS_KEY_OK, 1);
-    key(FPVOS_KEY_UP, 1); /* wraps to the last */
+    key(FPVOS_KEY_RIGHT, 5); /* the channel band stops at the ends */
     key(FPVOS_KEY_OK, 1);
     a = take_send();
     assert(a.type == FPVOS_ACT_MOVE && a.channel == 11);
@@ -232,8 +261,94 @@ static void test_send(void) {
     assert(m.stage == FPVOS_MENU_CLOSED);
 }
 
+/* HUD, theme, OSD and crosshair show while stepped; BACK and closing put the old value back */
+static void test_live(void) {
+    start();
+    fpvos_menu_act a;
+    m.side = 0, m.tab[0] = FPVOS_TAB_DISPLAY;
+    key(FPVOS_KEY_OK, 3); /* open, unfold, edit Theme */
+    assert(m.stage == FPVOS_MENU_EDIT);
+    key(FPVOS_KEY_DOWN, 1);
+    assert(m.want[FPVOS_SET_THEME] == 1 && !fpvos_menu_take(&m, &a));
+    key(FPVOS_KEY_BACK, 1);
+    assert(m.want[FPVOS_SET_THEME] == 0 && !fpvos_menu_take(&m, &a));
+    key(FPVOS_KEY_OK, 1);
+    key(FPVOS_KEY_UP, 1);
+    fpvos_menu_close(&m, &w);
+    assert(m.stage == FPVOS_MENU_CLOSED && m.want[FPVOS_SET_THEME] == 0);
+    key(FPVOS_KEY_OK, 3);
+    key(FPVOS_KEY_DOWN, 1);
+    key(FPVOS_KEY_OK, 1);
+    assert(m.want[FPVOS_SET_THEME] == 1 && fpvos_menu_take(&m, &a) && a.type == FPVOS_ACT_SAVE);
+
+    fpvos_menu_choices c;
+    fpvos_menu_list(&m, &w, FPVOS_SET_THEME, &c);
+    assert(c.n == 5 && !strcmp(c.label[0], "KESTREL") && !strcmp(c.label[4], "VIOLET"));
+    assert(find(FPVOS_TAB_DISPLAY, "Theme")->help);
+
+    /* the tabs stop at the ends */
+    key(FPVOS_KEY_LEFT, 9);
+    assert(m.tab[0] == FPVOS_TAB_HUD);
+    key(FPVOS_KEY_RIGHT, 9);
+    assert(m.tab[0] == FPVOS_TAB_SYSTEM);
+
+    /* armed: it closes at that moment, and can be opened again */
+    fpvos_menu_close(&m, &w);
+    fpvos_menu_tick(&m, &w);
+    key(FPVOS_KEY_OK, 1);
+    w.armed = 1;
+    fpvos_menu_tick(&m, &w);
+    assert(m.stage == FPVOS_MENU_CLOSED);
+    key(FPVOS_KEY_OK, 1);
+    fpvos_menu_tick(&m, &w);
+    assert(m.stage == FPVOS_MENU_PICK);
+}
+
+/* Stats: the row opens it, Up and Down change its time span, Back closes it, and so does arming */
+static void test_stats(void) {
+    start();
+    go(0, "Bind"); /* any row, to have the menu open */
+    m.stage = FPVOS_MENU_CLOSED, m.side = 0, m.tab[0] = FPVOS_TAB_SYSTEM;
+    key(FPVOS_KEY_OK, 2);
+    fpvos_menu_row rows[FPVOS_MENU_ROWS];
+    const int n = fpvos_menu_rows(&m, &w, FPVOS_TAB_SYSTEM, rows);
+    for (int i = 0; i < n && strcmp(rows[m.row].name, "Stats"); i++) key(FPVOS_KEY_DOWN, 1);
+    assert(!strcmp(rows[m.row].name, "Stats") && !m.stats_open && m.stats_window == 2);
+    const int row = m.row;
+    key(FPVOS_KEY_OK, 1);
+    assert(m.stats_open);
+    key(FPVOS_KEY_UP, 9);
+    assert(m.stats_window == 0);
+    key(FPVOS_KEY_DOWN, 9);
+    assert(m.stats_window == 4 && m.row == row);
+    key(FPVOS_KEY_BACK, 1);
+    assert(!m.stats_open && m.stage != FPVOS_MENU_CLOSED && m.row == row);
+    key(FPVOS_KEY_OK, 1);
+    assert(m.stats_open);
+    w.armed = 1;
+    fpvos_menu_tick(&m, &w);
+    assert(!m.stats_open && m.stage == FPVOS_MENU_CLOSED);
+}
+
+/* Where You Fly: an area lands on a country and zone, and the zone is kept by name */
+static void test_region(void) {
+    start();
+    const int india = fpvos_zone_find("Asia/Kolkata");
+    fpvos_menu_load(&m, "time_zone=Asia/Kolkata\namateur_licence=1\n");
+    assert(m.want[FPVOS_SET_ZONE] == india && m.want[FPVOS_SET_LICENCE] == 1);
+    char text[1024];
+    assert(fpvos_menu_save(&m, text, sizeof text) > 0);
+    assert(strstr(text, "time_zone=Asia/Kolkata\n"));
+    fpvos_menu_choices c;
+    fpvos_menu_list(&m, &w, FPVOS_SET_COUNTRY, &c);
+    assert(c.n > 1 && c.current >= 0 && !strcmp(c.label[c.current], "India"));
+    start();
+    fpvos_menu_list(&m, &w, FPVOS_SET_AREA, &c);
+    assert(c.n == fpvos_area_count + 1 && c.current == 0);
+}
+
 static void test_kept(void) {
-    char text[256];
+    char text[1024];
     start();
     fpvos_menu_load(&m, "theme=2\nev=3\nsaturation=4\nfocus=1\njunk=9\nwidth=x\n");
     assert(m.want[FPVOS_SET_THEME] == 2 && m.want[FPVOS_SET_WIDTH] == FPVOS_MENU_UNSET);
@@ -251,12 +366,57 @@ static void test_kept(void) {
     assert(!fpvos_menu_take(&m, &a));
 }
 
+/* ALERTS: what is heard by default, kept when changed, greyed without the buzzer */
+static void test_alerts(void) {
+    fpvos_menu m;
+    fpvos_menu_init(&m);
+    assert(m.want[FPVOS_SET_ALERT_KEY] == 0);
+    /* the air unit's battery and the recording: bit 0 a tone, bit 1 on the screen */
+    assert(m.want[FPVOS_SET_ALERT_AIR] == 3 && m.want[FPVOS_SET_ALERT_REC] == 3 && m.want[FPVOS_SET_ALERT_LINK] == 1);
+    assert(m.want[FPVOS_SET_ALERT_GOGGLES] == 1 && m.want[FPVOS_SET_ALERT_PAIR] == 1 && m.want[FPVOS_SET_ALERT_START] == 1);
+    assert(m.want[FPVOS_SET_HUD_SCALE] == 10 && m.want[FPVOS_SET_HUD_UP] == 0 && m.want[FPVOS_SET_CLOCK] == 0);
+    assert(m.want[FPVOS_SET_NO_SIGNAL] == 0);
+    char text[1024];
+    m.want[FPVOS_SET_ALERT_REC] = 0, m.want[FPVOS_SET_NO_SIGNAL] = 1;
+    m.want[FPVOS_SET_CLOCK] = 4, m.want[FPVOS_SET_HUD_UP] = 8, m.want[FPVOS_SET_HUD_SCALE] = 7;
+    assert(fpvos_menu_save(&m, text, sizeof text) > 0);
+    fpvos_menu back;
+    fpvos_menu_init(&back);
+    fpvos_menu_load(&back, text);
+    assert(back.want[FPVOS_SET_ALERT_REC] == 0 && back.want[FPVOS_SET_NO_SIGNAL] == 1);
+    assert(back.want[FPVOS_SET_CLOCK] == 4 && back.want[FPVOS_SET_HUD_UP] == 8 && back.want[FPVOS_SET_HUD_SCALE] == 7);
+}
+
+/* RADIO: Max MCS and Link Profile are the goggles' own, also with nothing linked, and are kept */
+static void test_link_rows(void) {
+    start();
+    assert(!strcmp(find(FPVOS_TAB_RADIO, "Max MCS")->value, "Auto") && !strcmp(find(FPVOS_TAB_RADIO, "Link Profile")->value, "BALANCED"));
+    go(0, "Max MCS");
+    key(FPVOS_KEY_OK, 1);
+    key(FPVOS_KEY_DOWN, 2);
+    key(FPVOS_KEY_OK, 1);
+    assert(m.want[FPVOS_SET_MAX_MCS] == 6);
+    go(0, "Link Profile");
+    key(FPVOS_KEY_OK, 1);
+    key(FPVOS_KEY_DOWN, 1);
+    key(FPVOS_KEY_OK, 1);
+    assert(m.want[FPVOS_SET_PROFILE] == 2 && !strcmp(find(FPVOS_TAB_RADIO, "Link Profile")->value, "QUALITY"));
+    char text[1024];
+    assert(fpvos_menu_save(&m, text, sizeof text) > 0 && strstr(text, "max_mcs=6\n") && strstr(text, "link_profile=2\n"));
+}
+
 int main(void) {
+    test_link_rows();
     test_unlinked();
     test_rows();
+    test_choice_lists();
+    test_region();
     test_info_rows();
     test_send();
     test_kept();
+    test_live();
+    test_alerts();
+    test_stats();
     printf("fpvos_menu_test: ok\n");
     return 0;
 }

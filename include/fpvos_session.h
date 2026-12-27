@@ -93,6 +93,11 @@ void fpvos_session_log_cap(void);
 
 /* The setting "Max bandwidth", MHz */
 int fpvos_setting_width(void);
+/* tinkerglass's Recorder setting as DVR Source has it: 0 the FPV stream ("Camera stream"), 1 the screen */
+int fpvos_setting_source(void);
+/* The settings "Max MCS" (an MCS, 0: no limit) and "Link Profile" (FPVOS_PROFILE_*), as the HUD's menu keeps them */
+int fpvos_setting_max_mcs(void);
+int fpvos_setting_profile(void);
 /* Where hud.conf is: what the HUD's menu chose counts before tinkerglass's settings */
 void fpvos_setting_hud(const char *data_dir);
 /* "Air unit power" and "Low power while disarmed" */

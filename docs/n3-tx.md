@@ -1,6 +1,7 @@
 # N3 transmit: what the code assumes from the Goggles 3
 
-Nothing here has been tried on an N3. **Do not transmit on an N3 until the rows below are settled**: each one is a
+Test builds with transmit on have since paired and shown video on one N3, at gain codes up to `0x15`; output power and
+timing were **not measured**, so the rows below are still unsettled. Each one is a
 Goggles 3 board fact in the upstream code (`76b21bb`; line numbers are of that commit and drift as the N3 port goes on).
 
 ## What the code does on the N3 now
@@ -226,7 +227,7 @@ OpenDJI names other registers is **unknown**.
 | TX is chain 0 (`0x10=07`, gain in `0x17`), chain 1 is `0x38`/`0x3f` | `service/ar8030_tx.c:340-366,386-394`, `service/fpvos_join.c:888-896`, `service/fpvos_cmd_txcal.c:373,413-415` | Enables and gain registers in DJI's SPI words; which antennas DJI uses (it may alternate) |
 | Output route `0x11`/`0x39 = 0x0b` | `service/ar8030_tx.c:345`, `rfic.c:591`, `fpvos_tx_sched.h:250` | SPI words if DJI writes it per burst; otherwise unobserved (set at DJI's boot) |
 | TX tank and bias values of banks 3/8 | `rfic.c:586-592`, `fpvos_tx_sched.h:238` | Not visible in a linked-state capture. Stock N3 init, or a chip read while no link depends on the bus |
-| Gain codes up to `0x15` are safe | `fpvos_tx_sched.h:206,246`, `include/ar8030_tx.h:59-60`; `contract.json:81` (3) | DJI's `0x17`/`0x3f` values give a range in use, not a safe limit: the G3 figure says nothing about the N3 PA. Start at 0 and measure output power |
+| Gain codes up to `0x15` are safe | `fpvos_tx_sched.h:206,246`, `include/ar8030_tx.h:59-60`; `contract.json` `tx_safe_gain_max` (21 = `0x15`) | DJI's `0x17`/`0x3f` values give a range in use, not a safe limit: the G3 figure says nothing about the N3 PA. Start at 0 and measure output power |
 | Muting the other chip's RX (ant 0/1) and the TX chip's (ant 2/3) during a burst | `service/ar8030_tx.c:400-401,414`, `service/fpvos_join.c:1592,1693-1694` | `20 00`/`28 00` words and their port in DJI's program. The builder refuses to mute the TX port, so port and antenna mapping must be right together |
 
 ### Timing

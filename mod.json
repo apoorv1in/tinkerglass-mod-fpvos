@@ -34,6 +34,7 @@
     "shows the air unit's OSD, bitrate and signal in DJI's own OSD, and hides what that shows of an O4 link, and its connection messages, during a session",
     "sets the air unit's power and its low power while disarmed as the settings say; the air unit remembers both",
     "keeps the goggles awake during a session",
+    "during a session draws its own HUD and menu over the video, keeps OK, Back and Up (all buttons while the menu is open) from DJI's UI, and stops DJI's dji_arhome service until it ends",
     "decodes Open8030 MAC/link traffic and displays fpvOS video on the goggles' video plane",
     "adds an fpvOS page with a channel list, pairing and settings to the tinkerglass console and a live status row on Home"
   ],
@@ -53,7 +54,13 @@
     "assets/hud_row.tgf",
     "assets/hud_unit.tgf",
     "assets/hud_state.tgf",
+    "assets/hud_arena.tgf",
+    "assets/hud_s19.tgf",
+    "assets/hud_s20.tgf",
+    "assets/hud_s23.tgf",
+    "assets/hud_s36.tgf",
     "assets/hud_font_OFL.txt",
+    "assets/idle_bg.bin",
     "assets/icon.rgba",
     "assets/tile.rgba"
   ],
@@ -62,6 +69,7 @@
       "src": [
         "preload/fpvos_preload.c",
         "preload/aircraft.c",
+        "preload/beep.c",
         "preload/clip_poll.c",
         "preload/guard.c",
         "preload/osd_feed.c",
@@ -94,6 +102,7 @@
           "service/open8030_dev.c",
           "service/ar8030_ldpc.c",
           "service/ar8030_stream.c",
+          "service/fpvos_streamrec.c",
           "service/ar8030_osd.c",
           "service/ar8030_dsp_rx.c",
           "service/ar8030_burst.c",
@@ -109,7 +118,11 @@
           "service/fpvos_join.c",
           "service/fpvos_session.c",
           "service/fpvos_menu.c",
+          "service/fpvos_region.c",
+          "service/fpvos_region_data.c",
           "service/fpvos_hud.c",
+          "service/fpvos_stats.c",
+          "service/fpvos_stats_page.c",
           "service/fpvos_osd_link.c"
         ],
         "include": [
@@ -136,6 +149,14 @@
     }
   },
   "config": {
+    "recorder": {
+      "type": "enum",
+      "label": "Recorder",
+      "default": "DJI screen",
+      "options": ["DJI screen", "Camera stream"],
+      "live": true,
+      "help": "What Record and Record on Arm make during a session. DJI screen: the goggles' own recorder, what you see with HUD and OSD, encoded again. Camera stream: the air unit's video exactly as it arrives, at its resolution and picture rate, into DJI_nnnn.MP4 on the SD card, without HUD or OSD. The OSD and readings go into a .telemetry.jsonl file beside it (fpvOS's format), to draw them on later."
+    },
     "max_bandwidth": {
       "type": "enum",
       "label": "Max bandwidth",

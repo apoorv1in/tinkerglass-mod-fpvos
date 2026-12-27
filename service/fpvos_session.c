@@ -26,6 +26,7 @@
 #include "fpvos_view_internal.h"
 #include "fpvos_channels.h"
 #include "fpvos_width.h"
+#include "fpvos_rate.h"
 #include "tg_contract.h"
 #include "tg_fpvos_contract.h"
 #include "tg_status.h"
@@ -46,9 +47,9 @@ int fpvos_run_file(char *out, size_t cap, const char *name) {
 
 /* ---- the HUD's screen layer ---- */
 
-/* On the N3 DJI's arhome service holds gfx1, the layer the HUD draws on: it is stopped for the session and started
+/* DJI's arhome service holds gfx1, the layer the HUD draws on: it is stopped for the session and started
  * again after it, as tinkerglass's PC Display does. A supervisor that is killed leaves it stopped until a restart. */
-#if TG_S2DSP_BOARD_N3 && defined(__ANDROID__)
+#if defined(__ANDROID__)
 static int g_arhome_stopped;
 
 static void arhome_pause(void) {
@@ -246,6 +247,21 @@ int fpvos_setting_width(void) {
     return mhz ? mhz : TG_FPVOS_WIDTH_DEFAULT_MHZ;
 }
 
+int fpvos_setting_source(void) {
+    char line[128];
+    return strncmp(setting(TG_FPVOS_RECORDER_KEY, line, sizeof line), "Camera", 6u) != 0;
+}
+
+int fpvos_setting_max_mcs(void) {
+    const long v = hud_value("max_mcs");
+    return v == 3 || v == 5 || v == 6 || v == 8 ? (int)v : 0;
+}
+
+int fpvos_setting_profile(void) {
+    const long v = hud_value("link_profile");
+    return v == FPVOS_PROFILE_LOW || v == FPVOS_PROFILE_QUALITY ? (int)v : FPVOS_PROFILE_BALANCED;
+}
+
 fpvos_air_want fpvos_setting_air(void) {
     char line[128];
     const int mw = atoi(setting(TG_FPVOS_AIR_POWER_KEY, line, sizeof line)); /* "Keep": 0 */
@@ -320,6 +336,7 @@ static pid_t child_start(const char *assets, int channel, int pair, int then, co
         execv("/proc/self/exe", argv);
         _exit(127);
     }
+    (void)setenv("FPVOS_RESTARTED", "1", 1); /* the next receiver of this session plays no start-up tune */
     return pid;
 }
 

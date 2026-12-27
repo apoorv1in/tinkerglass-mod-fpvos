@@ -3,6 +3,9 @@
 The on-goggles work that remains, in the order to do it. Read [n3-debug.md](n3-debug.md) first; transmit facts are in
 [n3-tx.md](n3-tx.md), the port's state in [n3.md](n3.md). None of these steps has been run unless it says so.
 
+The table and results are as of 2026-12-25. Since then the gain limit was raised from 3 to `0x15`
+(`tx_safe_gain_max`), and the installed mod has been used with transmit on ([n3.md](n3.md)).
+
 **Every step needs the owner's OK before it starts**, each time, including repeats with a changed option. Do not go to
 the next step until this one passes.
 

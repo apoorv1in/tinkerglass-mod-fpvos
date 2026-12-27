@@ -209,10 +209,10 @@ static void join_defaults(void) {
     fpvos_join_tx_defaults(&fe, &gain, TG_S2DSP_BOARD_N3);
     assert(fe.fem_bank1_en && fe.fem_bank1_tx == TG_S2DSP_FEM_5G_TX && fe.fem_bank1_rx == TG_S2DSP_FEM_5G_RX);
 #if TG_S2DSP_BOARD_N3
-    /* --tx-gain: 3 at most on the N3, 0 unless asked for */
-    assert(TG_S2DSP_TX_SAFE_GAIN_MAX == 3);
-    for (unsigned g = 0u; g < 256u; g++) assert(fpvos_tx_gain_allowed((uint8_t)g, 1) == (g <= 3u));
-    assert(gain == 0x00u && !fe.fem_bank2_en && fe.tx_off_first && fe.rx_off == 2u && !fe.rx_mute);
+    /* --tx-gain: the G3's 0x15 on the N3, at most and unless asked for */
+    assert(TG_S2DSP_TX_SAFE_GAIN_MAX == 0x15);
+    for (unsigned g = 0u; g < 256u; g++) assert(fpvos_tx_gain_allowed((uint8_t)g, 1) == (g <= 0x15u));
+    assert(gain == 0x15u && !fe.fem_bank2_en && fe.tx_off_first && fe.rx_off == 2u && !fe.rx_mute);
     assert(fe.fem_bank1_tx == 0x14u && fe.fem_bank1_rx == 0x4bu);
 #else
     assert(gain == 0x15u && fe.fem_bank2_en && !fe.tx_off_first && !fe.rx_off && fe.rx_mute);

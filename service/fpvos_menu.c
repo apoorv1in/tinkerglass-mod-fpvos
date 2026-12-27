@@ -11,6 +11,10 @@
 #include "fpvos_hud.h"
 #include "fpvos_channels.h"
 #include "fpvos_menu.h"
+#include "fpvos_stats.h"
+#include "fpvos_region.h"
+#include "fpvos_rate.h"
+#include "tg_fpvos_contract.h"
 
 #define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
@@ -31,8 +35,30 @@ static const setting_t SETTINGS[] = {
     { FPVOS_SET_OSD, "Flight controller OSD", "osd_style", 0, 0, 0 },
     { FPVOS_SET_THEME, "Theme", "theme", 0, 0, 0 },
     { FPVOS_SET_WIDTH, "Max Bandwidth", "width", 0, 0, 0 },
+    { FPVOS_SET_MAX_MCS, "Max MCS", "max_mcs", 0, 0, 0 },
+    { FPVOS_SET_PROFILE, "Link Profile", "link_profile", 0, 0, 0 },
     { FPVOS_SET_REC_ARM, "Record on Arm", "rec_on_arm", 0, 0, 0 },
     { FPVOS_SET_CROSSHAIR, "Center Crosshair", "crosshair", 0, 0, 0 },
+    { FPVOS_SET_NO_SIGNAL, "No Signal", "no_signal", 0, 0, 0 },
+    { FPVOS_SET_VOLTS, "Canopy Voltage", "volts", 0, 0, 0 },
+    { FPVOS_SET_CLOCK, "Clock", "clock", 0, 0, 0 },
+    { FPVOS_SET_HUD_UP, "HUD Height", "hud_height", 0, 0, 0 },
+    { FPVOS_SET_HUD_INSET, "HUD Inset", "hud_inset", 0, 0, 0 },
+    { FPVOS_SET_HUD_SCALE, "UI Scaling", "ui_scale", 0, 0, 0 },
+    { FPVOS_SET_DEBUG, "Debug", "debug", 0, 0, 0 },
+    { FPVOS_SET_ALERT_LINK, "Link", "alert_link", 0, 0, 0 },
+    { FPVOS_SET_ALERT_AIR, "Battery", "alert_air", 0, 0, 0 },
+    { FPVOS_SET_ALERT_GOGGLES, "Battery", "alert_goggles", 0, 0, 0 },
+    { FPVOS_SET_ALERT_REC, "Recording", "alert_rec", 0, 0, 0 },
+    { FPVOS_SET_ALERT_KEY, "Key Press", "alert_key", 0, 0, 0 },
+    { FPVOS_SET_ALERT_PAIR, "Pairing Tones", "alert_pair", 0, 0, 0 },
+    { FPVOS_SET_ALERT_START, "Startup Tone", "alert_start", 0, 0, 0 },
+    { FPVOS_SET_SOURCE, "Source", "dvr_source", 0, 0, 0 },
+    { FPVOS_SET_PICTURE, "Picture Size", "picture_size", 0, 0, 0 },
+    { FPVOS_SET_LICENCE, "Amateur Licence", "amateur_licence", 0, 0, 0 },
+    { FPVOS_SET_ZONE, "Timezone", "time_zone", 0, 0, 0 },
+    { FPVOS_SET_AREA, "Area", "", 0, 0, 0 },
+    { FPVOS_SET_COUNTRY, "Country", "", 0, 0, 0 },
     { FPVOS_SET_MAX_KBPS, "Max Bitrate", "max_kbps", 0x40u, 4, 0 },
     { FPVOS_SET_STRIPS, "Strips", "strips", 0x44u, 1, 0 },
     { FPVOS_SET_MAX_EXP, "Max Exposure", "max_exp", 0x43u, 4, 0 },
@@ -54,6 +80,8 @@ static const setting_t SETTINGS[] = {
     { FPVOS_SET_CHANNEL, "Channel", "", 0, 0, 0 },
     { FPVOS_SET_BIND, "Bind", "", 0, 0, 0 },
     { FPVOS_SET_SEARCH, "Find Air Unit", "", 0, 0, 0 },
+    { FPVOS_SET_RECORD, "Record", "", 0, 0, 0 },
+    { FPVOS_SET_STATS, "Stats", "", 0, 0, 0 },
 };
 
 static const char *const R_NO_LINK = "Connect an air unit.";
@@ -62,6 +90,7 @@ static const char *const R_NOT_HERE = "Not on this air unit.";
 static const char *const R_NO_TX = "Transmit is off in this build.";
 static const char *const R_ONE_MODE = "This air unit has this mode only.";
 static const char *const R_LATER = "Not available yet.";
+static const char *const R_NO_AREA = "Choose an area first.";
 
 static const setting_t *setting_of(int id) {
     for (int i = 0; i < COUNT(SETTINGS); i++)
@@ -193,14 +222,30 @@ static void add_levels(fpvos_menu_choices *c) {
     }
 }
 
+/* The time zone chosen, -1: none */
+static int zone_of(const fpvos_menu *m) {
+    const int32_t z = m->want[FPVOS_SET_ZONE];
+    return z >= 0 && z < fpvos_zone_count ? (int)z : -1;
+}
+
 /* The value in force, as far as known. The camera's settings are the air unit's: only its report says them. The others:
  * the report, else what was last asked. FPVOS_MENU_UNSET: not known. */
 static int32_t value_now(const fpvos_menu *m, const fpvos_menu_world *w, int id) {
     const ar8030_air_report *a = w->air;
     const int rep = w->linked && a->have_settings;
     switch (id) {
-    case FPVOS_SET_HUD: case FPVOS_SET_OSD: case FPVOS_SET_THEME: case FPVOS_SET_REC_ARM: case FPVOS_SET_CROSSHAIR: return m->want[id];
+    case FPVOS_SET_HUD: case FPVOS_SET_OSD: case FPVOS_SET_THEME: case FPVOS_SET_REC_ARM: case FPVOS_SET_CROSSHAIR:
+    case FPVOS_SET_NO_SIGNAL: case FPVOS_SET_ALERT_GOGGLES: case FPVOS_SET_MAX_MCS: case FPVOS_SET_PROFILE:
+    case FPVOS_SET_ALERT_KEY: case FPVOS_SET_ALERT_PAIR: case FPVOS_SET_ALERT_START:
+    case FPVOS_SET_VOLTS: case FPVOS_SET_CLOCK: case FPVOS_SET_HUD_UP: case FPVOS_SET_HUD_INSET: case FPVOS_SET_HUD_SCALE:
+    case FPVOS_SET_DEBUG: case FPVOS_SET_ALERT_LINK: return m->want[id];
+    case FPVOS_SET_ALERT_AIR: case FPVOS_SET_ALERT_REC: return w->no_buzzer ? m->want[id] & 2 : m->want[id];
     case FPVOS_SET_WIDTH: return m->want[id] != FPVOS_MENU_UNSET ? m->want[id] : m->width_default;
+    case FPVOS_SET_SOURCE: return m->want[id] != FPVOS_MENU_UNSET ? m->want[id] : m->source_default;
+    case FPVOS_SET_PICTURE: case FPVOS_SET_LICENCE: return m->want[id];
+    case FPVOS_SET_ZONE: return zone_of(m);
+    case FPVOS_SET_AREA: return zone_of(m) < 0 ? -1 : fpvos_zones[zone_of(m)].area;
+    case FPVOS_SET_COUNTRY: return zone_of(m) < 0 ? -1 : fpvos_zones[zone_of(m)].country;
     case FPVOS_SET_ROTATE: return rep ? a->angle != 0 : FPVOS_MENU_UNSET;
     case FPVOS_SET_SCENE: return rep ? a->scene : FPVOS_MENU_UNSET;
     case FPVOS_SET_EV: return rep ? a->ev_x10 : FPVOS_MENU_UNSET;
@@ -226,20 +271,85 @@ static int32_t value_now(const fpvos_menu *m, const fpvos_menu_world *w, int id)
 
 void fpvos_menu_list(const fpvos_menu *m, const fpvos_menu_world *w, int id, fpvos_menu_choices *c) {
     static const char *const off_on[] = { "OFF", "ON" };
+    static const char *const hud_styles[] = { "OFF", "CANOPY", "ARENA", "ARENA FULL" };
     static const char *const osd_styles[] = { "OFF", "HD", "HD SMALL", "CLASSIC", "FPVOS" };
-    static const char *const themes[] = { "Default", "Green", "Amber", "Cyan", "Magenta" };
+    static const char *const themes[] = FPVOS_HUD_THEME_NAMES;
     const ar8030_air_report *a = w->air;
     char t[24];
     c->n = 0;
     c->current = -1;
     switch (id) {
-    case FPVOS_SET_HUD: case FPVOS_SET_REC_ARM: case FPVOS_SET_CROSSHAIR: case FPVOS_SET_STANDBY: add_table(c, NULL, off_on, 2); break;
+    case FPVOS_SET_ALERT_AIR: case FPVOS_SET_ALERT_REC: { /* bit 0: beep, bit 1: on the screen */
+        static const char *const ways[] = { "OFF", "BEEP", "SCREEN", "BOTH" };
+        if (w->no_buzzer) { add(c, 0, "OFF"); add(c, 2, "SCREEN"); }
+        else add_table(c, NULL, ways, 4);
+        break;
+    }
+    case FPVOS_SET_ALERT_LINK: add(c, 0, "OFF"); add(c, 1, "SCREEN"); break;
+    case FPVOS_SET_VOLTS: add(c, 0, "PER CELL"); add(c, 1, "PACK"); break;
+    case FPVOS_SET_CLOCK: {
+        static const char *const l[] = { "OFF", "IDLE ONLY 12H", "IDLE ONLY 24H", "ON 12H", "ON 24H" };
+        add_table(c, NULL, l, COUNT(l));
+        break;
+    }
+    case FPVOS_SET_HUD_UP: case FPVOS_SET_HUD_INSET:
+        for (int v = 0; v <= 20; v += 2) {
+            snprintf(t, sizeof t, !v ? (id == FPVOS_SET_HUD_UP ? "0%%" : "OFF") : id == FPVOS_SET_HUD_UP ? "UP %d%%" : "%d%%", v);
+            add(c, v, t);
+        }
+        break;
+    case FPVOS_SET_SOURCE: add(c, 0, "FPV"); add(c, 1, "SCREEN"); break;
+    case FPVOS_SET_LICENCE: add(c, 0, "NO"); add(c, 1, "YES"); break;
+    case FPVOS_SET_AREA:
+        add(c, -1, "NOT SET");
+        for (int i = 0; i < fpvos_area_count; i++) add(c, i, fpvos_areas[i]);
+        break;
+    case FPVOS_SET_COUNTRY:
+    case FPVOS_SET_ZONE: {
+        const int z = zone_of(m);
+        if (z < 0) { add(c, -1, "NOT SET"); break; }
+        int list[FPVOS_MENU_CHOICES];
+        const int k = id == FPVOS_SET_ZONE ? fpvos_zones_in(fpvos_zones[z].area, fpvos_zones[z].country, list, FPVOS_MENU_CHOICES)
+                                           : fpvos_countries_in(fpvos_zones[z].area, list, FPVOS_MENU_CHOICES);
+        for (int i = 0; i < k; i++) add(c, list[i], id == FPVOS_SET_ZONE ? fpvos_zones[list[i]].city : fpvos_countries[list[i]].name);
+        break;
+    }
+    case FPVOS_SET_PICTURE:
+        for (int v = 60; v <= 100; v += 5) {
+            snprintf(t, sizeof t, "%d%%", v);
+            add(c, v, t);
+        }
+        break;
+    case FPVOS_SET_HUD_SCALE:
+        for (int v = 6; v <= 12; v++) {
+            snprintf(t, sizeof t, "%d.%dx", v / 10, v % 10);
+            add(c, v, t);
+        }
+        break;
+    case FPVOS_SET_HUD: add_table(c, NULL, hud_styles, COUNT(hud_styles)); break;
+    case FPVOS_SET_DEBUG:
+    case FPVOS_SET_ALERT_GOGGLES: case FPVOS_SET_ALERT_KEY:
+    case FPVOS_SET_ALERT_PAIR: case FPVOS_SET_ALERT_START:
+    case FPVOS_SET_REC_ARM: case FPVOS_SET_CROSSHAIR: case FPVOS_SET_STANDBY: add_table(c, NULL, off_on, 2); break;
     case FPVOS_SET_OSD: add_table(c, NULL, osd_styles, COUNT(osd_styles)); break;
+    case FPVOS_SET_NO_SIGNAL: add(c, 0, "IDLE SCREEN"); add(c, 1, "LAST PICTURE"); break;
     case FPVOS_SET_THEME: add_table(c, NULL, themes, COUNT(themes)); break;
     case FPVOS_SET_WIDTH: {
         static const int32_t v[] = { 5, 10, 20, 40 };
         static const char *const l[] = { "5 MHz", "10 MHz", "20 MHz", "40 MHz" };
         add_table(c, v, l, 4);
+        break;
+    }
+    case FPVOS_SET_MAX_MCS: {
+        static const int32_t v[] = { 0, 8, 6, 5, 3 };
+        static const char *const l[] = { "Auto", "MCS 8", "MCS 6", "MCS 5", "MCS 3" };
+        add_table(c, v, l, 5);
+        break;
+    }
+    case FPVOS_SET_PROFILE: {
+        static const int32_t v[] = { FPVOS_PROFILE_LOW, FPVOS_PROFILE_BALANCED, FPVOS_PROFILE_QUALITY };
+        static const char *const l[] = { "LOW LATENCY", "BALANCED", "QUALITY" };
+        add_table(c, v, l, 3);
         break;
     }
     case FPVOS_SET_MAX_KBPS: {
@@ -450,10 +560,10 @@ static void radio_rows(const fpvos_menu *m, const fpvos_menu_world *w, fpvos_men
     LATER("Channel Hop");
     control(m, w, out, n, FPVOS_SET_PWR_MODE, power);
     control(m, w, out, n, FPVOS_SET_PWR, power);
-    LATER("Max MCS");
+    control(m, w, out, n, FPVOS_SET_MAX_MCS, NULL);
     control(m, w, out, n, FPVOS_SET_WIDTH, NULL);
     reading(out, n, "VRX Radio Firmware", "OPEN8030"); /* the only one there is here */
-    LATER("Link Profile");
+    control(m, w, out, n, FPVOS_SET_PROFILE, NULL);
     control(m, w, out, n, FPVOS_SET_STANDBY, !w->linked ? R_NO_LINK : a->low_setting >= 0 ? NULL : R_NO_REPORT);
 }
 
@@ -469,7 +579,9 @@ static int air_prj(const ar8030_air_report *a) {
     return a->board == 472u ? 7 : a->board == 482u ? 4 : 0;
 }
 
-/* What the air unit has on, one row each */
+#define CAPS_LINE 28 /* characters of capability names on one row */
+
+/* What the air unit has on: the names, wrapped over as few rows as they take */
 static void capability_rows(const ar8030_air_report *a, fpvos_menu_row *out, int *n) {
     static const struct {
         uint8_t feature, flag;
@@ -483,13 +595,19 @@ static void capability_rows(const ar8030_air_report *a, fpvos_menu_row *out, int
         { 0, AR8030_AIR_PWR400, "TX Power 400mW" },                  { 0, AR8030_AIR_MAXEXP, "Exposure Cap" },
         { 0, AR8030_AIR_ANTIFLICKER, "Anti-Flicker" },
     };
-    int any = 0;
+    char line[CAPS_LINE + 1] = "";
+    int rows = 0;
     for (int i = 0; i < COUNT(caps); i++) {
         if (!(a->features & caps[i].feature) && !(a->have_info && a->flags & caps[i].flag)) continue;
-        if (!any++) row_new(out, n, "CAPABILITIES")->heading = 1;
-        reading(out, n, caps[i].name, "YES");
+        const size_t used = strlen(line);
+        if (used && used + 2u + strlen(caps[i].name) > CAPS_LINE) {
+            reading(out, n, rows++ ? "" : "Capabilities", line);
+            line[0] = 0;
+        }
+        const size_t at = strlen(line);
+        snprintf(line + at, sizeof line - at, "%s%s", at ? ", " : "", caps[i].name);
     }
-    if (!any) reading(out, n, "Capabilities", "");
+    if (*line || !rows) reading(out, n, rows ? "" : "Capabilities", line);
 }
 
 static void info_rows(const fpvos_menu_world *w, fpvos_menu_row *out, int *n) {
@@ -529,48 +647,158 @@ static void other_rows(const fpvos_menu *m, const fpvos_menu_world *w, int tab, 
         control(m, w, out, n, FPVOS_SET_HUD, NULL);
         control(m, w, out, n, FPVOS_SET_OSD, NULL);
         control(m, w, out, n, FPVOS_SET_CROSSHAIR, NULL);
-        LATER("Canopy Voltage", "Clock", "Dynamic HUD", "Trick Score", "Trick Library");
+        control(m, w, out, n, FPVOS_SET_VOLTS, NULL);
+        control(m, w, out, n, FPVOS_SET_CLOCK, NULL);
+        LATER("Dynamic HUD", "Trick Score", "Trick Library");
         break;
     case FPVOS_TAB_DISPLAY:
         control(m, w, out, n, FPVOS_SET_THEME, NULL);
-        LATER("Background Video", "Picture Size", "UI Scaling", "HUD Height", "HUD Inset", "No Signal", "#ADVANCED",
+        LATER("Background Video");
+        control(m, w, out, n, FPVOS_SET_PICTURE, NULL);
+        control(m, w, out, n, FPVOS_SET_HUD_SCALE, NULL);
+        control(m, w, out, n, FPVOS_SET_HUD_UP, NULL);
+        control(m, w, out, n, FPVOS_SET_HUD_INSET, NULL);
+        control(m, w, out, n, FPVOS_SET_NO_SIGNAL, NULL);
+        LATER("#ADVANCED",
               "Calibrate Screen", "Screen Mode", "Refresh Sync", "Sync Margin", "Frame Mode");
         break;
     case FPVOS_TAB_DVR:
-        LATER("Source");
+        control(m, w, out, n, FPVOS_SET_SOURCE, w->recording ? "Stop recording first." : NULL);
+        {
+            fpvos_menu_row *r = row_new(out, n, "Record");
+            r->id = FPVOS_SET_RECORD;
+            r->action = 1;
+            snprintf(r->value, sizeof r->value, "%s", w->recording ? "OK: STOP" : "OK: START");
+        }
         control(m, w, out, n, FPVOS_SET_REC_ARM, NULL);
-        LATER("Gallery", "Folder", "Space Left", "USB Storage", "Format DVR", "When Signal Lost");
+        LATER("Gallery");
+        reading(out, n, "Folder", w->folder);
+        {
+            char room[24] = "";
+            if (w->free_mb >= 1024) snprintf(room, sizeof room, "%d.%d GB", w->free_mb / 1024, w->free_mb % 1024 * 10 / 1024);
+            else if (w->free_mb >= 0) snprintf(room, sizeof room, "%d MB", w->free_mb);
+            reading(out, n, "Space Left", room);
+        }
+        LATER("USB Storage", "Format DVR", "When Signal Lost");
         break;
-    case FPVOS_TAB_ALERTS:
-        LATER("#AIR UNIT", "Battery", "#GOGGLES", "Battery", "Battery Type", "Battery Cells", "Voltage Offset",
-              "#OTHER", "Link", "Recording", "Key Press", "Pairing Tones", "Startup Tone");
+    case FPVOS_TAB_ALERTS: {
+        const char *const quiet = w->no_buzzer ? "The goggles' buzzer cannot be reached." : NULL;
+        row_new(out, n, "AIR UNIT")->heading = 1;
+        control(m, w, out, n, FPVOS_SET_ALERT_AIR, NULL);
+        row_new(out, n, "GOGGLES")->heading = 1;
+        control(m, w, out, n, FPVOS_SET_ALERT_GOGGLES, quiet);
+        LATER("Battery Type", "Battery Cells", "Voltage Offset");
+        row_new(out, n, "OTHER")->heading = 1;
+        control(m, w, out, n, FPVOS_SET_ALERT_LINK, NULL);
+        control(m, w, out, n, FPVOS_SET_ALERT_REC, NULL);
+        control(m, w, out, n, FPVOS_SET_ALERT_KEY, quiet);
+        control(m, w, out, n, FPVOS_SET_ALERT_PAIR, quiet);
+        control(m, w, out, n, FPVOS_SET_ALERT_START, quiet);
         break;
+    }
     case FPVOS_TAB_SYSTEM:
-        LATER("WiFi AP", "Debug", "#WHERE YOU FLY", "Amateur Licence", "Area", "Country", "Timezone");
+        LATER("WiFi AP");
+        control(m, w, out, n, FPVOS_SET_DEBUG, NULL);
+        {
+            fpvos_menu_row *r = row_new(out, n, "Stats"); /* fpvOS's latency and link graphs */
+            r->id = FPVOS_SET_STATS;
+            r->action = 1;
+            snprintf(r->value, sizeof r->value, "OK: OPEN");
+        }
+        row_new(out, n, "WHERE YOU FLY")->heading = 1;
+        control(m, w, out, n, FPVOS_SET_LICENCE, NULL);
+        control(m, w, out, n, FPVOS_SET_AREA, NULL);
+        control(m, w, out, n, FPVOS_SET_COUNTRY, zone_of(m) < 0 ? R_NO_AREA : NULL);
+        if (zone_of(m) >= 0) { /* listed only where the country has more than one zone */
+            const fpvos_zone *z = &fpvos_zones[zone_of(m)];
+            int two[2];
+            if (fpvos_zones_in(z->area, z->country, two, 2) > 1) control(m, w, out, n, FPVOS_SET_ZONE, NULL);
+        }
         row_new(out, n, "INFO")->heading = 1;
         reading(out, n, "Build", __DATE__);
-#ifdef TG_BUILD_VERSION
-        reading(out, n, "Version", TG_BUILD_VERSION);
-#else
-        reading(out, n, "Version", "");
-#endif
+        reading(out, n, "Version", TG_FPVOS_VERSION);
         reading(out, n, "Decoder", "H.265 hardware");
         break;
     case FPVOS_TAB_SERIAL: {
         const ar8030_air_report *a = w->air;
-        char frames[24] = "", data[24] = "";
+        char frames[40] = "", data[40] = "";
         if (w->linked) {
-            snprintf(frames, sizeof frames, "%u", (unsigned)a->serial_frames);
-            snprintf(data, sizeof data, "%u KB", (unsigned)(a->serial_bytes / 1024u));
+            snprintf(frames, sizeof frames, "%u (%u/s)", (unsigned)a->serial_frames, (unsigned)a->serial_fps);
+            snprintf(data, sizeof data, "%u KB (%u.%u KB/s)", (unsigned)(a->serial_bytes / 1024u), (unsigned)(a->serial_bps / 1024u),
+                     (unsigned)(a->serial_bps % 1024u * 10u / 1024u));
         }
         row_new(out, n, "FLIGHT CONTROLLER")->heading = 1;
-        reading(out, n, "Receiving", !w->linked ? "" : a->serial_live ? "YES" : "NO");
+        reading(out, n, "Receiving", !w->linked ? "" : a->serial_live ? "MSP" : "NOTHING");
         reading(out, n, "Frames", frames);
         reading(out, n, "Data", data);
         break;
     }
     default: break;
     }
+}
+
+/* What each row does, shown at the foot of the panel */
+static const char *help_of(const char *name) {
+    static const struct {
+        const char *name, *text;
+    } help[] = {
+        { "HUD", "The panels with the link, battery and flight figures, and their style." },
+        { "Flight controller OSD", "How the flight controller's own text is drawn over the picture, if at all." },
+        { "Center Crosshair", "A mark at the middle of the picture to aim by." },
+        { "Theme", "The colours of the HUD and of these menus." },
+        { "No Signal", "What shows when the picture stops: the idle screen, or the last picture held." },
+        { "Battery", "When this battery is low or critical: beeps, a warning on the screen, or both." },
+        { "Recording", "Beeps as a recording starts, stops or fails, REC on the screen, or both." },
+        { "Link", "Amber screen edges for a weak link, red for a very weak one or a stopped picture." },
+        { "Canopy Voltage", "The large voltage figure: per cell, or the whole pack." },
+        { "Clock", "The time at the top of the screen, always or only without a picture." },
+        { "UI Scaling", "Size of the HUD's panels." },
+        { "HUD Height", "Moves the HUD's panels up the screen." },
+        { "HUD Inset", "Brings the HUD's panels in from the edges, for optics that cut them off." },
+        { "Source", "What REC captures: the FPV stream, or the screen." },
+        { "Picture Size", "Shrink the whole picture if your optics clip the edges." },
+        { "Record", "Starts or stops a recording; the record button does the same." },
+        { "Folder", "Where the video as received is written. DJI's recorder has its own place." },
+        { "Space Left", "Room left there." },
+        { "Debug", "Shows processor, memory and picture rate in the top left corner." },
+        { "Amateur Licence", "Whether you hold an amateur radio licence. With it, your region's amateur band reads OK." },
+        { "Area", "Where you fly, starting with the part of the world. Sets the clock and the channel rules." },
+        { "Country", "The country you fly in: its rules for the radio's channels." },
+        { "Timezone", "Which of the country's time zones the clock shows. The channel rules are the country's either way." },
+        { "Key Press", "A click for each press in these menus." },
+        { "Pairing Tones", "Beeps while pairing waits, a long one once paired, three if it fails." },
+        { "Startup Tone", "A short tune when a session starts." },
+        { "Record on Arm", "Starts a recording when you arm and stops it when you disarm." },
+        { "Video Mode", "Picture height and rate from the camera. A higher rate shows movement sooner." },
+        { "Aspect Ratio", "16:9 fills the screen. 4:3 uses more of the sensor, with bars at the sides." },
+        { "Field of View", "How much of the sensor's width the current mode takes." },
+        { "Max Bitrate", "The most the encoder may send. AUTO follows what the link carries." },
+        { "Strips", "Sends each picture in parts, so that decoding starts before the whole of it is in." },
+        { "Max Exposure", "The longest the shutter stays open. Shorter is sharper and darker." },
+        { "Anti-Flicker", "Matches the shutter to mains lighting so that the picture does not pulse." },
+        { "Rotate", "Turns the picture over, for a camera mounted upside down." },
+        { "Scene", "The camera's colour and contrast preset." },
+        { "EV", "Makes the whole picture darker or brighter." },
+        { "White Balance", "Colour of the light. Lock keeps what Auto has found." },
+        { "Saturation", "Strength of the colours." },
+        { "Contrast", "Difference between dark and light." },
+        { "Sharpness", "Edge enhancement. High values show noise." },
+        { "3D DNR", "Noise reduction over several pictures. High values smear movement." },
+        { "Focus Mode", "How the camera focuses." },
+        { "Bind", "Pairs with an air unit. Put it in binding mode first." },
+        { "Find Air Unit", "Listens on each channel for the paired air unit." },
+        { "Channel", "Moves the air unit and the goggles to another channel." },
+        { "TX Power Mode", "FIXED stays at the level. The goggles do not steer AUTO yet." },
+        { "Max MCS", "The fastest modulation to ask for. Lower holds further and carries less." },
+        { "Link Profile", "LOW LATENCY steps down sooner. QUALITY holds high rates longer." },
+        { "TX Power", "The air unit's transmit power. More power means more heat." },
+        { "Max Bandwidth", "Widest radio channel to use. Wider carries more bitrate and reaches less far." },
+        { "VRX Radio Firmware", "The radio program these goggles run." },
+        { "Auto Standby", "The air unit sends at low power until you arm." },
+    };
+    for (int i = 0; i < COUNT(help); i++)
+        if (!strcmp(help[i].name, name)) return help[i].text;
+    return NULL;
 }
 
 int fpvos_menu_rows(const fpvos_menu *m, const fpvos_menu_world *w, int tab, fpvos_menu_row out[FPVOS_MENU_ROWS]) {
@@ -581,6 +809,8 @@ int fpvos_menu_rows(const fpvos_menu *m, const fpvos_menu_world *w, int tab, fpv
     case FPVOS_TAB_INFO: info_rows(w, out, &n); break;
     default: other_rows(m, w, tab, out, &n); break;
     }
+    for (int i = 0; i < n; i++)
+        if (!out[i].heading) out[i].help = help_of(out[i].name);
     return n;
 }
 
@@ -656,6 +886,11 @@ static void choose(fpvos_menu *m, const fpvos_menu_world *w, int id, int32_t val
         send_value(m, id, value);
         return;
     }
+    if (id == FPVOS_SET_AREA || id == FPVOS_SET_COUNTRY) {
+        const int z = id == FPVOS_SET_AREA ? fpvos_pick_area(zone_of(m), value) : fpvos_pick_country(zone_of(m), value);
+        value = z < 0 ? FPVOS_MENU_UNSET : z;
+        id = FPVOS_SET_ZONE;
+    }
     if (id < FPVOS_SET_KEPT) {
         m->want[id] = value;
         act(m, &save);
@@ -695,6 +930,25 @@ static void choose(fpvos_menu *m, const fpvos_menu_world *w, int id, int32_t val
 
 /* ---- buttons ---- */
 
+int fpvos_menu_live(int id) {
+    return id == FPVOS_SET_HUD || id == FPVOS_SET_OSD || id == FPVOS_SET_THEME || id == FPVOS_SET_CROSSHAIR ||
+           (id >= FPVOS_SET_VOLTS && id <= FPVOS_SET_ALERT_LINK);
+}
+
+/* puts back the value a live row had before it was stepped */
+static void undo(fpvos_menu *m, const fpvos_menu_world *w) {
+    if (m->stage != FPVOS_MENU_EDIT) return;
+    fpvos_menu_row rows[FPVOS_MENU_ROWS];
+    const int n = fpvos_menu_rows(m, w, m->tab[m->side], rows);
+    if (m->row >= 0 && m->row < n && fpvos_menu_live(rows[m->row].id)) m->want[rows[m->row].id] = m->before;
+}
+
+void fpvos_menu_close(fpvos_menu *m, const fpvos_menu_world *w) {
+    undo(m, w);
+    m->stats_open = 0;
+    m->stage = FPVOS_MENU_CLOSED;
+}
+
 /* The nearest row from `from` in the direction `step` that is not a heading, with wrap; `from` itself first if step is 0 */
 static int row_step(const fpvos_menu_row *rows, int n, int from, int step) {
     if (n <= 0) return 0;
@@ -715,8 +969,14 @@ static int shown_tab(fpvos_menu *m, const fpvos_menu_world *w, int *index, int t
 }
 
 void fpvos_menu_key(fpvos_menu *m, const fpvos_menu_world *w, fpvos_btn key) {
+    if (m->stats_open) { /* fpvOS's keys there: BACK or LEFT closes it, UP and DOWN change how long it looks back */
+        if (key == FPVOS_KEY_BACK || key == FPVOS_KEY_LEFT) m->stats_open = 0;
+        else if (key == FPVOS_KEY_UP && m->stats_window > 0) m->stats_window--;
+        else if (key == FPVOS_KEY_DOWN && m->stats_window < FPVOS_STATS_WINDOWS - 1) m->stats_window++;
+        return;
+    }
     if (m->stage == FPVOS_MENU_CLOSED) {
-        if (key == FPVOS_KEY_OK && !w->armed) m->stage = FPVOS_MENU_PICK;
+        if (key == FPVOS_KEY_OK) m->stage = FPVOS_MENU_PICK;
         return;
     }
     if (m->stage == FPVOS_MENU_PICK) {
@@ -749,10 +1009,21 @@ void fpvos_menu_key(fpvos_menu *m, const fpvos_menu_world *w, fpvos_btn key) {
         }
         fpvos_menu_list(m, w, r->id, &c);
         if (m->choice >= c.n) m->choice = 0;
-        if (key == FPVOS_KEY_UP) m->choice = (m->choice + c.n - 1) % c.n;
-        else if (key == FPVOS_KEY_DOWN) m->choice = (m->choice + 1) % c.n;
-        else if (key == FPVOS_KEY_BACK || key == FPVOS_KEY_LEFT) m->stage = FPVOS_MENU_BROWSE;
-        else if (key == FPVOS_KEY_OK) {
+        if (r->id == FPVOS_SET_CHANNEL && key != FPVOS_KEY_OK && key != FPVOS_KEY_BACK) {
+            /* the channel band, as fpvOS: left and right walk and stop at the ends, down goes back to the link's.
+             * Up, to the quietest, needs a measurement this receiver does not make. */
+            if (key == FPVOS_KEY_LEFT && m->choice > 0) m->choice--;
+            else if (key == FPVOS_KEY_RIGHT && m->choice + 1 < c.n) m->choice++;
+            else if (key == FPVOS_KEY_DOWN && c.current >= 0) m->choice = c.current;
+            return;
+        }
+        if (key == FPVOS_KEY_UP || key == FPVOS_KEY_DOWN) {
+            m->choice = (m->choice + (key == FPVOS_KEY_UP ? c.n - 1 : 1)) % c.n;
+            if (fpvos_menu_live(r->id)) m->want[r->id] = c.value[m->choice];
+        } else if (key == FPVOS_KEY_BACK || key == FPVOS_KEY_LEFT) {
+            undo(m, w);
+            m->stage = FPVOS_MENU_BROWSE;
+        } else if (key == FPVOS_KEY_OK) {
             choose(m, w, r->id, c.value[m->choice]);
             m->stage = FPVOS_MENU_BROWSE;
         }
@@ -763,7 +1034,9 @@ void fpvos_menu_key(fpvos_menu *m, const fpvos_menu_world *w, fpvos_btn key) {
     case FPVOS_KEY_DOWN: m->row = row_step(rows, n, m->row, 1); break;
     case FPVOS_KEY_LEFT:
     case FPVOS_KEY_RIGHT:
-        index = (index + (key == FPVOS_KEY_LEFT ? count - 1 : 1)) % count;
+        /* the tabs stop at the ends */
+        if (key == FPVOS_KEY_LEFT ? index == 0 : index == count - 1) break;
+        index += key == FPVOS_KEY_LEFT ? -1 : 1;
         m->tab[m->side] = tabs[index];
         n = fpvos_menu_rows(m, w, tabs[index], rows);
         m->row = row_step(rows, n, 0, 0);
@@ -776,10 +1049,16 @@ void fpvos_menu_key(fpvos_menu *m, const fpvos_menu_world *w, fpvos_btn key) {
         } else if (r && r->action && r->id == FPVOS_SET_SEARCH) {
             const fpvos_menu_act a = { .type = FPVOS_ACT_SEARCH };
             act(m, &a);
+        } else if (r && r->action && r->id == FPVOS_SET_STATS) {
+            m->stats_open = 1;
+        } else if (r && r->action && r->id == FPVOS_SET_RECORD) {
+            const fpvos_menu_act a = { .type = FPVOS_ACT_RECORD };
+            act(m, &a);
         } else if (r && r->editable) {
             fpvos_menu_choices c;
             fpvos_menu_list(m, w, r->id, &c);
             m->choice = c.current >= 0 ? c.current : 0;
+            if (fpvos_menu_live(r->id)) m->before = m->want[r->id];
             m->stage = FPVOS_MENU_EDIT;
         }
         break;
@@ -789,7 +1068,8 @@ void fpvos_menu_key(fpvos_menu *m, const fpvos_menu_world *w, fpvos_btn key) {
 
 void fpvos_menu_tick(fpvos_menu *m, const fpvos_menu_world *w) {
     const ar8030_air_report *a = w->air;
-    if (w->armed) m->stage = FPVOS_MENU_CLOSED;
+    if (w->armed && !m->was_armed) fpvos_menu_close(m, w); /* at the moment of arming; it can be opened again */
+    m->was_armed = w->armed;
     if (!w->linked) {
         m->resent = 0;
         return;
@@ -811,12 +1091,24 @@ void fpvos_menu_tick(fpvos_menu *m, const fpvos_menu_world *w) {
 
 void fpvos_menu_init(fpvos_menu *m) {
     memset(m, 0, sizeof *m);
+    m->stats_window = FPVOS_STATS_WINDOW_DEFAULT;
     for (int i = 0; i < FPVOS_SET_COUNT; i++) m->want[i] = FPVOS_MENU_UNSET;
     m->want[FPVOS_SET_HUD] = 1;
     m->want[FPVOS_SET_OSD] = FPVOS_OSD_FPVOS;
     m->want[FPVOS_SET_REC_ARM] = 0;
     m->want[FPVOS_SET_CROSSHAIR] = 0;
     m->want[FPVOS_SET_THEME] = 0;
+    m->want[FPVOS_SET_NO_SIGNAL] = 0;
+    m->want[FPVOS_SET_MAX_MCS] = 0;
+    m->want[FPVOS_SET_PROFILE] = FPVOS_PROFILE_BALANCED;
+    for (int id = FPVOS_SET_ALERT_AIR; id <= FPVOS_SET_ALERT_START; id++) m->want[id] = 1;
+    m->want[FPVOS_SET_ALERT_KEY] = 0;
+    m->want[FPVOS_SET_ALERT_AIR] = m->want[FPVOS_SET_ALERT_REC] = 3;
+    for (int id = FPVOS_SET_VOLTS; id <= FPVOS_SET_DEBUG; id++) m->want[id] = 0;
+    m->want[FPVOS_SET_HUD_SCALE] = 10;
+    m->want[FPVOS_SET_PICTURE] = 100;
+    m->want[FPVOS_SET_LICENCE] = 0;
+    m->want[FPVOS_SET_ALERT_LINK] = 1;
     m->side = 1;
     m->tab[1] = FPVOS_TAB_VIDEO;
     m->tab[0] = FPVOS_TAB_HUD;
@@ -828,7 +1120,10 @@ int fpvos_menu_save(const fpvos_menu *m, char *out, size_t cap) {
     out[0] = 0;
     for (int id = 0; id < FPVOS_SET_COUNT; id++) {
         if (m->want[id] == FPVOS_MENU_UNSET || !*setting_of(id)->key || setting_of(id)->cam) continue;
-        const int n = snprintf(out + used, cap - used, "%s=%d\n", setting_of(id)->key, (int)m->want[id]);
+        if (id == FPVOS_SET_ZONE && zone_of(m) < 0) continue;
+        const int n = id == FPVOS_SET_ZONE /* by name: the tables' order may change */
+            ? snprintf(out + used, cap - used, "%s=%s\n", setting_of(id)->key, fpvos_zones[zone_of(m)].name)
+            : snprintf(out + used, cap - used, "%s=%d\n", setting_of(id)->key, (int)m->want[id]);
         if (n < 0 || (size_t)n >= cap - used) return -1;
         used += (size_t)n;
     }
@@ -841,6 +1136,14 @@ void fpvos_menu_load(fpvos_menu *m, const char *text) {
             const char *key = setting_of(id)->key;
             const size_t n = strlen(key);
             if (!n || strncmp(text, key, n) || text[n] != '=') continue;
+            if (id == FPVOS_SET_ZONE) {
+                char name[48] = "";
+                const size_t len = strcspn(text + n + 1, "\r\n");
+                if (len < sizeof name) memcpy(name, text + n + 1, len);
+                const int z = fpvos_zone_find(name);
+                if (z >= 0) m->want[id] = z;
+                continue;
+            }
             char *end;
             const long v = strtol(text + n + 1, &end, 10);
             if (end != text + n + 1 && v > -100000 && v < INT32_MAX) m->want[id] = (int32_t)v;
