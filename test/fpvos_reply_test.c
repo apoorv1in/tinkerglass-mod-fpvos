@@ -678,6 +678,49 @@ static void test_link(void) {
     assert(hear(&l, 0x4205u, k_ground) == 2 && !l.bind);
 }
 
+/* The air unit is set up at each link-up as kestrel-gnd does: power, video on, configuration, keyframe, video on, power,
+ * configuration, each under its own number and repeated until the next */
+static void test_link_up(void) {
+    static const uint8_t cmds[FPVOS_LINK_UP_STEPS] = { 0x22u, 0x28u, 0x10u, 0x20u, 0x28u, 0x22u, 0x10u };
+    uint8_t packet[FPVOS_REPLY_PACKET_MAX], ctl[7], seq;
+    open8030_mac_packet p;
+    ar8030_config c;
+    ar8030_config_default(&c);
+    c.width = 1280u, c.height = 720u, c.fps = 60u, c.power_mw = 100u;
+    for (int power = 1; power >= 0; power--) {
+        fpvos_link l;
+        fpvos_link_init(&l, k_ground, 15u, 0, 7u);
+        l.up_on = 1;
+        assert(hear(&l, 1u, k_ground) == 1);
+        assert(fpvos_link_up(&l, power ? 100u : 0u, &c, 1u, 2u) == 0u);  /* not before the air unit took us */
+        assert(hear(&l, 0x4205u, k_ground) == 2);
+        uint8_t last = 0u;
+        for (unsigned i = 0; i < FPVOS_LINK_UP_STEPS; i++) {
+            if (!power && cmds[i] == 0x22u) continue;                    /* no power known: none is sent */
+            assert(fpvos_link_up(&l, power ? 100u : 0u, &c, 1u, 2u) == cmds[i]);
+            assert(fpvos_link_up(&l, 100u, &c, 1u, 2u) == 0u);           /* this one first */
+            for (int k = 0; k < (int)FPVOS_LINK_REPEAT; k++) {
+                assert(fpvos_link_commands(&l));
+                const size_t n = fpvos_link_next(&l, &seq, packet, ctl);
+                assert(n && open8030_mac_parse(packet, n, &p) == 0 && p.payload_count == 1u);
+                const uint8_t *d = p.payloads[0].data;
+                assert(p.payloads[0].port == 3u && d[6] == cmds[i]);
+                assert(!k || d[3] == last);
+                if (k == 0) {
+                    assert(!i || d[3] != last);
+                    last = d[3];
+                }
+                if (cmds[i] == 0x28u) assert(d[7] == 0u);
+                if (cmds[i] == 0x10u) assert(p.payloads[0].length == AR8030_CONFIG_LEN + 12u);
+            }
+        }
+        assert(fpvos_link_up(&l, 100u, &c, 1u, 2u) == 0u);              /* all sent */
+        assert(hear(&l, 1u, k_ground) == 1);                             /* lost: again from the start */
+        assert(hear(&l, 0x4205u, k_ground) == 2);
+        assert(fpvos_link_up(&l, 100u, &c, 1u, 2u) == cmds[0]);
+    }
+}
+
 static void test_ground(void) {
     uint8_t a[4], b[4];
     assert(fpvos_ground_from_serial("1a2b3c4d5e6f708134", 18u, a) == 0);
@@ -729,6 +772,7 @@ int main(void) {
     test_loop();
     test_rate();
     test_link();
+    test_link_up();
     test_ground();
     test_command_layout();
     printf("fpvos_reply_test: ok\n");

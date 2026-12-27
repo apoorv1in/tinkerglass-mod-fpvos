@@ -345,10 +345,7 @@ static void join_on_osd(const ar8030_osd_screen *s, void *ctx) {
     static const ar8030_osd_screen empty;
     join_ctx *c = (join_ctx *)ctx;
     if (!c->osd_seq) printf("join: osd: the first screen from the air unit\n");
-    if (c->srec) {
-        __atomic_store_n(&c->srec_osd_us, join_now_us(), __ATOMIC_RELAXED);
-        fpvos_srec_osd(c->srec, s);
-    }
+    if (c->srec) __atomic_store_n(&c->srec_osd_us, join_now_us(), __ATOMIC_RELAXED);
     if (__atomic_load_n(&c->hud_on, __ATOMIC_ACQUIRE)) { /* our HUD draws it */
         pthread_mutex_lock(&c->menu_mu);
         c->osd_screen = *s;
@@ -358,6 +355,11 @@ static void join_on_osd(const ar8030_osd_screen *s, void *ctx) {
     }
     c->osd_seq = 1;
     fpvos_osd_link_screen(&c->osd, __atomic_load_n(&c->menu.want[FPVOS_SET_OSD], __ATOMIC_RELAXED) ? s : &empty);
+}
+
+/* The camera stream recorder keeps the flight controller's messages themselves, its screen among them */
+static void join_on_msp(uint16_t cmd, const uint8_t *payload, size_t len, void *ctx) {
+    fpvos_srec_msp(((join_ctx *)ctx)->srec, cmd, payload, len);
 }
 
 /* The picture to the camera stream recorder, timed by the air unit's clock where it says, and a keyframe asked for
@@ -1083,7 +1085,7 @@ static void join_hud_values(join_ctx *c, int linked, int kbps, int quality, int 
     pthread_mutex_unlock(&c->menu_mu);
     pthread_mutex_unlock(&c->au_mu);
     /* the flight controller's, each group kept while it was heard in the last 3 s */
-    static uint64_t heard_us[5], armed_us, rec_us, tlm_us;
+    static uint64_t heard_us[5], armed_us, rec_us;
     static fpvos_hud_sag sag;
     const uint64_t now = join_now_us();
     pthread_mutex_lock(&c->rx_mu);
@@ -1160,8 +1162,8 @@ static void join_hud_values(join_ctx *c, int linked, int kbps, int quality, int 
     s->bw = !linked ? -1 : d.width_mhz == 5 ? 2 : d.width_mhz == 10 ? 3 : d.width_mhz == 20 ? 4 : d.width_mhz == 40 ? 5 : -1;
     s->dist_m = linked ? d.dist_m : -1;
     pthread_mutex_unlock(&c->menu_mu);
-    if (fpvos_srec_active(c->srec) && now - tlm_us >= 1000000u) /* the telemetry file's: once a second */
-        tlm_us = now, join_record_readings(c, &d, linked, fresh & AR8030_FC_GPS ? f.sats : -1, now);
+    if (fpvos_srec_active(c->srec)) /* the recording's telemetry track keeps what changed */
+        join_record_readings(c, &d, linked, fresh & AR8030_FC_GPS ? f.sats : -1, now);
 }
 
 /* The goggles' battery, percent charged, from the last report dji_sys wrote to the system log. -1: not known. */
@@ -2166,12 +2168,72 @@ typedef struct {
     uint64_t           mode_t;        /* last request for another, and how many */
     uint32_t           mode_asks;
     uint32_t           video_asks;  /* in a row, without any video */
+    uint64_t           up_t0, up_us; /* the link-up sequence: since when, and its last frame */
+    int                rate_asked;   /* for --video's rate, once */
+    uint64_t           enc_us;       /* at the last log line of the air unit's times */
 } join_ctl;
 
 #define MODE_EVERY_US 4000000u        /* the camera starts anew */
 #define MODE_ASKS     3u              /* then it does not have it */
 
-/* --video: ask for that size as long as pictures of another come */
+/* The settings report comes every few seconds: so long the configuration waits for it, then stock's values go */
+#define JOIN_UP_REPORT_US 3000000u
+
+/* The link-up sequence of fpvos_link.h: what it says is what the air unit last reported, what was chosen here over that */
+static void join_up(join_ctx *c, join_ctl *k, uint64_t now) {
+    if (!k->up_t0) k->up_t0 = now;
+    if (k->up_us && now - k->up_us < FPVOS_LINK_UP_US) return;
+    pthread_mutex_lock(&c->rx_mu);
+    const ar8030_air_report r = fpvos_rx_osd(c->rx)->air;
+    pthread_mutex_unlock(&c->rx_mu);
+    pthread_mutex_lock(&c->au_mu);
+    const ar8030_picture_mode seen = c->mode_seen;
+    pthread_mutex_unlock(&c->au_mu);
+    ar8030_config cfg;
+    ar8030_config_default(&cfg);
+    unsigned mw = (unsigned)fpvos_setting_air().power;
+    pthread_mutex_lock(&c->menu_mu);
+    const int32_t *want = c->menu.want;
+#define CHOSEN(id, field) if (want[id] != FPVOS_MENU_UNSET) cfg.field = (__typeof__(cfg.field))want[id]
+    CHOSEN(FPVOS_SET_SCENE, scene);
+    CHOSEN(FPVOS_SET_EV, ev_x10);
+    CHOSEN(FPVOS_SET_WB, awb);
+    CHOSEN(FPVOS_SET_SAT, saturation);
+    CHOSEN(FPVOS_SET_CONTRAST, contrast);
+    CHOSEN(FPVOS_SET_SHARP, sharpness);
+    CHOSEN(FPVOS_SET_FOCUS, focus);
+    CHOSEN(FPVOS_SET_ROTATE, angle);
+    CHOSEN(FPVOS_SET_ANTIFLICKER, flicker);
+#undef CHOSEN
+    if (want[FPVOS_SET_PWR] != FPVOS_MENU_UNSET) mw = (unsigned)want[FPVOS_SET_PWR];
+    pthread_mutex_unlock(&c->menu_mu);
+    ar8030_config_reported(&cfg, &r);
+    if (!mw) mw = r.power;
+    cfg.power_mw = (uint16_t)mw;
+    ar8030_picture_mode m = c->mode;
+    if (!m.width && r.have_settings) m = (ar8030_picture_mode){ r.width, r.height, r.fps };
+    if (!m.width) m = seen;
+    cfg.width = (uint16_t)m.width, cfg.height = (uint16_t)m.height, cfg.fps = (uint8_t)m.fps;
+    const int known = mw && m.width && m.height && m.fps && (r.have_settings || now - k->up_t0 >= JOIN_UP_REPORT_US);
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    pthread_mutex_lock(&c->s_mu);
+    const uint8_t sent = fpvos_link_up(&c->link, mw, known ? &cfg : NULL, (uint32_t)ts.tv_sec, (uint32_t)(ts.tv_nsec / 1000));
+    const unsigned step = c->link.up_step;
+    pthread_mutex_unlock(&c->s_mu);
+    if (!sent) return;
+    k->up_us = k->video_t0 = now;
+    printf("join: link up: frame %u of %u, command 0x%02x\n", step, FPVOS_LINK_UP_STEPS, sent);
+    if (sent == AR8030_CMD_CONFIG)
+        printf("join: link up: config %ux%u@%u + %ux%u@%u, %u mW, %s settings; it reports %ux%u@%u + %ux%u@%u\n", cfg.width, cfg.height,
+               cfg.fps, cfg.width1, cfg.height1, cfg.fps1, cfg.power_mw, r.have_settings ? "its own" : "our", r.width, r.height, r.fps,
+               r.width1, r.height1, r.fps1);
+}
+
+/* "100" is asked for as 120 */
+static int join_same_rate(unsigned a, unsigned b) { return a == b || ((a == 100u || a == 120u) && (b == 100u || b == 120u)); }
+
+/* --video: ask for that size as long as pictures of another come, and once for that rate */
 static void join_mode(join_ctx *c, join_ctl *k, uint64_t now) {
     pthread_mutex_lock(&c->au_mu);
     const ar8030_picture_mode is = c->mode_seen;
@@ -2179,6 +2241,15 @@ static void join_mode(join_ctx *c, join_ctl *k, uint64_t now) {
     if (!is.width) return;
     if (memcmp(&is, &k->mode_told, sizeof is) != 0) printf("join: video: %ux%u at %u\n", is.width, is.height, is.fps);
     k->mode_told = is;
+    if (k->up_us && now - k->up_us < MODE_EVERY_US) return; /* the configuration has the mode: the camera starts anew */
+    if (is.width == c->mode.width && is.height == c->mode.height && is.fps && !join_same_rate(is.fps, c->mode.fps) && !k->rate_asked) {
+        k->rate_asked = 1;
+        pthread_mutex_lock(&c->s_mu);
+        fpvos_link_ask_mode(&c->link, c->mode.width, c->mode.height, c->mode.fps);
+        pthread_mutex_unlock(&c->s_mu);
+        printf("join: video: %u pictures a second, asking for %u\n", is.fps, c->mode.fps);
+        return;
+    }
     if (c->session && (is.width != c->mode.width || is.height != c->mode.height) && k->mode_asks >= MODE_ASKS && now - k->mode_t >= MODE_EVERY_US) {
         printf("join: video: the air unit does not have it\n"); /* nothing would be shown: start again without */
         c->end = FPVOS_END_NO_MODE;
@@ -2457,7 +2528,17 @@ static void *join_ctl_worker(void *arg) {
                    c->key_runs, keys >> 8 & 0xffu, keys >> 16 & 0xffu, keys >> 24);
         }
         c->keys_was = keys;
+        if (login) k->up_t0 = 0u;
+        else join_up(c, k, now);
         if (c->mode.width && !login) join_mode(c, k, now);
+        if (!login && now - k->enc_us >= 5000000u) {
+            k->enc_us = now;
+            pthread_mutex_lock(&c->rx_mu);
+            const ar8030_air_times *t = fpvos_rx_air_times(c->rx);
+            const unsigned enc = t ? t->encoded_us : 0u, sent = t ? t->sent_us : 0u;
+            pthread_mutex_unlock(&c->rx_mu);
+            if (sent) printf("join: video: %.1f ms from capture to encoded, %.1f ms to the radio\n", enc / 1e3, sent / 1e3);
+        }
         if (login) k->video_t0 = now;
         if (!login && now - k->last_key >= JOIN_KEY_EVERY_US) {
             fpvos_rx_stats ks;
@@ -2858,6 +2939,7 @@ int cmd_join(int argc, char **argv) {
         return 1;
     }
     fpvos_link_init(&c->link, ground, ch, bind, (uint8_t)(join_now_us() >> 16));
+    c->link.up_on = c->session;
     c->pairing = bind;
     c->then_ch = -1;
     for (int i = 2; i < argc; i++)
@@ -2909,6 +2991,7 @@ int cmd_join(int argc, char **argv) {
         rcfg.on_beacon = join_on_beacon;
         rcfg.on_mac = join_on_mac;
         rcfg.on_osd = join_on_osd;
+        rcfg.on_msp = join_on_msp;
         rcfg.on_damage = join_on_damage;
         rcfg.cb_ctx = c;
         c->picture = c->session ? (int)c->menu.want[FPVOS_SET_PICTURE] : 100;

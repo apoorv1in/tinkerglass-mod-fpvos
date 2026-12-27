@@ -26,21 +26,28 @@
 #define IDLE_US      1000000u                   /* no pictures this long: what is held goes to the card */
 #define SET_MAX      256u                       /* a VPS, SPS or PPS */
 #define NOMINAL      (TIMESCALE / 60u)
-#define CELLS        (AR8030_OSD_ROWS * AR8030_OSD_COLS)
-#define SNAPSHOT     (2u * TIMESCALE)
+#define NO_VALUE     "-2147483648"              /* a reading there is none of */
+#define META_GAP     (TIMESCALE / 10u)          /* a telemetry sample every 100 ms at most */
+#define MSP_MAX      (64u * 1024u)              /* the flight controller's messages in one sample, as text */
 #define VALUES_MAX   3072u
-#define TEXT_MAX     192u
-#define HUD_BYTES    3072u                      /* a hud_v1, before it is written in hex */
+#if __has_include("tg_fpvos_contract.h")         /* the goggles built for */
+#include "tg_fpvos_contract.h"
+#endif
+#if TG_S2DSP_BOARD_N3
+#define BOARD        "zv300"
+#else
+#define BOARD        "zv902"
+#endif
 
-enum { PICTURE, SCREEN, READINGS };             /* what a queued item is */
+enum { PICTURE, MSP, READINGS };                /* what a queued item is */
 
 typedef struct { fpvos_hud_data d; fpvos_srec_more m; } readings;
 
 typedef struct au {
     struct au *next;
-    uint64_t time_us;
+    uint64_t time_us, mono_us;                  /* mono_us: when it came here */
     size_t len;
-    int kind, key;
+    int kind, key;                              /* key: a keyframe, or an MSP message's command */
     uint8_t data[];
 } au;
 
@@ -52,6 +59,7 @@ typedef struct {
 
 typedef struct { uint32_t size, dur; uint8_t key; } sample;
 typedef struct { uint64_t off; uint32_t count; } chunk;
+typedef struct { uint64_t at; uint32_t size; } meta_sample;
 
 typedef struct {
     uint8_t nal[3][SET_MAX];                    /* VPS, SPS, PPS */
@@ -88,11 +96,17 @@ struct fpvos_srec {
     chunk *chunks;
     size_t n_chunks, cap_chunks;
     uint64_t decode_time, frag_ticks, last_ticks;
-    FILE *tele;                                 /* the telemetry beside the file */
-    uint64_t snapshot_at;                       /* video time of the last one */
-    int snapshot_due;
-    uint16_t grid[CELLS];                       /* the screen and the readings as they are */
-    char values[VALUES_MAX], text[TEXT_MAX], hud[2u * HUD_BYTES + 1u];
+    uint32_t fragments;
+    /* the telemetry track */
+    buf mfrag, msp;                             /* the samples not yet on the card; the messages not yet in a sample */
+    meta_sample *meta;
+    size_t n_meta, cap_meta, meta_first;
+    chunk *mchunks;
+    size_t n_mchunks, cap_mchunks;
+    uint64_t pic_ticks, pic_mono;               /* the newest picture: its video time, and when it came */
+    uint64_t first_change, last_emit;
+    int pending;
+    char values[VALUES_MAX], sent[VALUES_MAX], mode[8], sent_mode[8]; /* the readings now, and as last written */
 };
 
 static uint64_t now_us(void)
@@ -275,35 +289,45 @@ static void stsd(buf *b, const fpvos_srec *r)
     end(b, d);
 }
 
-/* The index. whole: of all that was written; else the empty one a fragmented file begins with. */
-static void moov(buf *b, const fpvos_srec *r, int whole)
+static void mett(buf *b)
 {
-    const uint32_t dur = whole ? (uint32_t)r->decode_time : 0u, when = (uint32_t)r->created;
-    const size_t m = box(b, "moov");
+    static const char mime[] = "application/vnd.fpvos.meta+json";
+    const size_t d = full(b, "stsd", 0, 0);
+    u32(b, 1);
+    const size_t e = box(b, "mett");
+    zero(b, 6), u16(b, 1), u8(b, 0); /* no content encoding */
+    put(b, mime, sizeof mime);
+    end(b, e);
+    end(b, d);
+}
 
-    const size_t mvhd = full(b, "mvhd", 0, 0);
-    u32(b, when), u32(b, when), u32(b, TIMESCALE), u32(b, dur), u32(b, 0x10000), u16(b, 0x100), zero(b, 10);
-    matrix(b);
-    zero(b, 24), u32(b, 2);
-    end(b, mvhd);
+/* Track 1 the video, track 2 the telemetry */
+static void trak(buf *b, const fpvos_srec *r, int meta, int whole)
+{
+    const uint32_t when = (uint32_t)r->created;
+    const size_t n = !whole ? 0u : meta ? r->n_meta : r->n_samples, nc = !whole ? 0u : meta ? r->n_mchunks : r->n_chunks;
+    const chunk *const chunks = meta ? r->mchunks : r->chunks;
+    const uint32_t dur = !whole ? 0u : !meta ? (uint32_t)r->decode_time : n ? (uint32_t)r->meta[n - 1u].at + 1u : 0u;
 
-    const size_t trak = box(b, "trak");
+    const size_t t = box(b, "trak");
     const size_t tkhd = full(b, "tkhd", 0, 7);
-    u32(b, when), u32(b, when), u32(b, 1), u32(b, 0), u32(b, dur), zero(b, 16);
+    u32(b, when), u32(b, when), u32(b, meta ? 2u : 1u), u32(b, 0), u32(b, dur), zero(b, 16);
     matrix(b);
-    u32(b, (uint32_t)r->info.width << 16), u32(b, (uint32_t)r->info.height << 16);
+    u32(b, meta ? 0u : (uint32_t)r->info.width << 16), u32(b, meta ? 0u : (uint32_t)r->info.height << 16);
     end(b, tkhd);
     const size_t mdia = box(b, "mdia");
     const size_t mdhd = full(b, "mdhd", 0, 0);
     u32(b, when), u32(b, when), u32(b, TIMESCALE), u32(b, dur), u16(b, 0x55c4), u16(b, 0);
     end(b, mdhd);
     const size_t hdlr = full(b, "hdlr", 0, 0);
-    u32(b, 0), put(b, "vide", 4), zero(b, 12), put(b, "VideoHandler", 13);
+    u32(b, 0), put(b, meta ? "meta" : "vide", 4), zero(b, 12);
+    if (meta) put(b, "fpvOS meta", 11);
+    else put(b, "VideoHandler", 13);
     end(b, hdlr);
     const size_t minf = box(b, "minf");
-    const size_t vmhd = full(b, "vmhd", 0, 1);
-    zero(b, 8);
-    end(b, vmhd);
+    const size_t mhd = full(b, meta ? "nmhd" : "vmhd", 0, meta ? 0u : 1u);
+    if (!meta) zero(b, 8);
+    end(b, mhd);
     const size_t dinf = box(b, "dinf");
     const size_t dref = full(b, "dref", 0, 0);
     u32(b, 1);
@@ -312,19 +336,21 @@ static void moov(buf *b, const fpvos_srec *r, int whole)
     end(b, dref);
     end(b, dinf);
     const size_t stbl = box(b, "stbl");
-    stsd(b, r);
+    if (meta) mett(b);
+    else stsd(b, r);
 
-    const size_t n = whole ? r->n_samples : 0u, nc = whole ? r->n_chunks : 0u;
+#define LASTS(i) (!meta ? r->samples[i].dur : (i) + 1u < n ? (uint32_t)(r->meta[(i) + 1u].at - r->meta[i].at) : 1u)
     const size_t stts = full(b, "stts", 0, 0), stts_n = b->len;
     u32(b, 0);
     uint32_t runs = 0;
     for (size_t i = 0, j; i < n; i = j, runs++) {
-        for (j = i + 1; j < n && r->samples[j].dur == r->samples[i].dur; j++) { }
-        u32(b, (uint32_t)(j - i)), u32(b, r->samples[i].dur);
+        for (j = i + 1; j < n && LASTS(j) == LASTS(i); j++) { }
+        u32(b, (uint32_t)(j - i)), u32(b, LASTS(i));
     }
+#undef LASTS
     set32(b, stts_n, runs);
     end(b, stts);
-    if (whole) {
+    if (whole && !meta) {
         const size_t stss = full(b, "stss", 0, 0), stss_n = b->len;
         u32(b, 0);
         uint32_t keys = 0;
@@ -337,100 +363,54 @@ static void moov(buf *b, const fpvos_srec *r, int whole)
     u32(b, 0);
     runs = 0;
     for (size_t i = 0; i < nc; i++) {
-        if (i && r->chunks[i].count == r->chunks[i - 1].count) continue;
-        u32(b, (uint32_t)i + 1u), u32(b, r->chunks[i].count), u32(b, 1), runs++;
+        if (i && chunks[i].count == chunks[i - 1].count) continue;
+        u32(b, (uint32_t)i + 1u), u32(b, chunks[i].count), u32(b, 1), runs++;
     }
     set32(b, stsc_n, runs);
     end(b, stsc);
     const size_t stsz = full(b, "stsz", 0, 0);
     u32(b, 0), u32(b, (uint32_t)n);
-    for (size_t i = 0; i < n; i++) u32(b, r->samples[i].size);
+    for (size_t i = 0; i < n; i++) u32(b, meta ? r->meta[i].size : r->samples[i].size);
     end(b, stsz);
     const size_t co64 = full(b, "co64", 0, 0);
     u32(b, (uint32_t)nc);
-    for (size_t i = 0; i < nc; i++) u64(b, r->chunks[i].off);
+    for (size_t i = 0; i < nc; i++) u64(b, chunks[i].off);
     end(b, co64);
     end(b, stbl);
     end(b, minf);
     end(b, mdia);
-    end(b, trak);
+    end(b, t);
+}
+
+/* The index. whole: of all that was written; else the empty one a fragmented file begins with. */
+static void moov(buf *b, const fpvos_srec *r, int whole)
+{
+    const uint32_t dur = whole ? (uint32_t)r->decode_time : 0u, when = (uint32_t)r->created;
+    const size_t m = box(b, "moov");
+
+    const size_t mvhd = full(b, "mvhd", 0, 0);
+    u32(b, when), u32(b, when), u32(b, TIMESCALE), u32(b, dur), u32(b, 0x10000), u16(b, 0x100), zero(b, 10);
+    matrix(b);
+    zero(b, 24), u32(b, 3); /* the next track's number */
+    end(b, mvhd);
+    trak(b, r, 0, whole);
+    trak(b, r, 1, whole);
 
     if (!whole) {
         const size_t mvex = box(b, "mvex");
-        const size_t trex = full(b, "trex", 0, 0);
-        u32(b, 1), u32(b, 1), u32(b, 0), u32(b, 0), u32(b, 0);
-        end(b, trex);
+        for (uint32_t id = 1; id <= 2u; id++) {
+            const size_t trex = full(b, "trex", 0, 0);
+            u32(b, id), u32(b, 1), u32(b, 0), u32(b, 0), u32(b, 0);
+            end(b, trex);
+        }
         end(b, mvex);
     }
     end(b, m);
 }
 
-/* ---- the telemetry ---- */
+/* ---- the telemetry: a second track, as kestrel-gnd writes it (dvr/camera_track.cpp, dvr/rec_tracks.cpp) ---- */
 
-static unsigned long long video_us(const fpvos_srec *r) { return (unsigned long long)(r->decode_time * 100u / 9u); }
-
-static void snapshot(fpvos_srec *r)
-{
-    if (!r->tele) return;
-    fputs("{\"data\":{\"grid\":[", r->tele);
-    for (int i = 0; i < CELLS; i++) fprintf(r->tele, i ? ",%u" : "%u", r->grid[i]);
-    fputc(']', r->tele);
-    if (*r->hud) fprintf(r->tele, ",\"hud_v1\":\"%s\",\"text\":{%s}", r->hud, r->text);
-    fprintf(r->tele, ",\"values\":{%s}},\"t_us\":%llu,\"type\":\"snapshot\"}\n", r->values, video_us(r));
-    r->snapshot_at = r->decode_time;
-    r->snapshot_due = 0;
-}
-
-static void screen_changed(fpvos_srec *r, const uint8_t *data)
-{
-    uint16_t now[CELLS];
-    memcpy(now, data, sizeof now);
-    if (r->tele && !r->snapshot_due && memcmp(now, r->grid, sizeof now)) {
-        fputs("{\"data\":{\"grid_updates\":[", r->tele);
-        const char *comma = "";
-        for (int i = 0; i < CELLS; i++)
-            if (now[i] != r->grid[i]) fprintf(r->tele, "%s[%d,%u]", comma, i, now[i]), comma = ",";
-        fprintf(r->tele, "]},\"t_us\":%llu,\"type\":\"update\"}\n", video_us(r));
-    }
-    memcpy(r->grid, now, sizeof now);
-}
-
-/* ---- fpvOS's HUD block and readings, from ours ---- */
-
-/* fpvOS's icons and bullet, UTF-8 */
-#define I_DRONE    "\xee\x80\x80"
-#define I_GOGGLES  "\xee\x80\x81"
-#define I_DISTANCE "\xee\x80\x82"
-#define DOT        "\xe2\x80\xa2"
-#define NO_VALUE   "-2147483648"
-
-typedef struct { uint8_t p[HUD_BYTES]; size_t n; } packed;
-
-static void pk(packed *h, const void *p, size_t n)
-{
-    if (h->n + n > sizeof h->p) return;
-    memcpy(h->p + h->n, p, n);
-    h->n += n;
-}
-static void pk8(packed *h, unsigned v) { const uint8_t x = (uint8_t)v; pk(h, &x, 1); }
-static void pk16(packed *h, unsigned v) { pk8(h, v & 0xffu), pk8(h, v >> 8); }
-static void pk32(packed *h, uint32_t v) { pk16(h, v & 0xffffu), pk16(h, v >> 16); }
-static void pkf(packed *h, float v)
-{
-    uint32_t bits;
-    v = !(v > 0) ? 0.0f : v > 1 ? 1.0f : v;
-    memcpy(&bits, &v, 4);
-    pk32(h, bits);
-}
-static void pks(packed *h, const char *s)
-{
-    size_t n = strlen(s);
-    if (n > 128u) n = 128u;
-    pk16(h, (unsigned)n);
-    pk(h, s, n);
-}
-
-/* What may stand in a JSON string and on the HUD: the flight controller's word, without anything odd */
+/* What may stand in a JSON string: the flight controller's word, without anything odd */
 static void plain(char *out, size_t cap, const char *in, size_t len)
 {
     size_t n = 0;
@@ -439,137 +419,8 @@ static void plain(char *out, size_t cap, const char *in, size_t len)
     out[n] = 0;
 }
 
-static int hot(int c, int amber, int red) { return c == AR8030_NO_TEMP ? 0 : c >= red ? 2 : c >= amber ? 1 : 0; }
-
-typedef struct {
-    float upper_level, lower_level, state_opacity;
-    char primary[16], secondary[16], state[16], upper[16], detail1[129], detail2[129], tail[32];
-    const char *primary_unit, *secondary_unit, *lower;
-    int quiet, alert1, alert2, lower_alert;
-} panel;
-
-static void metric(packed *h, int id, int valid, int metered, float level, const char *label, const char *value, const char *unit,
-                   const char *const *scale, unsigned n)
-{
-    pk16(h, (unsigned)id), pk8(h, valid != 0), pk8(h, metered != 0);
-    pkf(h, level);
-    pks(h, label), pks(h, valid ? value : "--"), pks(h, unit);
-    pk8(h, n);
-    for (unsigned i = 0; i < n; i++) pks(h, scale[i]);
-}
-
-/* HudData as kestrel-gnd's hud_protocol.cpp packs it, filled as its hud_data.cpp does */
-static void hud_pack(packed *h, const fpvos_hud_data *d, const fpvos_srec_more *m, const char *mode)
-{
-    const int fc = d->pack_mv > 0 || mode[0] || d->have_alt || d->speed_kmh >= 0 || d->dist_m >= 0 || d->armed >= 0;
-    const int armed = d->armed == 1;
-    const int cell_mv = d->pack_mv > 0 && d->cells > 0 ? d->pack_mv / d->cells : 0;
-    const int shown_mv = cell_mv ? cell_mv : d->pack_mv;
-    const int link_warn = !m->linked || d->link_pct < 0 ? 0 : d->link_pct < 25 ? 2 : d->link_pct < 50 ? 1 : 0;
-    char rec[32] = "", power[24] = "--mW", temp[16] = "";
-    if (d->rec_s >= 0) snprintf(rec, sizeof rec, "REC %d:%02d", d->rec_s / 60, d->rec_s % 60);
-
-    panel l = { .primary = "--", .primary_unit = "", .secondary_unit = "", .upper = "CELL", .lower = "SAG", .state_opacity = 1 };
-    if (shown_mv > 0) snprintf(l.primary, sizeof l.primary, "%d.%02d", shown_mv / 1000, shown_mv % 1000 / 10), l.primary_unit = "V";
-    if (d->pack_mv > 0) snprintf(l.secondary, sizeof l.secondary, "%.1f", d->amps_ca / 100.0), l.secondary_unit = "A";
-    if (d->armed == 0) strcpy(l.state, "DISARMED");
-    else if (armed && d->flight_s >= 2) snprintf(l.state, sizeof l.state, "%d'%02d\"", d->flight_s / 60 % 1000, d->flight_s % 60);
-    else if (armed) strcpy(l.state, "ARMED");
-    l.upper_level = cell_mv > 2500 ? ((float)cell_mv - 3300.0f) / 900.0f : 0.0f;
-    l.lower_level = cell_mv ? (float)d->sag_mv / 500.0f : 0.0f;
-    size_t at = (size_t)snprintf(l.detail1, sizeof l.detail1, I_DRONE "   %s", mode);
-    if (d->dist_m >= 1000)
-        snprintf(l.detail1 + at, sizeof l.detail1 - at, "%s " I_DISTANCE " %d.%02dkm", *mode ? "  " DOT : DOT, d->dist_m / 1000,
-                 d->dist_m % 1000 / 10);
-    else if (d->dist_m >= 0)
-        snprintf(l.detail1 + at, sizeof l.detail1 - at, "%s " I_DISTANCE " %dm", *mode ? "  " DOT : DOT, d->dist_m);
-    l.quiet = !*mode && d->dist_m < 0;
-    if (d->goggles_temp_c != AR8030_NO_TEMP) snprintf(l.detail2, sizeof l.detail2, I_GOGGLES "   VRX %dC", d->goggles_temp_c);
-    else snprintf(l.detail2, sizeof l.detail2, I_GOGGLES "   VRX --C");
-    l.alert2 = hot(d->goggles_temp_c, 85, 95);
-
-    panel r = { .primary = "--", .primary_unit = "", .secondary_unit = "", .upper = "RC LQ", .lower = "VIDEO" };
-    if (d->speed_kmh >= 0) snprintf(r.primary, sizeof r.primary, "%d", d->speed_kmh), r.primary_unit = "km/h";
-    if (d->dist_m >= 0) snprintf(r.secondary, sizeof r.secondary, "%d", d->dist_m), r.secondary_unit = "m";
-    if (m->linked && d->low_power == 1) strcpy(r.state, "STANDBY"), r.state_opacity = 1;
-    r.upper_level = d->rc_lq > 0 ? (float)d->rc_lq / 100.0f : 0.0f;
-    r.lower_level = d->link_pct > 0 ? (float)d->link_pct / 100.0f : 0.0f;
-    r.lower_alert = link_warn;
-    if (d->air_mw >= 0) snprintf(power, sizeof power, "%dmW%s", d->air_mw, d->air_auto ? " AUTO" : "");
-    const int have_temp = m->linked && d->air_temp_c != AR8030_NO_TEMP, have_power = m->linked && d->air_mw > 0;
-    at = 0;
-    if (m->linked && d->mhz > 0) at = (size_t)snprintf(r.detail1, sizeof r.detail1, "VTX %d@%dMHz", d->mhz, d->width_mhz);
-    if (have_power) at += (size_t)snprintf(r.detail1 + at, sizeof r.detail1 - at, at ? " " DOT " %s" : "VTX %s", power);
-    if (have_temp) {
-        snprintf(r.detail1 + at, sizeof r.detail1 - at, at ? " " DOT " " : "VTX ");
-        snprintf(temp, sizeof temp, "%dC", d->air_temp_c);
-    }
-    snprintf(r.tail, sizeof r.tail, "%s   " I_DRONE, temp);
-    r.alert1 = have_temp ? hot(d->air_temp_c, 70, 85) : 0;
-    char rate[24] = "--", lat[16] = "--", pic[24] = "--";
-    if (m->linked && d->kbps > 50) snprintf(rate, sizeof rate, "%.1fMbps", d->kbps / 1000.0);
-    if (d->latency_ms >= 0) snprintf(lat, sizeof lat, "%dms", d->latency_ms);
-    if (d->pic_h > 0 && d->fps > 0) snprintf(pic, sizeof pic, "%dp%d", d->pic_h, d->fps);
-    else if (d->pic_h > 0) snprintf(pic, sizeof pic, "%dp", d->pic_h);
-    snprintf(r.detail2, sizeof r.detail2, "%s " DOT " %s " DOT " %s   " I_GOGGLES, rate, lat, pic);
-
-    h->n = 0;
-    pk8(h, 1), pk8(h, 1), pk8(h, 0); /* enabled, details, no status line */
-    pk32(h, 0);                      /* theme */
-    pks(h, m->linked ? "RECEIVING VIDEO" : "NO SIGNAL");
-    const panel *const both[2] = { &l, &r };
-    for (int i = 0; i < 2; i++) {
-        const panel *p = both[i];
-        pk8(h, 1), pk8(h, 0), pk8(h, fc && m->linked), pk8(h, armed), pk8(h, p->quiet);
-        const float f[8] = { 1, 1, 1, 1, 1, p->upper_level, p->lower_level, p->state_opacity };
-        for (int k = 0; k < 8; k++) pkf(h, f[k]);
-        pks(h, p->primary), pks(h, p->primary_unit), pks(h, p->secondary), pks(h, p->secondary_unit), pks(h, p->state);
-        pks(h, p->upper), pks(h, p->lower), pks(h, p->detail1), pks(h, p->detail2);
-    }
-
-    /* the same readings once more, one by one */
-    static const char *const volts_scale[4] = { "0", "10", "20", "30" }, *const pct_scale[5] = { "0", "25", "50", "75", "100" };
-    char a[32];
-    pk8(h, 0), pk16(h, 20); /* not simulated, 20 of them */
-    snprintf(a, sizeof a, "%.2f", d->pack_mv / 1000.0);
-    metric(h, 1, d->pack_mv > 0, 1, (float)d->pack_mv / 30000.0f, "PACK", a, "V", volts_scale, 4);
-    snprintf(a, sizeof a, "%.2f", d->amps_ca / 100.0);
-    metric(h, 2, d->pack_mv > 0, 0, 0, "CURRENT", a, "A", NULL, 0);
-    snprintf(a, sizeof a, "%d", d->rc_lq);
-    metric(h, 3, d->rc_lq >= 0, 1, r.upper_level, "RC LQ", a, "%", pct_scale, 5);
-    snprintf(a, sizeof a, "%d", m->mcs);
-    metric(h, 4, m->mcs > -99, 1, r.lower_level, "VIDEO MCS", a, "", NULL, 0);
-    snprintf(a, sizeof a, "%d MHz", d->mhz);
-    metric(h, 5, m->linked && d->mhz > 0, 0, 0, "FREQUENCY", a, "", NULL, 0);
-    metric(h, 6, 0, 0, 0, "RX SUPPLY", "", "V", NULL, 0);
-    snprintf(a, sizeof a, "%d", d->goggles_temp_c);
-    metric(h, 7, d->goggles_temp_c != AR8030_NO_TEMP, 0, 0, "VRX CPU", a, "C", NULL, 0);
-    metric(h, 8, 0, 0, 0, "RF TEMP RAW", "", "", NULL, 0);
-    metric(h, 9, d->armed >= 0, 0, 0, "FC STATE", armed ? "ARMED" : "DISARMED", "", NULL, 0);
-    metric(h, 10, *mode != 0, 0, 0, "MODE", mode, "", NULL, 0);
-    snprintf(a, sizeof a, "%d", d->flight_s);
-    metric(h, 11, d->flight_s >= 0, 0, 0, "FLIGHT TIMER", a, "s", NULL, 0);
-    snprintf(a, sizeof a, "%d", d->speed_kmh);
-    metric(h, 12, d->speed_kmh >= 0, 0, 0, "SPEED", a, "km/h", NULL, 0);
-    snprintf(a, sizeof a, "%d.0", d->alt_m);
-    metric(h, 13, d->have_alt, 0, 0, "ALTITUDE", a, "m", NULL, 0);
-    metric(h, 14, 0, 0, 0, "FC", "", "", NULL, 0);
-    metric(h, 15, 0, 0, 0, "FC FW", "", "", NULL, 0);
-    metric(h, 16, fc, 0, 0, "MSP FEED", "ACTIVE", "", NULL, 0);
-    metric(h, 17, 1, 0, 0, "RECEIVER LINK", m->linked ? "RF CONNECTED" : "NO SIGNAL", "", NULL, 0);
-    metric(h, 18, 0, 0, 0, "QUALITY RAW", "", "", NULL, 0);
-    metric(h, 19, 0, 0, 0, "DISTANCE RAW", "", "", NULL, 0);
-    metric(h, 20, 1, 0, 0, "UI LIMIT", "60", "Hz", NULL, 0);
-
-    pk8(h, 10); /* text size, in tenths */
-    for (int i = 0; i < 2; i++) {
-        const panel *p = both[i];
-        pks(h, p->tail), pks(h, ""), pks(h, i == 0 ? rec : "");
-        pk8(h, (unsigned)p->alert1), pk8(h, (unsigned)p->alert2), pk8(h, (unsigned)p->lower_alert), pk8(h, 0);
-    }
-}
-
-/* Every reading by fpvOS's name, with what it writes for one that is not known */
+/* Every reading by fpvOS's name, with what it writes for one that is not known. kestrel-gnd leaves imu.* and motion.* out
+ * of its recordings. One "name":number each, with a comma between and none inside. */
 static void values_json(char *out, size_t cap, const fpvos_hud_data *d, const fpvos_srec_more *m, const char *mode)
 {
     const int cell_mv = d->pack_mv > 0 && d->cells > 0 ? d->pack_mv / d->cells : 0;
@@ -594,13 +445,13 @@ static void values_json(char *out, size_t cap, const fpvos_hud_data *d, const fp
         d->rc_lq >= 0 ? d->rc_lq : 0, d->pack_mv > 0 ? d->pack_mv / 1000.0 : 0.0);
     ADD("\"flight.roll_deg\":0,\"flight.rssi_dbm\":0,\"flight.rssi_pct\":0,\"flight.sats\":%d,\"flight.speed_kmh\":%d,",
         m->sats >= 0 ? m->sats : 0, d->speed_kmh >= 0 ? d->speed_kmh : 0);
-    ADD("\"flight.timer_s\":%d,\"imu.orientation_valid\":0,\"imu.rate_valid\":0,\"link.air_live_dbm\":0,\"link.air_power_mw\":%d,",
+    ADD("\"flight.timer_s\":%d,\"link.air_live_dbm\":0,\"link.air_power_mw\":%d,",
         d->flight_s >= 0 ? d->flight_s : 0, m->linked && d->air_mw > 0 ? d->air_mw + (d->air_auto != 0) : 0);
     ADD("\"link.bandwidth_step\":%d,\"link.distance_m\":%d,\"link.link_mbps\":0,\"link.standby\":%d,\"link.video_mbps\":%.2f,", step,
         m->linked && d->dist_m >= 0 ? d->dist_m : -1, m->linked && d->low_power == 1, m->linked && d->kbps > 0 ? d->kbps / 1000.0 : 0.0);
     ADD("\"link.vtx_temperature_c\":%d,\"link.vtx_temperature_valid\":%d,\"link.warning\":%d,", have_temp ? d->air_temp_c : 0, have_temp,
         !m->linked || d->link_pct < 0 ? 0 : d->link_pct < 25 ? 2 : d->link_pct < 50 ? 1 : 0);
-    ADD("\"motion.bank_rad\":0,\"motion.dx\":0,\"motion.dy\":0,\"motion.reactivity\":0,\"osd.fresh\":%d,\"video.fps\":%d,", m->osd_fresh,
+    ADD("\"osd.fresh\":%d,\"video.fps\":%d,", m->osd_fresh,
         m->linked && d->fps > 0 ? d->fps : 0);
     ADD("\"video.fresh\":%d,\"video.height\":%d,\"video.latency_ms\":%d,\"video.width\":%d,", m->linked, m->linked ? d->pic_h : 0,
         m->linked ? d->latency_ms : -1, m->linked ? m->video_width : 0);
@@ -612,32 +463,110 @@ static void values_json(char *out, size_t cap, const fpvos_hud_data *d, const fp
 #undef ADD
 }
 
-/* The readings arrived: what of them changed goes into one "update", and into the next "snapshot" */
-static void readings_changed(fpvos_srec *r, const uint8_t *data)
+/* The video's time of something that came at mono_us */
+static uint64_t to_ticks(const fpvos_srec *r, uint64_t mono_us)
+{
+    if (!r->pic_mono) return 0;
+    if (mono_us >= r->pic_mono) return r->pic_ticks + (mono_us - r->pic_mono) * 9u / 100u;
+    const uint64_t back = (r->pic_mono - mono_us) * 9u / 100u;
+    return back > r->pic_ticks ? 0u : r->pic_ticks - back;
+}
+
+static void meta_put(fpvos_srec *r, uint64_t at, const void *p, size_t n)
+{
+    if (r->n_meta == r->cap_meta) {
+        const size_t cap = r->cap_meta ? r->cap_meta * 2u : 1024u;
+        meta_sample *m = realloc(r->meta, cap * sizeof *m);
+        if (!m) return;
+        r->meta = m, r->cap_meta = cap;
+    }
+    const size_t from = r->mfrag.len;
+    put(&r->mfrag, p, n);
+    if (r->mfrag.bad) return;
+    r->meta[r->n_meta++] = (meta_sample){ at, (uint32_t)(r->mfrag.len - from) };
+    r->last_emit = at;
+}
+
+static void text(buf *b, const char *s) { put(b, s, strlen(s)); }
+
+/* What changed since the last sample, once the video is past it (now). A sample holds the time of its first change, at
+ * least META_GAP after the one before, and never more than limit. */
+static void meta_take(fpvos_srec *r, uint64_t now, uint64_t limit)
+{
+    if (!r->pending) return;
+    uint64_t at = r->first_change;
+    if (at < r->last_emit + META_GAP) at = r->last_emit + META_GAP;
+    if (now <= at) return;
+    if (at > limit) at = limit > r->last_emit ? limit : r->last_emit + 1u;
+
+    buf j = { 0 };
+    const char *comma = "";
+    text(&j, "{");
+    for (const char *v = r->values, *was = r->sent; *v; ) {
+        const size_t n = strcspn(v, ","), m = strcspn(was, ",");
+        if (n != m || memcmp(v, was, n)) text(&j, comma), put(&j, v, n), comma = ",";
+        v += n + (v[n] == ',');
+        was += m + (was[m] == ',');
+    }
+    if (strcmp(r->mode, r->sent_mode))
+        text(&j, comma), text(&j, "\"text\":{\"flight.mode\":\""), text(&j, r->mode), text(&j, "\"}"), comma = ",";
+    if (r->msp.len) text(&j, comma), text(&j, "\"msp\":["), put(&j, r->msp.p, r->msp.len), text(&j, "]");
+    text(&j, "}");
+    if (!j.bad && j.len > 2u) meta_put(r, at, j.p, j.len);
+    free(j.p);
+    memcpy(r->sent, r->values, sizeof r->sent);
+    memcpy(r->sent_mode, r->mode, sizeof r->sent_mode);
+    r->msp.len = 0, r->msp.bad = 0;
+    r->pending = 0;
+}
+
+static void changed(fpvos_srec *r, uint64_t ticks)
+{
+    if (r->pending) return;
+    r->pending = 1;
+    r->first_change = ticks;
+}
+
+/* The flight controller's message, as it came: [video time us, command, "hex"] */
+static void msp_add(fpvos_srec *r, unsigned cmd, const uint8_t *p, size_t n, uint64_t mono_us)
+{
+    static const char hex[] = "0123456789abcdef";
+    if (r->fd < 0 || r->msp.len + 2u * n + 32u > MSP_MAX) return;
+    const uint64_t ticks = to_ticks(r, mono_us);
+    char head[48];
+    snprintf(head, sizeof head, "%s[%llu,%u,\"", r->msp.len ? "," : "", (unsigned long long)(ticks * 100u / 9u), cmd);
+    text(&r->msp, head);
+    for (size_t i = 0; i < n; i++) u8(&r->msp, (unsigned)hex[p[i] >> 4]), u8(&r->msp, (unsigned)hex[p[i] & 15u]);
+    text(&r->msp, "\"]");
+    changed(r, ticks);
+}
+
+static void readings_changed(fpvos_srec *r, const uint8_t *data, uint64_t mono_us)
 {
     readings in;
     memcpy(&in, data, sizeof in);
-    char mode[8], values[VALUES_MAX], text[TEXT_MAX], hud[2u * HUD_BYTES + 1u];
-    plain(mode, sizeof mode, in.d.mode, sizeof in.d.mode);
-    values_json(values, sizeof values, &in.d, &in.m, mode);
-    snprintf(text, sizeof text,
-             "\"clock\":\"\",\"fc.firmware\":\"\",\"fc.variant\":\"\",\"flight.mode\":\"%s\",\"vtx.firmware\":\"\",\"vtx.identity\":\"\"", mode);
-    packed p;
-    hud_pack(&p, &in.d, &in.m, mode);
-    for (size_t i = 0; i < p.n; i++) snprintf(hud + 2u * i, 3, "%02x", p.p[i]);
+    uint64_t ticks = to_ticks(r, mono_us);
+    if (ticks >= r->decode_time) ticks = r->decode_time ? r->decode_time - 1u : 0u;
+    meta_take(r, ticks, UINT64_MAX); /* what was due before these */
+    plain(r->mode, sizeof r->mode, in.d.mode, sizeof in.d.mode);
+    values_json(r->values, sizeof r->values, &in.d, &in.m, r->mode);
+    if (strcmp(r->values, r->sent) || strcmp(r->mode, r->sent_mode)) changed(r, ticks);
+}
 
-    const int new_hud = strcmp(hud, r->hud) != 0, new_text = strcmp(text, r->text) != 0, new_values = strcmp(values, r->values) != 0;
-    if (r->tele && !r->snapshot_due && (new_hud || new_text || new_values)) {
-        const char *comma = "";
-        fputs("{\"data\":{", r->tele);
-        if (new_hud) fprintf(r->tele, "\"hud_v1\":\"%s\"", hud), comma = ",";
-        if (new_text) fprintf(r->tele, "%s\"text\":{%s}", comma, text), comma = ",";
-        if (new_values) fprintf(r->tele, "%s\"values\":{%s}", comma, values);
-        fprintf(r->tele, "},\"t_us\":%llu,\"type\":\"update\"}\n", video_us(r));
-    }
-    memcpy(r->hud, hud, sizeof r->hud);
-    memcpy(r->text, text, sizeof r->text);
-    memcpy(r->values, values, sizeof r->values);
+/* The track's first sample: what the file is */
+static void meta_header(fpvos_srec *r)
+{
+    char started[48] = "null", h[512];
+    const time_t wall = time(NULL);
+    struct tm t;
+    const int valid = localtime_r(&wall, &t) && t.tm_year + 1900 >= 2024; /* unset before that */
+    if (valid) strftime(started, sizeof started, "\"%Y-%m-%dT%H:%M:%S%z\"", &t);
+    const int n = snprintf(h, sizeof h,
+                           "{\"format\":\"fpvos.recording\",\"version\":1,\"source\":\"camera\",\"hud_in_picture\":false,"
+                           "\"started\":%s,\"clock_valid\":%s,\"receiver\":{\"board\":\"" BOARD "\"},"
+                           "\"tracks\":{\"video\":1,\"gpmf\":null,\"overlay\":null,\"meta\":2}}",
+                           started, valid ? "true" : "false");
+    meta_put(r, 0, h, (size_t)n);
 }
 
 /* ---- the file ---- */
@@ -713,6 +642,12 @@ static int file_open(fpvos_srec *r)
     r->pos = 0, r->decode_time = 0, r->frag_ticks = 0;
     r->n_samples = 0, r->n_chunks = 0, r->frag_first = 0;
     r->frag.len = 0, r->frag.bad = 0;
+    r->fragments = 0;
+    r->mfrag.len = 0, r->mfrag.bad = 0, r->msp.len = 0, r->msp.bad = 0;
+    r->n_meta = 0, r->n_mchunks = 0, r->meta_first = 0;
+    r->pic_ticks = 0, r->pic_mono = 0, r->last_emit = 0;
+    r->sent[0] = 0, r->sent_mode[0] = 0;
+    r->pending = r->values[0] != 0, r->first_change = 0;
     r->created = (uint64_t)time(NULL) + 2082844800ull; /* from 1904 */
 
     buf b = { 0 };
@@ -727,63 +662,87 @@ static int file_open(fpvos_srec *r)
     const int bad = b.bad || write_all(r, b.p, b.len) != 0;
     free(b.p);
     if (bad) return -1;
-    char side[sizeof r->name + 24];
-    snprintf(side, sizeof side, "%s.telemetry.jsonl", r->name);
-    r->tele = fopen(side, "we"); /* the video is recorded without it too */
-    if (r->tele) fputs("{\"format\":\"kestrel.telemetry\",\"hud_codec\":1,\"timebase\":\"mp4_microseconds\",\"version\":1}\n", r->tele);
-    r->snapshot_at = 0, r->snapshot_due = 1;
+    meta_header(r);
     printf("join: record: %s, %dx%d\n", r->name, r->info.width, r->info.height);
     return 0;
 }
 
-/* What is held goes to the card as one fragment */
+static int chunk_room(chunk **c, size_t n, size_t *cap)
+{
+    if (n < *cap) return 0;
+    const size_t more = *cap ? *cap * 2u : 1024u;
+    chunk *q = realloc(*c, more * sizeof *q);
+    if (!q) return -1;
+    *c = q, *cap = more;
+    return 0;
+}
+
+/* A track's part of a fragment, up to its sample count. Returns where the data's offset goes. */
+static size_t traf_start(buf *b, uint32_t id, uint64_t time, uint32_t flags, size_t n, size_t *traf, size_t *trun)
+{
+    *traf = box(b, "traf");
+    const size_t tfhd = full(b, "tfhd", 0, 0x020000); /* offsets count from the moof */
+    u32(b, id);
+    end(b, tfhd);
+    const size_t tfdt = full(b, "tfdt", 1, 0);
+    u64(b, time);
+    end(b, tfdt);
+    *trun = full(b, "trun", 0, flags);
+    u32(b, (uint32_t)n);
+    const size_t offset = b->len;
+    u32(b, 0);
+    return offset;
+}
+
+/* What is held goes to the card as one fragment: the video's data, then the telemetry's */
 static int fragment(fpvos_srec *r)
 {
-    const size_t n = r->n_samples - r->frag_first;
-    if (!n) return 0;
-    if (r->n_chunks == r->cap_chunks) {
-        const size_t cap = r->cap_chunks ? r->cap_chunks * 2u : 1024u;
-        chunk *c = realloc(r->chunks, cap * sizeof *c);
-        if (!c) return -1;
-        r->chunks = c, r->cap_chunks = cap;
-    }
-    uint64_t time = r->decode_time;
-    for (size_t i = r->frag_first; i < r->n_samples; i++) time -= r->samples[i].dur;
+    const size_t n = r->n_samples - r->frag_first, nm = r->n_meta - r->meta_first;
+    if (!n && !nm) return 0;
+    if (chunk_room(&r->chunks, r->n_chunks, &r->cap_chunks) != 0 || chunk_room(&r->mchunks, r->n_mchunks, &r->cap_mchunks) != 0)
+        return -1;
 
     buf b = { 0 };
     const size_t moof = box(&b, "moof");
     const size_t mfhd = full(&b, "mfhd", 0, 0);
-    u32(&b, (uint32_t)r->n_chunks + 1u);
+    u32(&b, ++r->fragments);
     end(&b, mfhd);
-    const size_t traf = box(&b, "traf");
-    const size_t tfhd = full(&b, "tfhd", 0, 0x020000); /* offsets count from the moof */
-    u32(&b, 1);
-    end(&b, tfhd);
-    const size_t tfdt = full(&b, "tfdt", 1, 0);
-    u64(&b, time);
-    end(&b, tfdt);
-    const size_t trun = full(&b, "trun", 0, 0x000701); /* data offset; duration, size and flags of each */
-    u32(&b, (uint32_t)n);
-    const size_t offset = b.len;
-    u32(&b, 0);
-    for (size_t i = r->frag_first; i < r->n_samples; i++)
-        u32(&b, r->samples[i].dur), u32(&b, r->samples[i].size), u32(&b, r->samples[i].key ? 0x02000000u : 0x01010000u);
-    end(&b, trun);
-    end(&b, traf);
+    size_t traf, trun, offset = 0, moffset = 0;
+    if (n) {
+        uint64_t time = r->decode_time;
+        for (size_t i = r->frag_first; i < r->n_samples; i++) time -= r->samples[i].dur;
+        offset = traf_start(&b, 1, time, 0x000701, n, &traf, &trun); /* duration, size and flags of each */
+        for (size_t i = r->frag_first; i < r->n_samples; i++)
+            u32(&b, r->samples[i].dur), u32(&b, r->samples[i].size), u32(&b, r->samples[i].key ? 0x02000000u : 0x01010000u);
+        end(&b, trun);
+        end(&b, traf);
+    }
+    if (nm) { /* the next fragment states its own time, so the last one here need not know how long it lasts */
+        moffset = traf_start(&b, 2, r->meta[r->meta_first].at, 0x000301, nm, &traf, &trun);
+        for (size_t i = r->meta_first; i < r->n_meta; i++)
+            u32(&b, i + 1u < r->n_meta ? (uint32_t)(r->meta[i + 1u].at - r->meta[i].at) : 1u), u32(&b, r->meta[i].size);
+        end(&b, trun);
+        end(&b, traf);
+    }
     end(&b, moof);
-    set32(&b, offset, (uint32_t)(b.len - moof + 8u));
-    u32(&b, (uint32_t)(r->frag.len + 8u));
+    const size_t first = b.len - moof + 8u;
+    if (n) set32(&b, offset, (uint32_t)first);
+    if (nm) set32(&b, moffset, (uint32_t)(first + r->frag.len));
+    u32(&b, (uint32_t)(r->frag.len + r->mfrag.len + 8u));
     put(&b, "mdat", 4);
 
     const uint64_t data = r->pos + b.len;
-    const int bad = b.bad || r->frag.bad || write_all(r, b.p, b.len) != 0 || write_all(r, r->frag.p, r->frag.len) != 0;
+    const int bad = b.bad || r->frag.bad || r->mfrag.bad || write_all(r, b.p, b.len) != 0 ||
+                    write_all(r, r->frag.p, r->frag.len) != 0 || write_all(r, r->mfrag.p, r->mfrag.len) != 0;
     free(b.p);
     if (bad) return -1;
     (void)fdatasync(r->fd);
-    if (r->tele && fflush(r->tele) == 0) (void)fdatasync(fileno(r->tele));
-    r->chunks[r->n_chunks++] = (chunk){ data, (uint32_t)n };
+    if (n) r->chunks[r->n_chunks++] = (chunk){ data, (uint32_t)n };
+    if (nm) r->mchunks[r->n_mchunks++] = (chunk){ data + r->frag.len, (uint32_t)nm };
     r->frag_first = r->n_samples;
+    r->meta_first = r->n_meta;
     r->frag.len = 0;
+    r->mfrag.len = 0;
     r->frag_ticks = 0;
     return 0;
 }
@@ -792,6 +751,7 @@ static int fragment(fpvos_srec *r)
 static void file_close(fpvos_srec *r)
 {
     if (r->fd < 0) return;
+    if (r->decode_time) meta_take(r, UINT64_MAX, r->decode_time - 1u);
     if (fragment(r) == 0 && r->n_chunks) {
         buf b = { 0 };
         const uint64_t index = r->pos;
@@ -807,15 +767,9 @@ static void file_close(fpvos_srec *r)
     }
     (void)close(r->fd);
     r->fd = -1;
-    if (r->tele) (void)fclose(r->tele), r->tele = NULL;
     printf("join: record: closed %s, %zu pictures, %u.%u s\n", r->name, r->n_samples,
            (unsigned)(r->decode_time / TIMESCALE), (unsigned)(r->decode_time % TIMESCALE / (TIMESCALE / 10u)));
-    if (!r->n_chunks) { /* not one picture in it */
-        char side[sizeof r->name + 24];
-        snprintf(side, sizeof side, "%s.telemetry.jsonl", r->name);
-        (void)unlink(side);
-        (void)unlink(r->name);
-    }
+    if (!r->n_chunks) (void)unlink(r->name); /* not one picture in it */
 }
 
 /* The picture's NAL units with lengths, without the parameter sets, which are in the index */
@@ -870,20 +824,21 @@ static int picture(fpvos_srec *r, const au *a)
     }
     const uint32_t size = add_nals(&r->frag, a->data, a->len);
     if (!size) return 0;
-    if (r->snapshot_due || r->decode_time - r->snapshot_at >= SNAPSHOT) snapshot(r);
     const uint32_t guess = r->n_samples ? r->samples[r->n_samples - 1u].dur : NOMINAL;
     r->samples[r->n_samples++] = (sample){ size, guess, (uint8_t)(a->key != 0) };
+    r->pic_ticks = r->decode_time, r->pic_mono = a->mono_us;
     r->decode_time += guess;
     r->frag_ticks += guess;
     r->last_ticks = ticks;
+    meta_take(r, r->pic_ticks, UINT64_MAX);
     return r->frag.bad ? -1 : 0;
 }
 
 /* -1: the recording cannot go on */
 static int item(fpvos_srec *r, const au *a)
 {
-    if (a->kind == SCREEN) screen_changed(r, a->data);
-    else if (a->kind == READINGS) readings_changed(r, a->data);
+    if (a->kind == MSP) msp_add(r, (unsigned)a->key, a->data, a->len, a->mono_us);
+    else if (a->kind == READINGS) readings_changed(r, a->data, a->mono_us);
     else return picture(r, a);
     return 0;
 }
@@ -991,7 +946,7 @@ fpvos_srec *fpvos_srec_new(const char *request, const char *dir, const char *mou
 
 static void queue(fpvos_srec *r, int kind, const void *data, size_t len, int keyframe, uint64_t time_us)
 {
-    if (!r || !len || !__atomic_load_n(&r->on, __ATOMIC_ACQUIRE)) return;
+    if (!r || !__atomic_load_n(&r->on, __ATOMIC_ACQUIRE)) return;
     au *a = malloc(sizeof *a + len);
     pthread_mutex_lock(&r->mu);
     if (!a || r->queued + len > QUEUE_BYTES) {
@@ -1000,6 +955,7 @@ static void queue(fpvos_srec *r, int kind, const void *data, size_t len, int key
     } else {
         a->next = NULL;
         a->time_us = time_us;
+        a->mono_us = now_us();
         a->len = len;
         a->kind = kind;
         a->key = keyframe;
@@ -1015,16 +971,12 @@ static void queue(fpvos_srec *r, int kind, const void *data, size_t len, int key
 
 void fpvos_srec_au(fpvos_srec *r, const uint8_t *annexb, size_t len, int keyframe, uint64_t time_us)
 {
-    queue(r, PICTURE, annexb, len, keyframe, time_us);
+    if (len) queue(r, PICTURE, annexb, len, keyframe, time_us);
 }
 
-void fpvos_srec_osd(fpvos_srec *r, const ar8030_osd_screen *s)
+void fpvos_srec_msp(fpvos_srec *r, uint16_t cmd, const uint8_t *payload, size_t len)
 {
-    uint16_t grid[CELLS]; /* the font's glyph: the character, and its page */
-    for (int y = 0; y < AR8030_OSD_ROWS; y++)
-        for (int x = 0; x < AR8030_OSD_COLS; x++)
-            grid[y * AR8030_OSD_COLS + x] = (uint16_t)(s->cell[y][x] | (s->attr[y][x] & 3u) << 8);
-    queue(r, SCREEN, grid, sizeof grid, 0, 0);
+    queue(r, MSP, payload, len, cmd, 0);
 }
 
 void fpvos_srec_readings(fpvos_srec *r, const fpvos_hud_data *d, const fpvos_srec_more *more)
@@ -1053,5 +1005,9 @@ void fpvos_srec_free(fpvos_srec *r)
     free(r->frag.p);
     free(r->samples);
     free(r->chunks);
+    free(r->mfrag.p);
+    free(r->msp.p);
+    free(r->meta);
+    free(r->mchunks);
     free(r);
 }

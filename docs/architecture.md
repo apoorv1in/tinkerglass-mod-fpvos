@@ -70,9 +70,10 @@ be closed within one, and a crash of the receiver must not leave our firmware on
   it cannot record (no card, card full, a write error; `fpvos.log` says which). A thread of its own writes, a fragment
   a second, so a power cut costs about the last second; a stop adds one index and the file is an ordinary MP4. Pictures
   are timed by the air unit's capture clock. A keyframe is asked for to begin with. A new file every 3.5 GB and at a
-  change of resolution. Beside it `DJI_nnnn.MP4.telemetry.jsonl` holds the flight controller's screen (53x20 glyph
-  codes) and the HUD's readings against the video's time, in fpvOS's format, so an OSD can be drawn on later
-  (walksnail-osd-tool reads it). fpvOS's own HUD (`hud_v1`) is not in it. Not yet tried on goggles, DJI's own player
+  change of resolution. A second track in the same file holds the telemetry, as kestrel-gnd's recordings do (handler
+  `meta`, `mett`, `application/vnd.fpvos.meta+json`): a header, then the HUD's readings that changed and the flight
+  controller's raw MSP messages (the OSD among them), ten samples a second at most, against the video's time. So a HUD or
+  OSD can be drawn on later; walksnail-osd-tool does not read this track. Not yet tried on goggles, DJI's own player
   included.
 - **Recording.** The Record button leads to the goggles' own recorder (`record.c`), which ends with the session.
 - **Recovery.** `run/fpvos/radio` holds the boot id from before the radio is loaded until DJI's firmware is back. The
@@ -444,7 +445,9 @@ is too high (45 in the first session, with 3 damaged pictures).
 - **OSD and telemetry** (`ar8030_osd.c`): `FE A5` packets; type 2 is a 53x20 MSP DisplayPort screen, type 5 the air
   unit's temperature, power, standby state, and whether its encoder runs or holds the video back. The log has them once a second (`air=`).
 - **Commands to the air unit** (`ar8030_osd.c`): `FE A5` + CRC-32C; keyframe `0x20`, power `0x22`, standby `0x23`,
-  width `0x24`, rate strategy `0x25`, start video `0x28`. They go to payload port 3. After a login we send start video, then a
+  width `0x24`, rate strategy `0x25`, start video `0x28`, configuration `0x10`. They go to payload port 3. When an air unit
+  takes us we send what kestrel-gnd does, 250 ms apart: power, start video, configuration (mode, camera settings, power),
+  keyframe, start video, power, configuration. After a login we send start video, then a
   keyframe request, each in 8 replies in a row with one message number; later only keyframe requests. If no video comes for
   1 s on a link, both are sent again: when all 8 replies are lost the air unit sends idle packets and nothing else.
 - **Who asks for a keyframe.** The host for what the decoder sees: a damaged or missing picture, a queue it had to empty, no picture at all.

@@ -139,7 +139,8 @@ and 15 % skipped, at 80 % 28.9 ms and 19 % (`FPVOS_PANEL_PART`, `FPVOS_PANEL_LEA
   gives the panel its own back if `fpvos_view` is killed (tried with `kill -9`); by hand: `fpvos_view panel-guard < /dev/null`.
 - DJI's own 90 Hz mode, 1903, is 89.63 Hz and drifts through all phases every 2.7 s.
 
-**Video mode.** `join --video=1280x720@90` asks the air unit for that mode, up to three times, and shows nothing until it comes.
+**Video mode.** `join --video=1280x720@90` puts that mode into the configuration sent at link-up; if another one still comes, it
+asks for it up to three times, and shows nothing until it comes.
 The air unit keeps the mode: `--video=1920x1080@60` brings the other one back. 1280x720 is enlarged to the whole panel by the
 goggles' 2D engine (`fpvos_enlarge.h`), 2.4 ms a picture. Should that fail, the picture goes on in its own size in the middle
 (for tests: `FPVOS_ENLARGE=900` fails after 900 pictures, `0` does not enlarge). The setting "Camera resolution" passes

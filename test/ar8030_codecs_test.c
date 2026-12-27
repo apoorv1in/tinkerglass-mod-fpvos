@@ -414,7 +414,67 @@ static void test_interleaver(void) {
     assert(ar8030_interleaver(4, at) == 0);
 }
 
+static struct {
+    int n;
+    uint16_t cmd[4];
+    uint8_t len[4], first[4];
+} heard_msp;
+
+static void on_msp(uint16_t cmd, const uint8_t *payload, size_t len, void *ctx) {
+    assert(ctx == &heard_msp && heard_msp.n < 4);
+    heard_msp.cmd[heard_msp.n] = cmd;
+    heard_msp.len[heard_msp.n] = (uint8_t)len;
+    heard_msp.first[heard_msp.n++] = len ? payload[0] : 0u;
+}
+
+/* Each of the flight controller's messages with a right checksum goes to the hook, as it came; a damaged one does not */
+static void test_msp_hook(void) {
+    ar8030_osd_parser p;
+    ar8030_osd_init(&p);
+    p.on_msp = on_msp;
+    p.msp_ctx = &heard_msp;
+    uint8_t tel[64] = { 0xfe, 0xa5, 0, 0, 0, 0, 2 };
+    size_t n = 7;
+    for (int bad = 0; bad < 2; bad++) {
+        const uint8_t v1[] = { '$', 'M', '>', 2, 101, 7, 9 };
+        memcpy(tel + n, v1, sizeof v1);
+        n += sizeof v1;
+        tel[n++] = (uint8_t)((2 ^ 101 ^ 7 ^ 9) ^ bad);
+        const uint8_t v2[] = { '$', 'X', '>', 0, 130, 0, 1, 0, 42 };
+        memcpy(tel + n, v2, sizeof v2);
+        n += sizeof v2;
+        tel[n] = (uint8_t)(msp_crc8(tel + n - 6, 6) ^ bad);
+        n++;
+    }
+    tel[4] = (uint8_t)((n - 7) << 4);
+    tel[5] = (uint8_t)((n - 7) >> 4);
+    (void)ar8030_osd_push(&p, tel, n);
+    assert(heard_msp.n == 2);
+    assert(heard_msp.cmd[0] == 101 && heard_msp.len[0] == 2 && heard_msp.first[0] == 7);
+    assert(heard_msp.cmd[1] == 130 && heard_msp.len[1] == 1 && heard_msp.first[1] == 42);
+}
+
+/* The video configuration: for the same values, the frame kestrel-gnd sends (radio/ar8030_handshake.h, ar_hs_5) */
+static void test_config_frame(void) {
+    static const uint8_t want[] = {
+        0xFE, 0xA5, 0xC8, 0x05, 0xC0, 0x03, 0x10, 0x00, 0x37, 0x42, 0x93, 0x6A, 0xCE, 0x4B, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x01, 0x80, 0x07, 0x38, 0x04, 0x78, 0x00, 0x80, 0x07, 0x38, 0x04, 0x3C, 0x03, 0x03, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x05, 0x05, 0x00, 0x05, 0x01, 0x00, 0x00, 0xF5, 0x01, 0x00, 0x01, 0x03, 0x10, 0x00, 0x07,
+        0x15, 0x02, 0x30, 0x00, 0x00, 0x00, 0x00, 0x71, 0x11, 0xEC, 0x97 };
+    ar8030_config c;
+    ar8030_config_default(&c);
+    uint8_t out[sizeof want];
+    assert(ar8030_build_config(5u, &c, 0x6A934237u, 0x00024BCEu, out, sizeof out) < 0); /* no mode, no power */
+    c.width = 1920u, c.height = 1080u, c.fps = 120u;
+    assert(ar8030_build_config(5u, &c, 0x6A934237u, 0x00024BCEu, out, sizeof out) < 0); /* never a power of its own */
+    c.power_mw = 501u;
+    assert(ar8030_build_config(5u, &c, 0x6A934237u, 0x00024BCEu, out, sizeof out) == (int)sizeof want);
+    assert(!memcmp(out, want, sizeof want));
+}
+
 int main(void) {
+    test_msp_hook();
+    test_config_frame();
     test_scrambling();
     test_interleaver();
     test_ldpc_rate(AR8030_LDPC_R34, 576);

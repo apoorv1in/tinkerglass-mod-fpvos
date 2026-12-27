@@ -189,8 +189,6 @@ struct fpvos_video_out {
     int big_busy[N_SCALED];
     uint32_t big_freed[N_SCALED], big_frees; /* when each came back, in order of coming back */
     atomic_uint out_of_order; /* returns that also took older pictures back */
-    uint32_t unfinished;  /* 1280x720: pictures the decoder still wrote into after it gave them out; enlarge_worker's */
-    uint32_t written_late;/* ... and those that changed even while they were being enlarged */
 
     /* the panel locked to the camera; under mu but for `panel`, which is the refresh thread's */
     panel_out panel;
@@ -817,51 +815,6 @@ int fpvos_video_slot(fpvos_video_out *v, int on, int x, int y) {
     return can;
 }
 
-/* Some bytes of the rows round line 640, where a recording showed strips of an older picture at the
- * bottom of the enlarged one: the decoder may give a picture out before it has written all of it. */
-#define SETTLE_FROM 632
-#define SETTLE_TO   672
-#define SETTLE_US   2000
-#define SETTLE_MAX  3
-
-/* The decoder writes the memory behind the CPU's back: what is cached of it is old */
-static void forget_cached(const uint8_t *p, size_t n) {
-#if defined(__aarch64__)
-    const uintptr_t end = (uintptr_t)p + n;
-    for (uintptr_t a = (uintptr_t)p & ~(uintptr_t)63; a < end; a += 64) __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
-    __asm__ volatile("dsb sy" ::: "memory");
-#else
-    (void)p;
-    (void)n;
-#endif
-}
-
-static uint64_t bottom_sum(const fpvos_video_out *v, const void *fb) {
-    uint64_t sum = 0u;
-    for (int i = 0; i < N_FRAME_BUFS; i++) {
-        if (v->frame[i] != fb) continue;
-        for (int y = SETTLE_FROM; y < SETTLE_TO; y++) {
-            const uint8_t *row = (const uint8_t *)v->frame_va[i] + (size_t)y * (size_t)v->stride;
-            forget_cached(row, (size_t)v->w);
-            for (int x = 0; x + 8 <= v->w; x += 32) sum = sum * 31u + *(const volatile uint64_t *)(row + x);
-        }
-    }
-    return sum;
-}
-
-/* Waits until those rows stay as they are, and says what they are */
-static uint64_t settle(fpvos_video_out *v, const void *fb) {
-    uint64_t sum = bottom_sum(v, fb);
-    for (int n = 0; n < SETTLE_MAX; n++) {
-        usleep(SETTLE_US);
-        const uint64_t now = bottom_sum(v, fb);
-        if (now == sum) break;
-        if (!n) v->unfinished++;
-        sum = now;
-    }
-    return sum;
-}
-
 static void *enlarge_worker(void *arg) {
     fpvos_video_out *v = arg;
     int failed = 0;
@@ -883,10 +836,8 @@ static void *enlarge_worker(void *arg) {
         const uint64_t pts = U64(from, FRM_PTS);
         int made = 0;
         if (b >= 0) {
-            const uint64_t sum = settle(v, from);
             const int r = !slot && v->enlarge.n == v->big_limit ? -1 :
                 fpvos_enlarge_picture(&v->enlarge, v->big_frame[b], from, slot ? FPVOS_SLOT_W : v->big_w, slot ? FPVOS_SLOT_H : v->big_h);
-            if (bottom_sum(v, from) != sum) v->written_late++;
             made = !r;
             if (r) {
                 fprintf(stderr, "video_out: the 2D engine fails (%d), %s\n", r, slot ? "no picture in the box" : "the picture stays small");
@@ -1205,8 +1156,6 @@ void fpvos_video_close(fpvos_video_out *v) {
     if (hangs) fprintf(stderr, "video_out: the 2D engine or the panel does not answer\n");
     else if (v->enlarge.n)
         printf("video_out: %u pictures through the 2D engine: %.2f ms on average, %.2f at worst\n", v->enlarge.n, (double)v->enlarge.us_sum / v->enlarge.n / 1e3, v->enlarge.us_worst / 1e3);
-    if (!hangs && v->enlarge.n)
-        printf("video_out: %u pictures were not finished when the decoder gave them out, %u changed while being enlarged\n", v->unfinished, v->written_late);
 
     if (v->ret_started) pthread_join(v->ret_thread, NULL);
     if (atomic_load(&v->out_of_order)) printf("video_out: %u display returns also took older pictures back\n", atomic_load(&v->out_of_order));

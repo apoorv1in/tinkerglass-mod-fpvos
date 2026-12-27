@@ -155,7 +155,7 @@
       "default": "DJI screen",
       "options": ["DJI screen", "Camera stream"],
       "live": true,
-      "help": "What Record and Record on Arm make during a session. DJI screen: the goggles' own recorder, what you see with HUD and OSD, encoded again. Camera stream: the air unit's video exactly as it arrives, at its resolution and picture rate, into DJI_nnnn.MP4 on the SD card, without HUD or OSD. The OSD and readings go into a .telemetry.jsonl file beside it (fpvOS's format), to draw them on later."
+      "help": "What Record and Record on Arm make during a session. DJI screen: the goggles' own recorder, what you see with HUD and OSD, encoded again. Camera stream: the air unit's video exactly as it arrives, at its resolution and picture rate, into DJI_nnnn.MP4 on the SD card, without HUD or OSD. The flight controller's OSD messages and the readings are a second track inside the file (as kestrel-gnd records them), so they can be drawn on later."
     },
     "max_bandwidth": {
       "type": "enum",

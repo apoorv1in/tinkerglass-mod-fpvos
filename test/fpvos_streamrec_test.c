@@ -86,6 +86,101 @@ static const uint8_t *find(const uint8_t *p, size_t len, const char *type)
     return NULL;
 }
 
+static const uint8_t *first(const uint8_t *p, size_t len, const char *type)
+{
+    for (size_t i = 0; i + 4 <= len; i++)
+        if (!memcmp(p + i, type, 4)) return p + i + 4;
+    return NULL;
+}
+
+/* In the index at the end: the empty one the file began with is still inside the mdat */
+static const uint8_t *indexed(const uint8_t *p, size_t len, const char *type)
+{
+    const uint8_t *moov = find(p, len, "moov");
+    return moov ? first(moov, len - (size_t)(moov - p), type) : NULL;
+}
+
+/* The telemetry track's samples, as text */
+typedef struct { uint64_t at; char s[70000]; size_t n; } msample;
+static msample samples[8];
+
+static void keep(msample *m, uint64_t at, const uint8_t *p, size_t n)
+{
+    m->at = at, m->n = n;
+    if (n >= sizeof m->s) n = sizeof m->s - 1;
+    memcpy(m->s, p, n);
+    m->s[n] = 0;
+}
+
+/* of a closed file, by its index: its track is the last one */
+static int meta_index(const uint8_t *p, size_t len)
+{
+    const uint8_t *stsz = find(p, len, "stsz"), *stsc = find(p, len, "stsc"), *co64 = find(p, len, "co64"), *stts = find(p, len, "stts");
+    if (!stsz || !stsc || !co64 || !stts) return 0;
+    const uint32_t n = be32(stsz + 8), nc = be32(co64 + 4), ne = be32(stsc + 4);
+    uint32_t at_sample = 0, run = 0, left = n ? be32(stts + 8) : 0;
+    uint64_t t = 0;
+    for (uint32_t c = 0, e = 0; c < nc && at_sample < n && at_sample < 8; c++) {
+        while (e + 1 < ne && be32(stsc + 8 + 12 * (e + 1)) <= c + 1) e++;
+        uint64_t off = (uint64_t)be32(co64 + 8 + 8 * c) << 32 | be32(co64 + 12 + 8 * c);
+        for (uint32_t k = be32(stsc + 12 + 12 * e); k && at_sample < n && at_sample < 8; k--, at_sample++) {
+            const uint32_t size = be32(stsz + 12 + 4 * at_sample);
+            if (off + size > len) return 0;
+            keep(&samples[at_sample], t, p + off, size);
+            off += size;
+            while (!left && run + 1 < be32(stts + 4)) run++, left = be32(stts + 8 + 8 * run);
+            t += be32(stts + 12 + 8 * run);
+            left--;
+        }
+    }
+    return (int)n;
+}
+
+/* of a file cut off, by its fragments */
+static int meta_fragments(const uint8_t *p, size_t len)
+{
+    int n = 0;
+    for (size_t at = 0; at + 8 <= len; at += be32(p + at)) {
+        const uint32_t size = be32(p + at);
+        if (size < 8 || at + size > len) break;
+        if (memcmp(p + at + 4, "moof", 4)) continue;
+        for (size_t a = at + 8; a < at + size; a += be32(p + a)) {
+            if (memcmp(p + a + 4, "traf", 4)) continue;
+            const uint8_t *tfhd = p + a + 8, *tfdt = tfhd + be32(tfhd), *trun = tfdt + be32(tfdt);
+            if (be32(tfhd + 12) != 2) continue;
+            uint64_t t = (uint64_t)be32(tfdt + 12) << 32 | be32(tfdt + 16);
+            size_t off = at + be32(trun + 16);
+            for (uint32_t i = 0; i < be32(trun + 12) && n < 8; i++) {
+                const uint32_t dur = be32(trun + 20 + 8 * i), bytes = be32(trun + 24 + 8 * i);
+                if (off + bytes > len) return n;
+                keep(&samples[n++], t, p + off, bytes);
+                off += bytes, t += dur;
+            }
+        }
+    }
+    return n;
+}
+
+static void check_telemetry(int n)
+{
+    CHECK(n == 3);
+    if (n != 3) return;
+    const char *h = samples[0].s, *a = samples[1].s, *b = samples[2].s;
+    CHECK(samples[0].at == 0);
+    CHECK(!strncmp(h, "{\"format\":\"fpvos.recording\",\"version\":1,\"source\":\"camera\",\"hud_in_picture\":false,", 81));
+    CHECK(strstr(h, "\"board\":\"zv") && strstr(h, "\"tracks\":{\"video\":1,\"gpmf\":null,\"overlay\":null,\"meta\":2}}"));
+    CHECK(samples[1].at >= 9000 && samples[2].at >= samples[1].at + 9000);
+    CHECK(samples[1].at > 150 * 1800 && samples[2].at < 190 * 1800);
+    CHECK(strstr(a, "\"flight.pack_v\":16.20") && strstr(a, "\"link.air_power_mw\":201,\"link.bandwidth_step\":5,"));
+    CHECK(strstr(a, "\"vrx.mcs\":8,") && strstr(a, "\"text\":{\"flight.mode\":\"ANGL\"}"));
+    CHECK(!strstr(a, "imu.") && !strstr(a, "motion."));
+    const char *msp = strstr(a, "\"msp\":[[");
+    unsigned long long us = 0;
+    CHECK(msp && sscanf(msp + 8, "%llu", &us) == 1 && us > 2900000 && us < 3800000);
+    CHECK(msp && strstr(msp, ",182,\"03010241\"]]}"));
+    CHECK(strstr(b, "\"flight.pack_v\":15.80") && !strstr(b, "vrx.mcs") && !strstr(b, "\"text\"") && !strstr(b, "\"msp\""));
+}
+
 static void wait_for(fpvos_srec *r, int on)
 {
     for (int i = 0; i < 300 && fpvos_srec_active(r) != on; i++) usleep(10000);
@@ -202,20 +297,27 @@ int main(int argc, char **argv)
     usleep(1300000);                            /* idle: all of it goes to the card */
     CHECK(!fpvos_srec_wants_key(r));
 
-    static ar8030_osd_screen osd;               /* a screen, a change to it, and the readings */
-    osd.cell[1][2] = 'A', osd.attr[1][2] = 1;
-    fpvos_srec_osd(r, &osd);
     fpvos_hud_data d = fpvos_hud_none();
     d.pack_mv = 16200, d.cells = 4, d.amps_ca = 1250, d.armed = 1, d.flight_s = 93, d.rec_s = 89;
     strcpy(d.mode, "ANGL");
     d.dist_m = 120, d.rc_lq = 98, d.link_pct = 87, d.kbps = 7500, d.latency_ms = 60, d.fps = 60, d.pic_h = 1080;
     d.mhz = 5839, d.width_mhz = 40, d.air_mw = 200, d.air_auto = 1, d.air_temp_c = 61, d.goggles_temp_c = 57, d.channel = 8;
     const fpvos_srec_more more = { .linked = 1, .osd_fresh = 1, .mcs = 6, .video_width = 1920, .sats = -1 };
+    int i = 150;                                /* pictures at the rate they are taken, with readings among them */
+#define RUN(k) do { for (int e = i + (k); i < e; i++) { \
+        const size_t n = make_au(au_buf, 0, 1280, 720, 1); \
+        fpvos_srec_au(r, au_buf, n, 0, t0 + (uint64_t)i * 20000u); \
+        usleep(20000); } } while (0)
+    static const uint8_t draw[4] = { 3, 1, 2, 'A' };
+    RUN(10);
+    fpvos_srec_msp(r, 182, draw, sizeof draw);
     fpvos_srec_readings(r, &d, &more);
-    usleep(150000);
-    osd.cell[0][0] = 'B';
-    fpvos_srec_osd(r, &osd);
-    fpvos_srec_au(r, au_buf, make_au(au_buf, 0, 1280, 720, 1), 0, t0 + 150u * 20000u);
+    RUN(10);
+    fpvos_srec_readings(r, &d, &more);          /* nothing changed: no sample */
+    RUN(5);
+    d.pack_mv = 15800;
+    fpvos_srec_readings(r, &d, &more);
+    RUN(15);
     usleep(1300000);
 
     size_t len;
@@ -225,6 +327,7 @@ int main(int argc, char **argv)
     if (p) {
         CHECK(tops(p, len, names, sizeof names));
         CHECK(!strncmp(names, "ftyp free moov moof mdat moof mdat ", 35));
+        check_telemetry(meta_fragments(p, len));
         free(p);
     }
 
@@ -236,12 +339,14 @@ int main(int argc, char **argv)
     if (p) {
         CHECK(tops(p, len, names, sizeof names));
         CHECK(!strcmp(names, "ftyp mdat moov "));
-        const uint8_t *stsz = find(p, len, "stsz"), *stts = find(p, len, "stts"), *mvhd = find(p, len, "mvhd");
-        const uint8_t *co64 = find(p, len, "co64"), *tkhd = find(p, len, "tkhd");
-        CHECK(stsz && be32(stsz + 8) == 151);
-        CHECK(stts && be32(stts + 4) == 1 && be32(stts + 8) == 151 && be32(stts + 12) == 1800);
-        CHECK(mvhd && be32(mvhd + 16) == 151 * 1800);
+        const uint8_t *stsz = indexed(p, len, "stsz"), *stts = indexed(p, len, "stts"), *mvhd = find(p, len, "mvhd");
+        const uint8_t *co64 = indexed(p, len, "co64"), *tkhd = indexed(p, len, "tkhd");
+        CHECK(stsz && be32(stsz + 8) == 190);
+        CHECK(stts && be32(stts + 4) == 1 && be32(stts + 8) == 190 && be32(stts + 12) == 1800);
+        CHECK(mvhd && be32(mvhd + 16) == 190 * 1800);
         CHECK(tkhd && be32(tkhd + 76) == 1280u << 16 && be32(tkhd + 80) == 720u << 16);
+        CHECK(indexed(p, len, "mett") != NULL && find(p, len, "application/vnd.fpvos.meta+json") != NULL);
+        check_telemetry(meta_index(p, len));
         CHECK(co64 != NULL);
         if (co64 && be32(co64 + 4) >= 1) {      /* the first picture: its slice, behind its length */
             const uint64_t off = (uint64_t)be32(co64 + 8) << 32 | be32(co64 + 12);
@@ -251,36 +356,23 @@ int main(int argc, char **argv)
     }
 
     snprintf(two, sizeof two, "%.470s.telemetry.jsonl", one);
-    p = slurp(two, &len);
-    CHECK(p != NULL);
-    if (p) {
-        p = realloc(p, len + 1);
-        p[len] = 0;
-        const char *s = (const char *)p;
-        CHECK(!strncmp(s, "{\"format\":\"kestrel.telemetry\",\"hud_codec\":1,", 44));
-        CHECK(strstr(s, "\"t_us\":0,\"type\":\"snapshot\"") != NULL);
-        CHECK(strstr(s, "\"t_us\":2000000,\"type\":\"snapshot\"") != NULL);
-        CHECK(strstr(s, "{\"data\":{\"grid_updates\":[[55,321]]},\"t_us\":") != NULL); /* row 1, column 2, page 1 */
-        CHECK(strstr(s, "{\"data\":{\"hud_v1\":\"010100000000000f00524543454956494e4720564944454f01000101") != NULL);
-        CHECK(strstr(s, "\"flight.mode\":\"ANGL\"") != NULL);
-        CHECK(strstr(s, "\"flight.pack_v\":16.20,") != NULL);
-        CHECK(strstr(s, "\"link.air_power_mw\":201,\"link.bandwidth_step\":5,") != NULL);
-        CHECK(strstr(s, "\"vrx.mcs\":8,") != NULL);
-        CHECK(strstr(s, "[[0,66]]") != NULL);
-        free(p);
-    }
+    CHECK(access(two, F_OK) != 0);              /* nothing beside the file */
     snprintf(two, sizeof two, "%s/DJI_0002.MP4", media);
 
     touch(req);                                 /* again, then another size: a file for each */
     wait_for(r, 1);
     fpvos_srec_au(r, au_buf, make_au(au_buf, 1, 1920, 1080, 1), 1, 0);
+    static uint8_t chatter[1000];               /* a chatty flight controller: a sample holds 64 KiB of it at most */
+    for (int k = 0; k < 100; k++) fpvos_srec_msp(r, 1, chatter, sizeof chatter);
     fpvos_srec_au(r, au_buf, make_au(au_buf, 1, 1280, 720, 1), 1, 16667);
     fpvos_srec_free(r);                         /* the session ends */
     p = slurp(two, &len);
     CHECK(p != NULL);
     if (p) {
-        const uint8_t *tkhd = find(p, len, "tkhd");
+        const uint8_t *tkhd = indexed(p, len, "tkhd");
         CHECK(tkhd && be32(tkhd + 76) == 1920u << 16);
+        const int ns = meta_index(p, len);
+        CHECK(ns == 2 && samples[1].n > 60000 && samples[1].n <= 66000 && strstr(samples[1].s, "\"msp\":[["));
         free(p);
     }
     snprintf(two, sizeof two, "%s/DJI_0003.MP4", media);

@@ -18,7 +18,7 @@ The HUD, menu, idle screen and Stats screen follow fpvOS (kestrel-gnd, GPL-3.0);
 | Black screen on starting fpvOS | Four HUD fonts were missing from `mod.json`, so the HUD did not start (`hud: no fonts` in the log). Listed now; **not seen on the goggles since** |
 | Up opened DJI's camera settings | Up is now kept from DJI's UI during a session; not tried |
 | Goggles 3: HUD, menu and Stats | Built into the Goggles 3 zip too, and `dji_arhome` is stopped for a session; **never run on a Goggles 3** |
-| 720p: rows near the bottom shift sideways or tear | A recording shows strips of an older picture from line 640 of the source. The stretcher waits until those lines stop changing, which did not cure it. Cause not found. 1080p shows none |
+| 720p: rows near the bottom shift sideways or tear | A recording shows strips of an older picture from line 640 of the source. The video arrives that way. The air unit is now set up at link-up as kestrel-gnd does it; **not tried on the goggles**. 1080p shows none |
 | Playing a recording back hangs the goggles | With DJI's recorder; the file plays on a PC, with frames missing |
 | Recording stutters | With DJI's recorder. The camera stream recorder is the other choice, not tried in its last version |
 | Recording on arming did not start | Arming is read from the air unit, which shows it only with "Low power while disarmed" on. Not confirmed fixed |
@@ -57,7 +57,7 @@ The HUD, menu, idle screen and Stats screen follow fpvOS (kestrel-gnd, GPL-3.0);
 |---|---|---|
 | Record from the menu and the shortcut bar (DJI's recorder) | Seen | See the open faults |
 | Record on Arm | Open | |
-| Camera stream recorder: MP4 as received, with telemetry beside it | Built | No HUD or OSD in the picture. DJI's own player not checked |
+| Camera stream recorder: MP4 as received, with telemetry as a track inside | Built | No HUD or OSD in the picture. DJI's own player not checked |
 | Space left, folder, "why it failed" in the HUD | Built | |
 
 ## Pending

@@ -111,6 +111,7 @@ static int msp_feed_byte(ar8030_osd_parser *p, uint8_t v) {
         for (size_t i = 3u; i + 1u < n; i++) sum ^= p->msp_buf[i];
         if (sum == p->msp_buf[n - 1u] && p->msp_buf[2] == '>') take_fc(&p->fc, p->msp_buf[4], p->msp_buf + 5u, size);
         if (sum == p->msp_buf[n - 1u]) p->air.serial_frames++;
+        if (sum == p->msp_buf[n - 1u] && p->on_msp) p->on_msp(p->msp_buf[4], p->msp_buf + 5u, size, p->msp_ctx);
         p->msp_len = 0u;
         return 0;
     }
@@ -125,6 +126,7 @@ static int msp_feed_byte(ar8030_osd_parser *p, uint8_t v) {
     int ok = 0;
     if (crc == p->msp_buf[n - 1u]) {
         p->air.serial_frames++;
+        if (p->on_msp) p->on_msp((uint16_t)func, p->msp_buf + 8u, size, p->msp_ctx);
         if (func == 182u) ok = apply_osd_frame(p, p->msp_buf + 8u, size);
         else if (p->msp_buf[2] == '>') take_fc(&p->fc, func, p->msp_buf + 8u, size);
     }
@@ -235,6 +237,12 @@ static void take_settings(ar8030_air_report *a, const uint8_t *pl, size_t len) {
     a->height = (uint16_t)((uint16_t)b[19] | (uint16_t)b[20] << 8);
     a->fps = b[21];
     a->focus = b[22];
+    a->image_ratio = b[16];
+    a->width1 = (uint16_t)((uint16_t)b[23] | (uint16_t)b[24] << 8);
+    a->height1 = (uint16_t)((uint16_t)b[25] | (uint16_t)b[26] << 8);
+    a->fps1 = b[27];
+    a->flicker = b[44];
+    a->strategy = (uint8_t)(b[47] & 0x0fu);
     a->dnr = b[35];
     a->contrast = (uint8_t)(b[47] >> 4);
     for (size_t i = 50u; i + 2u < len; i += pl[i]) {
@@ -362,6 +370,67 @@ int ar8030_build_air_cmd(uint8_t seq, uint8_t command,
     out[body_len + 2u] = (uint8_t)((crc >> 16) & 0xffu);
     out[body_len + 3u] = (uint8_t)((crc >> 24) & 0xffu);
     return (int)total;
+}
+
+/* Stock's payload at link-up, the fields of ar8030_config filled with what it had: 1920x1080@120 and 1920x1080@60. Not
+ * patched: bytes 1-8 (the time), 45-46 (power). */
+static const uint8_t k_config[AR8030_CONFIG_LEN] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x80, 0x07, 0x38, 0x04, 120, 0, 0x80, 0x07, 0x38, 0x04, 60, 3, 3,
+    1, 0, 0, 0, 0, 1, 0, 0, 5, 5, 0, 5, 1, 0, 0, 0, 0, 0, 1, 3, 0x10, 0, 7, 0x15, 2, 0x30, 0, 0, 0,
+};
+
+void ar8030_config_default(ar8030_config *c) {
+    memset(c, 0, sizeof *c);
+    c->width1 = 1920u;
+    c->height1 = 1080u;
+    c->fps1 = 60u;
+    c->image_ratio = 1u;
+}
+
+void ar8030_config_reported(ar8030_config *c, const ar8030_air_report *a) {
+    if (!a->have_settings) return;
+    c->ev_x10 = a->ev_x10;
+    c->scene = a->scene;
+    c->saturation = a->saturation;
+    c->sharpness = a->sharpness;
+    c->contrast = a->contrast;
+    c->awb = a->awb;
+    c->angle = a->angle;
+    c->image_ratio = a->image_ratio;
+    c->focus = a->focus;
+    c->flicker = a->flicker;
+    c->strategy = a->strategy;
+    if (a->width1 && a->height1 && a->fps1) c->width1 = a->width1, c->height1 = a->height1, c->fps1 = a->fps1;
+}
+
+static void put_le(uint8_t *p, uint32_t v, unsigned n) {
+    for (unsigned i = 0u; i < n; i++) p[i] = (uint8_t)(v >> (8u * i));
+}
+
+int ar8030_build_config(uint8_t seq, const ar8030_config *c, uint32_t unix_s, uint32_t unix_us, uint8_t *out, size_t out_cap) {
+    uint8_t p[AR8030_CONFIG_LEN];
+    if (!c || !c->power_mw || !c->width || !c->height || !c->fps) return -3;
+    memcpy(p, k_config, sizeof p);
+    put_le(p + 1, unix_s, 4u);
+    put_le(p + 5, unix_us, 4u);
+    p[9] = (uint8_t)c->ev_x10;
+    p[10] = c->scene;
+    p[11] = c->saturation;
+    p[12] = c->sharpness;
+    put_le(p + 13, (uint16_t)c->awb, 2u);
+    p[15] = c->angle;
+    p[16] = c->image_ratio;
+    put_le(p + 17, c->width, 2u);
+    put_le(p + 19, c->height, 2u);
+    p[21] = c->fps;
+    p[22] = c->focus;
+    put_le(p + 23, c->width1, 2u);
+    put_le(p + 25, c->height1, 2u);
+    p[27] = c->fps1;
+    p[44] = c->flicker;
+    put_le(p + 45, c->power_mw, 2u);
+    p[47] = (uint8_t)((c->strategy & 0x0fu) | (c->contrast & 0x0fu) << 4);
+    return ar8030_build_air_cmd(seq, AR8030_CMD_CONFIG, p, sizeof p, out, out_cap);
 }
 
 /* the number that ends just left of `end`, in hundredths; -1: none there */
