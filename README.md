@@ -17,6 +17,13 @@ off in this repository (`tx_live` in `contract.json`), so a build from it only r
 Test builds with transmit on have paired with a BETAFPV P1 and shown its live video. Output power has not been measured,
 and there are open faults: see [docs/n3.md](docs/n3.md).
 
+## Flight video
+
+[![DJI Goggles N3 with the fpvOS mod and a P1 air unit](https://i.ytimg.com/vi/cQoZdxgAP0s/hqdefault.jpg)](https://youtu.be/cQoZdxgAP0s)
+
+[DJI Goggles N3 with the Tinkerglass fpvOS mod, P1 air unit (work in progress)](https://youtu.be/cQoZdxgAP0s), by
+DoTheDIY.
+
 ## Architecture at a glance
 
 ```text
