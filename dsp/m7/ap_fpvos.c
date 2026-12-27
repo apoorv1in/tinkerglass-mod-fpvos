@@ -24,8 +24,10 @@
 
 #define FPVOS_RATE_BARE
 #include "../../include/fpvos_again.h"
+#include "../../include/fpvos_bend.h"
 #include "../../include/fpvos_combine.h"
 #include "../../include/fpvos_l1c_lite.h"
+#include "../../include/fpvos_peek.h"
 #include "../../include/fpvos_reply_loop.h"
 #include "../../include/fpvos_rx_gain.h"
 #include "../../include/fpvos_search.h"
@@ -517,7 +519,7 @@ static void duplex_reset(void) {
 /* ---- RX gain, set by the L1C ---- */
 #define RXGAIN_STEPS        FPVOS_GAIN_TABLE_STEPS
 #define RXGAIN_AUTO         0xffffffffu
-static uint32_t g_bench;                /* FPVOS_RXGAIN_BLIND, _MUTE, _SHIFT, _NO_AGAIN, _NO_SWAY */
+static uint32_t g_bench;                /* FPVOS_RXGAIN_BLIND, _MUTE, _SHIFT, _NO_AGAIN, _NO_SWAY, _NO_BEND */
 static uint32_t g_rxg_on, g_rxg_fix, g_rxg_base[4], g_rxg_err, g_rxg_tlm[4], g_rxg_due;
 static fpvos_rx_gain g_rxg[4];
 
@@ -1700,6 +1702,7 @@ static void ring_begin(uint32_t ant) {
 #define BURST_SWAY          7670        /* 40 Hz: less is not worth new turns */
 #define BURST_HALF_US       500         /* the second half's symbols */
 #define BURST_FOLLOW_US     110         /* so much more if the channel follows the pilots */
+#define BURST_NEAR_US       55          /* and for each FPVOS_BEND_NEAR at MCS 6, 8 and 10: 12,100 packets a symbol with 4, 16,000 with 6 */
 enum { BURST_FIND, BURST_TOP, BURST_EDGE, BURST_QUIET, BURST_HEAD, BURST_SYMBOLS, BURST_PAIRS };
 enum { BURST_NOTHING, BURST_MEASURE, BURST_WINDOWS, BURST_CORRECT };
 static struct {
@@ -1730,6 +1733,7 @@ static struct {
     uint32_t unread;                    /* a half of this one was wrong */
     fpvos_sway sway;                    /* the carrier within the burst */
     int32_t  turned;                    /* what the DSP turns by now */
+    fpvos_bend bend;                    /* the air unit's amplifier. Stays from width to width */
     uint32_t swayed, again_head, times; /* its header showed it; the header is read for the second time; the samples' shift */
     uint32_t was, was_bb;               /* the width before this one while no burst has shown that the air unit is here; since when */
 } g_b;
@@ -1962,6 +1966,7 @@ static void burst_on(uint32_t base, uint32_t ant) {
     fpvos_comb_init_n(&g_comb, g_b.ants, ant);
     BURST_DSP(FPVOS_BURST_AT_QUAD) = g_b.ants == 4u;
     burst_lanes();
+    fpvos_bend_width(&g_b.bend, &g_b.t.s);
     BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_SIGNS) = 0u;
     g_b.good = g_b.t.step = fpvos_wide_step(&g_b.t.s, g_track.step);
     g_b.tries = 0u;
@@ -2014,6 +2019,7 @@ static void burst_change(uint32_t base, uint32_t ant) {
         return;
     }
     burst_lanes();
+    fpvos_bend_width(&g_b.bend, &g_b.t.s);
     g_b.good = g_b.t.step = fpvos_wide_step(&g_b.t.s, narrow);
     g_b.tries = 0u;
     g_b.t.taken = g_b.t.missed = g_b.gap = 0u;
@@ -2088,6 +2094,7 @@ static void burst_next(int looked) {
         fpvos_wide_next(t, &f);
         t->step = fpvos_wide_near(&t->s, g_b.good, t->step);
         if (f.ours) g_b.heard_bb = bb_now(), g_b.silent = 0u;
+        if (f.ours && g_burst_mhz >= 20u) fpvos_bend_heard(&g_b.bend, &BURST_DSP(FPVOS_BURST_AT_BEND));
         sure = f.sure;
     } else {
         fpvos_wide_next(t, 0);
@@ -2172,6 +2179,11 @@ static void burst_begin(void) {
     }
     g_b.times = times;
     burst_turns(g_b.t.step);
+    if (g_burst_mhz >= 20u) { /* (the 10 MHz program has no such thing) */
+        const uint32_t power = g_bench & FPVOS_RXGAIN_NO_BEND ? 0u : fpvos_bend_power(&g_b.cov, (const int32_t (*)[2])g_comb.w, g_b.ants, times);
+        fpvos_bend_due(&g_b.bend, power, &BURST_DSP(FPVOS_BURST_AT_BEND));
+        BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_BEND) = fpvos_bend_tell(&g_b.bend);
+    }
     fpvos_sway_begin(&g_b.sway, g_b.t.step);
     g_comb_tlm = (uint32_t)fpvos_comb_size_n((const int32_t (*)[2])&g_comb.w[0], 1u) | (uint32_t)fpvos_comb_size_n((const int32_t (*)[2])&g_comb.w[1], 1u) << 16;
     g_comb_tlm2 = g_b.ants < 4u ? 0u : (uint32_t)fpvos_comb_size_n((const int32_t (*)[2])&g_comb.w[2], 1u) | (uint32_t)fpvos_comb_size_n((const int32_t (*)[2])&g_comb.w[3], 1u) << 16;
@@ -2211,6 +2223,14 @@ static void burst_measured(void) {
     }
 }
 
+/* Some of the second half's samples along with it: fpvos_peek.h. The DSP is done with the burst, the next one is not here yet. */
+static void burst_peek(uint32_t rate) {
+    if (!g_b.half || g_b.keep != 2u || rate != FPVOS_PEEK_RATE || g_b.t.taken % FPVOS_PEEK_EVERY) return;
+    if (burst_us_to(fpvos_wide_add(&g_b.t.s, g_b.t.at, (int32_t)g_b.t.period)) < 400) return;
+    const uint32_t seq = g_rr_seq + 1u ? g_rr_seq + 1u : 1u; /* burst_tell()'s */
+    fpvos_peek_put((volatile uint32_t *)(uintptr_t)(BURST_OUT(g_b.made) + 64u), seq, fpvos_peek_where(g_b.t.taken / FPVOS_PEEK_EVERY),
+                   (const volatile uint32_t *)(uintptr_t)TG_S2DSP_DSP_BURST_STASH_BASE, &BURST_DSP(FPVOS_BURST_AT_BEND), (const int32_t (*)[2])g_comb.w, g_b.cov.p, g_b.times, g_b.turned);
+}
 /* A half burst, or that there is nothing: to the host */
 static void burst_tell(uint32_t whole) {
     const uint32_t b0 = BURST_OUT(g_b.made);
@@ -2248,14 +2268,13 @@ static void burst_pairs(void) {
     int32_t left = next - 150;
     if (g_b.half == 0u) {
         const int32_t over = g_b.keep ? left : burst_us_to(16u * fpvos_wide_window(t, 15u)) + ring - 350;
-        const int32_t half = BURST_HALF_US + (fpvos_burst_follows(g_burst_mhz) ? BURST_FOLLOW_US : 0);
-        left = left > 400 + half ? (left - half) / 2 : left / 2;
+        const int32_t half = BURST_HALF_US + (fpvos_burst_follows(g_burst_mhz) ? BURST_FOLLOW_US : 0) + (fpvos_burst_high(rate) ? (int32_t)g_b.bend.near * BURST_NEAR_US : 0);
+        left = fpvos_wide_first(left, half, pairs, BURST_PAIR_US, BURST_PASS_US);
         if (over < left) left = over;
     }
-    left = (left - (int32_t)(pairs - p) * BURST_PAIR_US) / BURST_PASS_US;
-    left = left < 0 ? 0 : left > (int32_t)most ? (int32_t)most : left;
+    left = fpvos_wide_passes(left, pairs - p, most, BURST_PAIR_US, BURST_PASS_US);
     BURST_DSP(DSP_MB + 0x18u) = p + now == pairs ? to : 0u;
-    burst_job(BURST_CORRECT, 3u, (rate < 3u ? (uint32_t)TG_S2DSP_DSP_BURST_CELLS_BASE : (uint32_t)TG_S2DSP_DSP_BURST_THIN_BASE) + fpvos_burst_cells(rate, p), p | now << 8,
+    burst_job(BURST_CORRECT, 3u, (fpvos_burst_high(rate) ? (uint32_t)TG_S2DSP_DSP_BURST_CELLS_BASE : (uint32_t)TG_S2DSP_DSP_BURST_THIN_BASE) + fpvos_burst_cells(rate, p), p | now << 8,
               to + FPVOS_BURST_BITS + 64u * vecs * p, (uint32_t)left);
 }
 
@@ -2385,20 +2404,20 @@ static uint32_t burst_step(void) {
         }
     }
     if (was == BURST_CORRECT || (was == BURST_WINDOWS && g_b.state == BURST_PAIRS)) {
-        const uint32_t pairs = fpvos_burst_pairs(BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_RATE), t->s.m); /* 0: a rate the DSP has no words for */
+        const uint32_t pairs = fpvos_burst_pairs(BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_RATE), t->s.m);
         if (was == BURST_CORRECT) {
-            for (uint32_t p = g_b.pair; p < g_b.pair + 2u && p < pairs; p++) g_correct_passes += BURST_DSP(FPVOS_BURST_AT_HEAD + 4u * (FPVOS_BURST_H_TOOK + p));
+            for (uint32_t p = g_b.pair; p < g_b.pair + 2u && p < pairs; p++) g_correct_passes += fpvos_burst_took(BURST_DSP(FPVOS_BURST_AT_HEAD + 4u * (FPVOS_BURST_H_FAILS + p)));
             g_b.pair += 2u;
         }
         if (g_b.pair >= pairs) {
             if (pairs) fpvos_loop_heard_wide(&g_loop, &BURST_DSP(FPVOS_BURST_AT_HEAD));
             uint32_t wrong = !pairs;
-            for (uint32_t p = 0u; p < pairs; p++) wrong |= BURST_DSP(FPVOS_BURST_AT_HEAD + 4u * (FPVOS_BURST_H_FAILS + p));
+            for (uint32_t p = 0u; p < pairs; p++) wrong |= fpvos_burst_fails(BURST_DSP(FPVOS_BURST_AT_HEAD + 4u * (FPVOS_BURST_H_FAILS + p)));
             /* Its packet's number tells whether it is still wanted: one that has come whole is not asked for again */
             uint8_t seq = 0u;
             const uint32_t rate = BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_RATE);
             uint32_t kind = !pairs ? 0u : fpvos_lost_number((const volatile uint16_t *)(uintptr_t)(BURST_OUT(g_b.made) + 64u + FPVOS_BURST_BITS),
-                                                            FPVOS_BURST_VECS(rate) == 7u, &seq);
+                                                            FPVOS_BURST_VECS(rate), &seq);
             if (!g_b.half) g_hurt.bursts++;
             for (uint32_t i = 0u; i < 2u; i++) { /* bench: has one that was made unreadable come again? */
                 if (!g_hurt.left[i]) continue;
@@ -2421,7 +2440,7 @@ static uint32_t burst_step(void) {
             if (wrong) g_b.unread = 1u;
             if ((wrong ? kind != 2u : kind == 1u) && fpvos_loop_block(&g_loop, kind == 1u, seq, !wrong)) burst_unread(g_b.half); /* (2: nothing in it) */
             if (g_b.half && !g_b.unread) fpvos_again_good(&g_b.again);
-            if (g_b.made - g_b.sent < BURST_SLOTS - 2u) burst_tell(pairs != 0u);
+            if (g_b.made - g_b.sent < BURST_SLOTS - 2u) burst_peek(rate), burst_tell(pairs != 0u);
             else g_b.overruns += 1u << 12;
             g_b.state = BURST_SYMBOLS;
             if (g_b.half) {

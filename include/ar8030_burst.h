@@ -8,6 +8,7 @@
 #define FPVOS_AR8030_BURST_H
 
 #include "ar8030_dsp_rx.h"
+#include "fpvos_bend.h"
 #include "fpvos_burst.h"
 
 #ifdef __cplusplus
@@ -26,7 +27,7 @@ typedef struct {
     int      marks;
     struct { uint16_t at; uint8_t positive; } mark[AR8030_BURST_MARKS]; /* place, from symbol 1's first on; at rate r + 1 (bit r) */
     uint8_t  rates;                                                     /* those known at this width: bit r is rate r + 1 */
-    uint32_t cells[2][FPVOS_BURST_TABLE], thin[FPVOS_BURST_THIN_ALL];   /* MCS 6, 8; the others but 10 */
+    uint32_t cells[FPVOS_BURST_CELLS_ALL], thin[FPVOS_BURST_THIN_ALL];  /* MCS 6, 8, 10; the others */
 } ar8030_burst_tables;
 int  ar8030_burst_tables_make(ar8030_burst_tables *t, int m); /* 0, or -1. sym0[0] is FPVOS_BURST_ID_BUILT's */
 /* Which soft value is bit i of a pair's earlier word (the later one's is six symbols on): plane * 12 * tones + symbol * tones + tone. `half`: at
@@ -38,10 +39,11 @@ int  ar8030_burst_sym0_row(int m, uint8_t id, uint32_t row[AR8030_BURST_TONES]);
 typedef struct {
     ar8030_ci16 head[3][AR8030_BURST_TONES], said[3][AR8030_BURST_TONES], h[AR8030_BURST_TONES];
     int16_t     power[AR8030_BURST_TONES];
-    int16_t     soft[4][FPVOS_BURST_HALF][AR8030_BURST_TONES];
+    int16_t     soft[6][FPVOS_BURST_HALF][AR8030_BURST_TONES]; /* I, Q; how far their sizes are over the border; how far those are from the next one (MCS 10) */
     int32_t     num[FPVOS_BURST_NUM_WORDS]; /* FPVOS_BURST_* */
     int         signs;                      /* symbol 0 as it was last */
     int         follow;                     /* set by the caller: `h` and `power` follow the pilots from symbol to symbol */
+    int         near;                       /* set by the caller: FPVOS_BEND_NEAR, ar8030_burst_still() at MCS 6, 8 and 10 */
 } ar8030_burst_state;
 
 /* A symbol's window (fft samples, two antennas') to a row. `dc`: the antennas' own, shifted up like the samples, from where there is no
@@ -50,6 +52,14 @@ void ar8030_burst_row(const ar8030_burst_tables *t, const uint32_t turns[FPVOS_B
 /* The same of `ants` antennas (up to FPVOS_BURST_ANTS_MOST; more than two: `turns` has FPVOS_BURST_TURN_WORDS4 words): antenna a's sample k is
  * x[a][k * stride]. With four each has a ring of its own, stride 1. */
 void ar8030_burst_row_n(const ar8030_burst_tables *t, const uint32_t *turns, const ar8030_ci16 *dc, const ar8030_ci16 *const *x, int ants, int stride, ar8030_ci16 *row);
+/* fpvos_bend.h, as the DSP does it, on the antennas' sum of symbol k: first the sums, which go to `bend`, then the correction */
+void ar8030_burst_bend(ar8030_ci16 v[2048], int k, uint32_t bend[FPVOS_BEND_WORDS]);
+/* ar8030_burst_row_n() with that before the transform, if there is a `bend` and the transform is that long */
+void ar8030_burst_row_bent(const ar8030_burst_tables *t, const uint32_t *turns, const ar8030_ci16 *dc, const ar8030_ci16 *const *x, int ants, int stride, int k,
+                           uint32_t *bend, ar8030_ci16 *row);
+/* fpvos_bend.h: the phase's movement within a data symbol taken out of its `n` tones, by 16-QAM's points, or 64-QAM's (`six`): the parts of the tones up to 2 * `near`
+ * (at most 8) away. `x` is scaled like the soft values, f * power / 2^15 is the border between the points. */
+void ar8030_burst_still(int n, int near, int six, const int16_t *power, int32_t f, ar8030_ci16 *x);
 /* Symbol k's row (it is changed). After 14 and 26 a half burst's soft values are complete. */
 void ar8030_burst_symbol(const ar8030_burst_tables *t, ar8030_burst_state *st, const uint32_t turns[FPVOS_BURST_TURN_WORDS], int k, ar8030_ci16 *row);
 /* A pair's soft bits, as the decoder begins: [word][bit], > 0: a 0 */

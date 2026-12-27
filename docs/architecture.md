@@ -148,6 +148,13 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
   little signal changes nothing. The program for 20 and 40 MHz always does it (`fpvos_burst_follows()`), that for 10 MHz cannot. By the simulator it is about 5,100 of a data
   symbol's 22,150 packets, some 120,000 a burst, which is what 7 or 8 correction passes take at 40 MHz. A symbol should take the DSP 33 to 42 us with fetching it at
   40 MHz (from the packets; not measured on the goggles), and one comes every 48.6. If it falls behind, the ring holds 2 ms.
+- *What the air unit's transmitter does to the signal* (`fpvos_bend.h`, 20 and 40 MHz). Two things, neither for one unit in particular:
+  - At full power its amplifier squashes the peaks. The DSP undoes it sample by sample on the antennas' sum, before the transform. It also sums up |x|^2
+    and |x|^4 of two data symbols, and out of these the AP makes the curve for the next burst; below a threshold nothing is touched.
+  - Its phase moves within a symbol, by whatever gets into its oscillator (a camera's lines, motor controllers). That puts a part of each tone on the
+    tones beside it, the same part everywhere. At MCS 6, 8 and 10 the DSP decides a symbol's points, finds the parts in what is off (12 tones to each side at
+    20 MHz, 8 at 40, so up to 131 and 175 kHz) and takes them off, before the soft values are made (`emit_still()`, in C `ar8030_burst_still()`). No frequency
+    is looked for and nothing is carried from symbol to symbol. Without such a movement, or with little signal, it changes next to nothing.
 - *The carrier within a burst* (`fpvos_sway`). Shaken in flight, it can move by 1 kHz and more within a burst. A symbol's pilots put its turn right, but
   not the tones that then run into each other. So the bridge measures it from symbol to symbol and gives the DSP a new table of turns for each job; the DSP's
   program is the same. The header's two BPSK symbols, squared, show it up to 2.5 kHz either way; if it is more than 400 Hz off there, the header is read once more.
@@ -172,14 +179,20 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
 - *Back.* With the order to leave (`FPVOS_BURST_ORDER_LEAVE`) after three missing bursts, else after 0.5 s without one, or at once when the login is gone, the
   bridge goes back to the 5 MHz program, puts its table and the 5 MHz period back, and searches. It lets the DSP finish its job first: else it would not take the next, and a reset
   with the DSP's DMA under way stops the bus, and the bridge with it. The air unit is back at 5 MHz by itself after about 1 s without replies.
-- *Which rates.* MCS -1, 0, 3, 5, 6 and 8 at every width. MCS 10 is received at 5 MHz only (`ar8030_rx_wide.c` knows it at the others too). The tables of
-  the cells take 32 bits an entry for MCS 6 and 8 and 16 for the others (`dsp_burst_thin_base`), else they would not fit.
+- *Which rates.* MCS -1, 0, 3, 5, 6 and 8 at every width. MCS 10 at 10, 20 and 40 MHz too, by a rule of its own (`fpvos_rate.h`):
+  40 MHz come first, then MCS 10 after 3 s at MCS 8 that took next to no passes. That does not prove that it holds, so a step up is a trial: one lost burst ends it, and the
+  next is 30 s later, then 2 and 8 minutes. Its half burst is the largest: 24 pairs, 9,216 bytes. A slot on USB has 10,240 bytes for it (`FPVOS_BURST_SLOT`), at every rate.
+- *Soft values and tables.* The tables have 16 bits an entry. MCS 6 and 8 have more cells than that can count, but whether a bit is an odd one of its tone follows from
+  its place in the word, so the entry only has to say the rest (`FPVOS_BURST_ODD`, `emit_high()`). At MCS 10 the six planes would be too large with every value there twice,
+  as at the other rates. They are there once, the entry's highest bit says that the two words' values have to change places, and the DSP does that after the fetch.
 - *Which width* (`fpvos_width.h`, run by the bridge every 50 ms; the host says how wide it may get, `FPVOS_SAY_WIDTHS`, and gives it the four packets that
   ask for a width, `FPVOS_SAY_WIDTH`, and when the replies are due at each, `FPVOS_BURST_ORDER_SHIFT`. It allows more than 5 MHz once this air unit's symbol 0 is in
   the image; the bridge reports what it wants, for the log). Up step by step, as far as the setting goes: 5 MHz, 20, 40; 10 MHz only if that is the most allowed, because it needs
   another build of the program. The rate has its own policy, the same at every width, so a weaker signal costs rate first. The measure for both is how many passes the
   error correction takes, which tells the reserve long before a block fails. To 20 MHz, beginning at MCS 3, after 1 s with enough reserve at MCS 6 or more; to 40
-  after 1 s with enough at MCS 8, which is at most 0.5 passes a pair (8 a half burst; with 0.9 it went up on a middling signal and came back four times in 30 s). Down one step at a time: from 40 to 20 after 0.2 s with less than 2.5 dB left at MCS 8 or when the rate falls below that; from 20 to 5
+  after 1 s with enough at MCS 8, which is at most 0.5 passes a pair (8 a half burst; with 0.9 it went up on a middling signal and came back four times in 30 s). Down one step at a time: from 40 to 20 after 0.2 s with less than 2.5 dB left at MCS 8 and none failed.
+  When half bursts fail there, the rate goes first and the width waits: 1.2 s for MCS 8 to be back (`FPVOS_WIDTH_DIP_US`), less if MCS 6 does not hold either, and not at the third
+  such dip with less than 5 s from one to the next, because each breaks a picture. A dip that is over leaves no block behind. From 20 to 5
   when not even MCS 0 has held for 0.5 s, or when most of 1 s failed and the rate stayed the same all the same (the air unit does not hear our requests). A step that did not
   hold is left alone for 2 s, and twice as long, up to 32 s, if it fails again within a minute of being tried again. After every step down, once the narrower link is there, the bridge asks for a keyframe.
   While the width changes, the rates' policy (`fpvos_rate.h`) and the modem's quick step down rest, and nothing lost then counts against a rate.
@@ -383,7 +396,7 @@ is too high (45 in the first session, with 3 damaged pictures).
   the AP averages the correction passes of about 8 of them. At 3 a pair (2.5 at MCS 10), or
   after two or three failed half bursts in a row, it asks for the next lower rate in the next three replies and counts it in its telemetry. What still fails
   at the rate it has just left does not count against the lower one. It
-  then leaves the higher one alone for 1 s, twice as long each time it fails again, up to 32; not so when the passes show plenty in reserve, because then it was a gap in the signal and not the rate. Unless it failed within 0.8 s of the step up: then it waits 1, 2, 4, at most 8 s whatever the passes say, because short disturbances break blocks at the higher rate and hardly show in the passes of the lower one. **On a wide link** it is more careful, because every lost half burst there is a broken picture: MCS 5 is left out both ways; three single failures, each within 1.5 s of the one before, count as well; the first wait is 4 s; a rate has to hold for 12 s before that is forgotten; and "plenty" is a quarter of the passes, not half. A half burst at a base rate never counts for the quick step, failed or not: the air unit is down already.
+  then leaves the higher one alone for 1 s, twice as long each time it fails again, up to 32; not so when the passes show plenty in reserve, because then it was a gap in the signal and not the rate. Unless it failed within 0.8 s of the step up: then it waits 1, 2, 4, at most 8 s whatever the passes say, because short disturbances break blocks at the higher rate and hardly show in the passes of the lower one. **On a wide link** it is more careful, because every lost half burst there is a broken picture: MCS 5 is left out both ways; three single failures, each within 1.5 s of the one before, count as well; two among 64 half bursts are still no reason, as single bursts get lost whole whatever the rate (not at MCS 10); the first wait is 4 s; a rate has to hold for 12 s before that is forgotten; and "plenty" is a quarter of the passes, not half. A half burst at a base rate never counts for the quick step, failed or not: the air unit is down already.
 - **Two phases:** a login (report state 1, slot 8), then connected replies (state 2, slot 0). An idle air unit ignores
   connected replies, and a state-1 reply on a live link makes it drop the link. So we log in only while it broadcasts that it
   has no link and serves our address, and go on as connected once it gives slot 0 to our address.

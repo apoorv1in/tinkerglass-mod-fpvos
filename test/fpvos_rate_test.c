@@ -19,6 +19,7 @@ static struct {
     unsigned acc;
     int      wide;    /* in 5 MHz, 0: 1 */
     int      spots;   /* above `limit` only one block in so many looks (50 ms each) fails, not a third */
+    int      burst;   /* then two at once: both halves of a burst */
     unsigned looks, seen_at; /* bit i: rate i was on the air */
 } A;
 
@@ -39,7 +40,7 @@ static void run(fpvos_rate *r, double seconds, int linked) {
             if (A.rate > A.limit && !A.spots && ++A.acc % 3u == 0u) A.bad[k_fpvos_rate[A.rate].stat]++;
         }
         A.seen_at |= 1u << A.rate;
-        if (A.spots && A.rate > A.limit && ++A.looks % (unsigned)A.spots == 0u) A.bad[k_fpvos_rate[A.rate].stat]++;
+        if (A.spots && A.rate > A.limit && ++A.looks % (unsigned)A.spots == 0u) A.bad[k_fpvos_rate[A.rate].stat] += A.burst ? 2u : 1u;
         if (A.held) { fpvos_rate_hold(r, A.now, A.n, A.bad); continue; }
         if (A.rate >= A.limit && !A.silent) A.passes += (A.honest ? 200u : k_fpvos_reserve[A.rate].up * (A.plenty ? 1u : 3u) / 4u) * k_fpvos_reserve[A.rate].pairs2 * 15u / 200u * (A.wide ? (unsigned)A.wide : 1u);
         fpvos_rate_width(r, A.now, A.wide ? (uint32_t)A.wide : r->wide, A.passes);
@@ -116,7 +117,7 @@ int main(void) {
     run(&r, 30, 1);
     assert(A.rate == 2 && A.moves == 1);
 
-    /* a wide link: up to MCS 8, past MCS 5 both ways */
+    /* a wide link: past MCS 5 both ways */
     begin(&r, "auto", 2, 5);
     A.wide = 4;
     A.honest = 1;
@@ -137,6 +138,17 @@ int main(void) {
     A.limit = 5; /* it holds again: found within its longest wait */
     run(&r, 34, 1);
     assert(A.rate == 5);
+
+    /* single bursts lost whole, one every 2.5 s, are no reason on a wide link; at MCS 10 and at 5 MHz they are, and there three in a row at once */
+    for (int k = 0; k < 4; k++) {
+        const int rate = k == 1 ? 6 : 5;
+        begin(&r, "auto", rate, rate - 1);
+        A.wide = k == 2 ? 1 : 4;
+        A.spots = k == 3 ? 24 : 50;
+        A.burst = 1;
+        run(&r, 20, 1);
+        assert(k ? A.moves > 0 : A.moves == 0 && A.rate == 5);
+    }
 
     /* the modem has gone down by itself: we follow, ask no more for the higher rate at once, and try it again later */
     begin(&r, "auto", 6, 6);
@@ -200,7 +212,7 @@ int main(void) {
     run(&r, 12, 1);
     assert(A.rate == 4);
 
-    /* a wide link (test/fpvos_width_test.c has the rest): MCS 10 is not for it, and what failed at another width does not count there */
+    /* a wide link (test/fpvos_width_test.c has the rest): what failed at another width does not count there */
     begin(&r, "auto", 6, 6);
     run(&r, 3, 1);
     fpvos_rate_go(&r, 6, A.now);
@@ -208,7 +220,7 @@ int main(void) {
     fpvos_rate_width(&r, A.now, 2u, 0u);
     assert(!r.blocked_until[5] && !r.block_us[5]);
     run(&r, 1, 1);
-    assert(r.target == 5 && A.rate == 5);
+    assert(r.target == 6 && A.rate == 6);
     fpvos_rate_width(&r, A.now, 1u, 0u);
     run(&r, 12, 1);
     assert(A.rate == 6);
