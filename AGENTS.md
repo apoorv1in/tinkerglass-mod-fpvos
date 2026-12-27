@@ -16,6 +16,13 @@
    magic addresses across C files; declare them in `contract.json` and commit
    the regenerated `gen/tg_fpvos_contract.h`.
 
+## Dumps and images
+
+Keep every dump and image taken from the goggles (memory dumps, register
+surveys, IQ captures, firmware images) in `D:\Projects\FPV\n3\images`, outside
+the repository. **Never delete anything there.** Add new files under new names
+instead of overwriting.
+
 ## Layout
 
 | Path | Role |
@@ -23,19 +30,19 @@
 | `mod.json` | Schema 3 tinkerglass manifest (`zv902` fw `1.0.1600`, `sdk: ^1.0.0`) |
 | `contract.json` | Mod-local constants → `gen/tg_fpvos_contract.h` |
 | `include/` | Shared C headers (`open8030_mac.h`, DSP/USB wire structs) |
-| `preload/` | `dji_glasses` preload library (`fpvos_preload.c`) |
-| `service/` | Out-of-process `fpvos_view` binary (radio loader, Open8030 MAC, video/HUD) |
+| `channels.c` | The channel list (`tg_ui`) |
+| `preload/` | `dji_glasses` preload library: Select Aircraft row, DJI UI, OSD, recorder, radio guard (`fpvos_preload.c`) |
+| `service/` | Out-of-process `fpvos_view` binary (session supervisor, radio loader, Open8030 MAC, video/HUD) |
 | `dsp/` | Sparrow2 CEVA-XC DSP & Cortex-M7 bridge sources / assembler tooling |
 | `test/` | Host C unit tests (`cc -std=c11 -Wall -Wextra -Werror`) |
-| `docs/` | Architecture, PHY findings, and bench validation notes |
+| `docs/` | `architecture.md` (how it works, air interface), `status.md` (state, how to run it, open items) and `n3-debug.md` (Goggles N3: enabling ADB, debugging; read it before any on-goggles work on an N3) |
 
 ## Verification before committing
 
 ```sh
-# 1. Host unit tests
-cc -std=c11 -Wall -Wextra -Werror -Iinclude \
-  service/open8030_mac.c test/open8030_mac_test.c -o /tmp/open8030_mac_test
-/tmp/open8030_mac_test
+# 1. Host unit tests (Linux or WSL). The list is the one of .github/workflows/ci.yml; unchanged tests are skipped,
+# so run everything once before a commit.
+python3 tools/test.py --all
 
 # 2. Validate manifest, regenerate contract header, and build ARM64 release zip
 cd /path/to/tinkerglass

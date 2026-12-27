@@ -2,14 +2,15 @@
   "$schema": "https://tinkerglass.org/contract/mod.schema.json",
   "schema": 3,
   "platforms": {
-    "zv902": "1.0.1600"
+    "zv902": "1.0.1600",
+    "zv300": "1.0.900"
   },
   "sdk": "^1.0.0",
   "id": "fpvos",
   "name": "fpvOS",
   "version": "0.1.0",
   "summary": "Receive fpvOS / Open8030 digital FPV video on the goggles' Sparrow2 DSP.",
-  "description": "Experimental digital FPV receiver for fpvOS / Open8030 air units (Caddx Ascent, BETAFPV P1) running the baseband PHY on the DJI Goggles 3 Sparrow2 (C5) CEVA-XC DSP, with Open8030 MAC/link management and hardware video decode on the goggles.",
+  "description": "Experimental digital FPV receiver for fpvOS / Open8030 air units (Caddx Ascent, BETAFPV P1) running the baseband PHY on the Sparrow2 (C5) CEVA-XC DSP of the DJI Goggles 3, with Open8030 MAC/link management and hardware video decode on the goggles. Goggles N3: unfinished port, receive only; it cannot pair or link with an air unit yet.",
   "authors": [
     {
       "name": "Benedikt Kleiner",
@@ -24,17 +25,56 @@
     "core.display": "^1.0.0"
   },
   "capabilities": [
-    "loads a volatile fpvOS/Open8030 receiver image into the Sparrow2 radio's RAM while active and restores DJI's stock firmware on exit",
+    "restarts the goggles' O4 radio with an fpvOS/Open8030 program in its RAM while a session runs, and with DJI's firmware afterwards, also after a crash",
+    "on the Goggles 3, transmits on 5.8 GHz while a session runs: the replies the air unit needs to send its video; transmit is off on the Goggles N3",
+    "does not start while an O4 aircraft is armed, or while Analog or OpenOFDM has the radio",
+    "adds an FPVOS row to the stock Select Aircraft menu; choosing another aircraft there ends the session",
+    "records what the goggles show with their own recorder during a session, by the Record button",
+    "answers DJI's repeated question for the last O4 background clip from memory during a session, which saves CPU",
+    "shows the air unit's OSD, bitrate and signal in DJI's own OSD, and hides what that shows of an O4 link, and its connection messages, during a session",
+    "sets the air unit's power and its low power while disarmed as the settings say; the air unit remembers both",
+    "keeps the goggles awake during a session",
+    "during a session draws its own HUD and menu over the video, keeps OK, Back and Up (all buttons while the menu is open) from DJI's UI, and stops DJI's dji_arhome service until it ends",
     "decodes Open8030 MAC/link traffic and displays fpvOS video on the goggles' video plane",
-    "adds an fpvOS page and settings to the tinkerglass console and a live status row on Home"
+    "adds an fpvOS page with a channel list, pairing and settings to the tinkerglass console and a live status row on Home"
   ],
   "assets": [
-    "assets/fpvos_dsp_probe.bin"
+    "assets/fpvos_dsp_boot.bin",
+    "assets/fpvos_dsp.bin",
+    "assets/fpvos_burst_boot.bin",
+    "assets/fpvos_burst1.bin",
+    "assets/fpvos_burst2.bin",
+    "assets/fpvos_burst4.bin",
+    "assets/hud_small.tgf",
+    "assets/hud_mid.tgf",
+    "assets/hud_big.tgf",
+    "assets/osd_fpvos.bin",
+    "assets/hud_label.tgf",
+    "assets/hud_note.tgf",
+    "assets/hud_row.tgf",
+    "assets/hud_unit.tgf",
+    "assets/hud_state.tgf",
+    "assets/hud_arena.tgf",
+    "assets/hud_s19.tgf",
+    "assets/hud_s20.tgf",
+    "assets/hud_s23.tgf",
+    "assets/hud_s36.tgf",
+    "assets/hud_font_OFL.txt",
+    "assets/idle_bg.bin",
+    "assets/icon.rgba",
+    "assets/tile.rgba"
   ],
   "build": {
     "preload": {
       "src": [
-        "preload/fpvos_preload.c"
+        "preload/fpvos_preload.c",
+        "preload/aircraft.c",
+        "preload/beep.c",
+        "preload/clip_poll.c",
+        "preload/guard.c",
+        "preload/osd_feed.c",
+        "preload/record.c",
+        "preload/stock_osd.c"
       ],
       "include": [
         "include",
@@ -42,23 +82,48 @@
       ]
     },
     "bins": {
+      "channels": {
+        "src": [
+          "channels.c"
+        ],
+        "include": [
+          "include",
+          "gen"
+        ],
+        "use": [
+          "ui"
+        ]
+      },
       "fpvos_view": {
+        "cflags": ["-O3", "-mcpu=cortex-a55", "-Wl,--export-dynamic-symbol=debug_hub_*"],
         "src": [
           "service/fpvos_view.c",
           "service/open8030_mac.c",
           "service/open8030_dev.c",
           "service/ar8030_ldpc.c",
           "service/ar8030_stream.c",
+          "service/fpvos_streamrec.c",
           "service/ar8030_osd.c",
           "service/ar8030_dsp_rx.c",
+          "service/ar8030_burst.c",
+          "service/ar8030_rx_wide.c",
           "service/ar8030_tx.c",
           "service/fpvos_rx.c",
           "service/s2_loader.c",
           "service/video_out.c",
-          "service/fpvdroid_reply.c",
-          "service/fpvos_cmd_probe.c",
+          "service/fpvos_enlarge.c",
+          "service/panel_out.c",
+          "service/fpvos_reply.c",
           "service/fpvos_cmd_txcal.c",
-          "service/fpvos_join.c"
+          "service/fpvos_join.c",
+          "service/fpvos_session.c",
+          "service/fpvos_menu.c",
+          "service/fpvos_region.c",
+          "service/fpvos_region_data.c",
+          "service/fpvos_hud.c",
+          "service/fpvos_stats.c",
+          "service/fpvos_stats_page.c",
+          "service/fpvos_osd_link.c"
         ],
         "include": [
           "include",
@@ -71,77 +136,76 @@
       }
     },
     "images": {
-      "fpvos_ap_hook.bin": {
-        "src": "dsp/m7/ap_bridge.c",
-        "ld": "dsp/m7/ap_bridge.ld",
-        "max": 16384
+      "fpvos_ap.bin": {
+        "src": "dsp/m7/ap_fpvos.c",
+        "ld": "dsp/m7/ap_fpvos.ld",
+        "max": 163840
       },
-      "fpvos_l1c_hook.bin": {
-        "src": "dsp/m7/l1c_bridge.c",
-        "ld": "dsp/m7/l1c_bridge.ld",
-        "max": 4096
+      "fpvos_l1c_standalone.bin": {
+        "src": "dsp/m7/l1c_fpvos.c",
+        "ld": "dsp/m7/l1c_fpvos.ld",
+        "max": 65536
       }
     }
   },
   "config": {
-    "channel": {
-      "type": "int",
-      "label": "Channel index",
-      "default": 15,
-      "min": 0,
-      "max": 41,
-      "step": 1,
-      "live": true,
-      "help": "Index into the fpvOS 5 GHz channel table (default 15 = 5839 MHz)."
-    },
-    "bandwidth": {
+    "recorder": {
       "type": "enum",
-      "label": "Bandwidth",
-      "default": "10 MHz",
-      "options": [
-        "5 MHz",
-        "10 MHz",
-        "20 MHz"
-      ],
+      "label": "Recorder",
+      "default": "DJI screen",
+      "options": ["DJI screen", "Camera stream"],
       "live": true,
-      "help": "Downlink channel bandwidth for the Sparrow2 DSP receiver."
+      "help": "What Record and Record on Arm make during a session. DJI screen: the goggles' own recorder, what you see with HUD and OSD, encoded again. Camera stream: the air unit's video exactly as it arrives, at its resolution and picture rate, into DJI_nnnn.MP4 on the SD card, without HUD or OSD. The OSD and readings go into a .telemetry.jsonl file beside it (fpvOS's format), to draw them on later."
     },
-    "link_profile": {
+    "max_bandwidth": {
       "type": "enum",
-      "label": "Link profile",
-      "default": "Balanced",
-      "options": [
-        "Low Latency",
-        "Balanced",
-        "Quality"
-      ],
+      "label": "Max bandwidth",
+      "default": "20 MHz",
+      "options": ["5 MHz", "10 MHz", "20 MHz", "40 MHz"],
       "live": true,
-      "help": "Open8030 MCS adaptation profile matching fpvOS ground presets."
+      "help": "The link starts at 5 MHz and goes wider by itself while the signal is strong enough, up to this. Wider carries more video and reaches less far. 40 MHz takes a strong signal and Open8030 on the air unit; the picture is gone for a moment at each change to or from it."
     },
-    "debug_iq_capture": {
-      "type": "bool",
-      "label": "Debug raw I/Q capture",
-      "default": false,
-      "help": "Stream raw Sparrow2 RXDFE I/Q blocks instead of demodulating, for PHY bring-up."
+    "air_power": {
+      "type": "enum",
+      "label": "Air unit power",
+      "default": "Keep",
+      "options": ["Keep", "25 mW", "100 mW", "200 mW"],
+      "live": true,
+      "help": "The power the air unit sends its video with. Keep leaves it as it is. The air unit remembers it, and stays below it where its hardware or its heat ask for that."
+    },
+    "low_power": {
+      "type": "enum",
+      "label": "Low power while disarmed",
+      "default": "Keep",
+      "options": ["Keep", "On", "Off"],
+      "live": true,
+      "help": "The air unit sends at 25 mW until the flight controller is armed, which keeps it cooler. Keep leaves it as it is. The air unit remembers this. Disarmed and too hot it does so in any case."
     }
   },
   "menu": [
     {
       "label": "fpvOS",
-      "subtitle": "Start fpvOS receiver on the Sparrow2 DSP",
-      "run": "fpvos_view",
-      "args": [
-        "serve"
-      ],
-      "page_label": "Start fpvOS",
+      "subtitle": "Channel of the air unit",
+      "icon": "assets/icon.rgba",
+      "run": "channels",
+      "page_label": "Channels",
       "priority": 210
+    },
+    {
+      "label": "Pair fpvOS",
+      "subtitle": "Pairs on CH 11. Choose this, then press the air unit's pairing button",
+      "icon": "assets/icon.rgba",
+      "run": "channels",
+      "args": ["--pair"],
+      "page_label": "Pair",
+      "priority": 211
     }
   ],
   "home": {
     "order": 26,
     "glyph": "picture",
     "idle": "Off",
-    "hint": "Open Mods > fpvOS to start",
+    "hint": "In Select Aircraft, pick FPVOS",
     "card": true,
     "footer": "fpvOS",
     "pills": [
@@ -153,9 +217,6 @@
         "file": "fpvos.log"
       }
     ]
-  },
-  "page": {
-    "status": true
   },
   "links": {
     "source": "https://github.com/bkleiner/tinkerglass-mod-fpvos",

@@ -123,6 +123,16 @@ static size_t build_record(uint8_t *out, uint16_t pic, const uint8_t *pay, size_
     return 3u + 48u + pay_len + 4u;
 }
 
+/* As build_record, with the slice number and flags of an air unit that sends pictures in slices. */
+static size_t slice_record(uint8_t *out, unsigned pic, const uint8_t *pay, size_t pay_len, uint8_t slice) {
+    size_t n = build_record(out, (uint16_t)pic, pay, pay_len);
+    out[3u + AR8030_REC_SLICE] = slice;
+    unsigned sum = 0;
+    for (int i = 2; i < 42; i++) sum += out[3 + i];
+    out[3 + 1] = (uint8_t)sum;
+    return n;
+}
+
 static void test_video_stream_records_and_framing(void) {
     /* Build keyframe payload: VPS (type 32) + IDR (type 19, first slice) */
     uint8_t key_pay[64];
@@ -156,11 +166,31 @@ static void test_video_stream_records_and_framing(void) {
         size_t chunk = (off - i < 7) ? (off - i) : 7;
         ar8030_stream_push(&vs, wire + i, chunk);
     }
-    assert(vs.records == 3);
+    assert(vs.records == 4); /* taken as soon as complete; the last picture is still open */
     assert(vs.bad_records == 0);
     assert(ctx.count == 3);
     assert(ctx.keys == 1);
     assert(ctx.damaged == 0);
+    ar8030_stream_free(&vs);
+
+    /* The air unit's times: only with its tag and feature bit, and in on_au they are that picture's */
+    assert(!vs.air.known);
+    uint8_t *h4 = wire + off - (27u + 3u + 48u + 4u) + 3u;
+    assert(h4[0] == 0x80u);
+    h4[AR8030_REC_TAG] = 'K';
+    h4[AR8030_REC_FEATURES] = AR8030_FEATURE_TIMES;
+    memcpy(h4 + AR8030_REC_PTS, "\x40\x42\x0f\0\1\0\0\0", 8);
+    memcpy(h4 + AR8030_REC_T_ENCODED, "\x78\x05\x2c\x01", 4); /* 14 ms, 3 ms */
+    h4[AR8030_REC_FPS] = 90u;
+    memcpy(h4 + AR8030_REC_WIDTH, "\x00\x05", 2);
+    memcpy(h4 + AR8030_REC_HEIGHT, "\xd0\x02", 2);
+    unsigned sum4 = 0u;
+    for (unsigned i = 2u; i < AR8030_REC_HEADER_LEN; i++) sum4 += h4[i];
+    h4[1] = (uint8_t)sum4;
+    assert(ar8030_stream_init(&vs, on_au, on_damage, &ctx) == 0);
+    ar8030_stream_push(&vs, wire, off);
+    assert(vs.records == 4 && vs.air.known && vs.air.capture_us == 0x1000f4240ull && vs.air.sent_us == 17000u);
+    assert(vs.mode.width == 1280u && vs.mode.height == 720u && vs.mode.fps == 90u);
     ar8030_stream_free(&vs);
 
     /* Flip one byte inside record 2 payload -> must be flagged as bad_record */
@@ -170,6 +200,53 @@ static void test_video_stream_records_and_framing(void) {
     ar8030_stream_push(&vs, wire, off);
     assert(vs.bad_records == 1);
     assert(ctx.damaged >= 1);
+    ar8030_stream_free(&vs);
+
+    /* Slice numbers: a picture is handed over with its last slice, and only an intact keyframe starts. */
+    uint8_t key2[32] = { 0, 0, 0, 1, 19u << 1, 1, 0x20 }, p2[32] = { 0, 0, 0, 1, 1u << 1, 1, 0x20 };
+    memset(key2 + 7, 0x77, 20);
+    memset(p2 + 7, 0x66, 20);
+    size_t at[7];
+    off = 0;
+    for (unsigned pic = 1; pic <= 3; pic++) {
+        int key = pic < 3;
+        at[pic * 2 - 2] = off;
+        off += slice_record(wire + off, pic, key ? key_pay : p_pay, key ? kp : 27, AR8030_SLICE_MORE);
+        at[pic * 2 - 1] = off;
+        off += slice_record(wire + off, pic, key ? key2 : p2, 27, AR8030_SLICE_LAST | 1u);
+    }
+    at[6] = off;
+    memset(&ctx, 0, sizeof ctx);
+    assert(ar8030_stream_init(&vs, on_au, on_damage, &ctx) == 0);
+    ar8030_stream_push(&vs, wire, off);
+    assert(ctx.count == 3 && ctx.keys == 2 && ctx.damaged == 0);
+    ar8030_stream_free(&vs);
+
+    for (int lost = 0; lost < 2; lost++) { /* the first keyframe misses a slice: wait for the second */
+        memset(&ctx, 0, sizeof ctx);
+        assert(ar8030_stream_init(&vs, on_au, on_damage, &ctx) == 0);
+        ar8030_stream_push(&vs, wire, at[lost]);
+        ar8030_stream_push(&vs, wire + at[lost + 1], off - at[lost + 1]);
+        assert(ctx.count == 2 && ctx.keys == 1 && vs.keys_bad == 1);
+        ar8030_stream_free(&vs);
+    }
+
+    /* Both keyframes miss their last slice: start on the second all the same, it has its parameter sets. */
+    memset(&ctx, 0, sizeof ctx);
+    assert(ar8030_stream_init(&vs, on_au, on_damage, &ctx) == 0);
+    ar8030_stream_push(&vs, wire, at[1]);
+    ar8030_stream_push(&vs, wire + at[2], at[3] - at[2]);
+    ar8030_stream_push(&vs, wire + at[4], off - at[4]);
+    assert(ctx.count == 2 && ctx.keys == 1 && vs.keys_bad == 1 && ctx.damaged >= 1);
+    ar8030_stream_free(&vs);
+
+    /* A record cut short by a loss: only that one is dropped. */
+    memset(&ctx, 0, sizeof ctx);
+    assert(ar8030_stream_init(&vs, on_au, on_damage, &ctx) == 0);
+    ar8030_stream_push(&vs, wire, at[4] + 60u);
+    ar8030_stream_push(&vs, wire + at[5], off - at[5]);
+    ar8030_stream_push(&vs, wire + at[4], 0);
+    assert(vs.bad_records == 1 && vs.records == 6 && ctx.count == 2);
     ar8030_stream_free(&vs);
 }
 
@@ -190,23 +267,46 @@ static void test_osd_and_air_commands(void) {
     ar8030_osd_init(&p);
 
     /* Type 5 air unit report */
-    uint8_t rep[48];
+    uint8_t rep[50];
     memset(rep, 0, sizeof rep);
     rep[0] = 0xfe; rep[1] = 0xa5;
-    uint16_t rlen = (uint16_t)(34u << 4);
+    uint16_t rlen = (uint16_t)(39u << 4);
     rep[4] = (uint8_t)(rlen & 0xffu);
     rep[5] = (uint8_t)(rlen >> 8);
     rep[6] = 5;
     rep[7] = 52;          /* 52 C */
     rep[15] = 100;        /* power = 100 */
-    rep[35] = 1;          /* low_power = 1 */
+    rep[35] = 1 | 4;      /* low power, the encoder does not run, the video is held back */
+    rep[43] = 7;
+    rep[44] = 0x53;       /* a counter, 3 packets not sent */
     rep[36] = 84;         /* 84 / 4 = 21.0 dBm */
     assert(ar8030_osd_push(&p, rep, sizeof rep) == 0);
     assert(p.air.count == 1);
     assert(p.air.temp_c == 52);
     assert(p.air.power == 100);
-    assert(p.air.low_power == 1);
+    assert(p.air.low_power == 1 && p.air.encoder == 0 && p.air.paused == 1);
+    assert(p.air.camera_off == 0);
+    rep[35] |= 8; /* the camera switched off for the heat */
+    {
+        static __typeof__(p) again;
+        again = p;
+        assert(ar8030_osd_push(&again, rep, sizeof rep) == 0);
+        assert(again.air.camera_off == 1 && again.air.low_power == 1);
+    }
+    rep[35] &= (uint8_t)~8u;
+    assert(p.air.no_picture == 7 && p.air.not_sent == 3);
     assert(p.air.dbm > 20.9f && p.air.dbm < 21.1f);
+
+    /* Type 4: the version, its last byte is the low power setting; behind it another report */
+    uint8_t ver[24 + sizeof rep] = { 0xfe, 0xa5, 0, 0, 0, 1, 4, 'K', 'A' }; /* 16 << 4 */
+    memcpy(ver + 24, rep, sizeof rep);
+    assert(p.air.low_setting == -1);
+    for (int on = 1; on >= 0; on--) {
+        ver[21] = (uint8_t)on;
+        assert(ar8030_osd_push(&p, ver, sizeof ver) == 0 && p.air.low_setting == on);
+    }
+    assert(p.air.count == 3);
+    assert(ar8030_osd_push(&p, ver, 21) == 0 && p.air.low_setting == 0); /* cut short */
 
     /* Type 2 MSP v2 cmd=182 DisplayPort screen writing "FPV" at (row=2, col=5) */
     uint8_t msp[32];
@@ -250,7 +350,75 @@ static void test_osd_and_air_commands(void) {
     assert(cmd[12] == (uint8_t)(crc >> 24));
 }
 
+/* Rates 3/4 and 2/3: any word is a code word for the checks it gives itself, as with the scrambled ones on the air */
+static void test_ldpc_rate(ar8030_ldpc_rate rate, int checks) {
+    uint8_t word[AR8030_LDPC_N], dec[AR8030_LDPC_N], target[AR8030_LDPC_CHECKS];
+    int16_t llr[AR8030_LDPC_N];
+    uint32_t x = 12345u;
+    assert(ar8030_ldpc_checks(rate) == checks && ar8030_ldpc_checks(AR8030_LDPC_R12) == 1152);
+    for (int round = 0; round < 20; round++) {
+        for (int i = 0; i < AR8030_LDPC_N; i++) {
+            x = x * 1664525u + 1013904223u;
+            word[i] = (uint8_t)(x >> 31);
+        }
+        (void)ar8030_ldpc_syndrome_at(rate, word, NULL, target);
+        for (int i = 0; i < AR8030_LDPC_N; i++) llr[i] = word[i] ? -50 : 50;
+        for (int k = 0; k < 60; k++) { /* 2.6 % wrong, and less sure of themselves */
+            x = x * 1664525u + 1013904223u;
+            int at = (int)((x >> 8) % AR8030_LDPC_N);
+            llr[at] = word[at] ? 15 : -15;
+        }
+        int flips = 0;
+        assert(ar8030_ldpc_decode_word_at(rate, llr, target, 0, dec, &flips) == 0);
+        assert(memcmp(dec, word, sizeof word) == 0 && flips > 40 && flips <= 60);
+    }
+}
+
+/* Both sequences on top of the code words, against values computed apart from the code */
+static void test_scrambling(void) {
+    static uint16_t tones[24 * 384];
+    static uint8_t in_phase[24 * 384], quadrature[24 * 384], data[9216];
+    for (int i = 0; i < 24 * 384; i++) tones[i] = (uint16_t)(i % 384 + 24); /* passes DC: 215 -> 216 */
+    ar8030_tone_signs(tones, 384, in_phase, quadrature);
+    static const int k_at[8] = { 0, 1, 190, 191, 192, 193, 384 + 192, 23 * 384 + 383 };
+    static const uint8_t k_in[8] = { 0, 1, 0, 1, 1, 1, 0, 0 }, k_quad[8] = { 1, 0, 1, 0, 0, 0, 0, 0 };
+    for (int i = 0; i < 8; i++) assert(in_phase[k_at[i]] == k_in[i] && quadrature[k_at[i]] == k_quad[i]);
+    ar8030_data_scrambler(data, sizeof data);
+    unsigned ones = 0u, last = 0u;
+    for (size_t i = 0; i < sizeof data; i++) ones += data[i];
+    for (size_t i = sizeof data - 16u; i < sizeof data; i++) last = last << 1 | data[i];
+    assert(ones == 4621u && last == 0xe298u); /* no new start at 4608 */
+}
+
+static void test_interleaver(void) {
+    /* FNV-1a over the maps taken from recordings */
+    static const struct { int mcs, words; uint64_t sum; } k_map[] = {
+        { -1, 1, 0x3cb64b7b0d46aa2dull }, { 0, 2, 0x17da08ce9f80e995ull }, { 3, 4, 0xb41f456ff8a23a5dull }, { 5, 4, 0xb41f456ff8a23a5dull }, { 6, 8, 0x72227ce494503d35ull },
+        { 8, 8, 0x72227ce494503d35ull }, { 10, 12, 0xf47d36ed678bc04dull },
+    };
+    static uint16_t at[AR8030_LDPC_MAX_WORDS * AR8030_LDPC_N];
+    for (size_t m = 0; m < sizeof k_map / sizeof k_map[0]; m++) {
+        static uint8_t seen[AR8030_LDPC_MAX_WORDS * AR8030_LDPC_N];
+        const int n = k_map[m].words * AR8030_LDPC_N;
+        uint64_t sum = 0xcbf29ce484222325ull;
+        memset(seen, 0, sizeof seen);
+        assert(ar8030_interleaver(k_map[m].mcs, at) == k_map[m].words);
+        for (int i = 0; i < n; i++) {
+            assert(at[i] < n && !seen[at[i]]);
+            seen[at[i]] = 1u;
+            sum = (sum ^ (at[i] & 0xffu)) * 0x100000001b3ull;
+            sum = (sum ^ (at[i] >> 8)) * 0x100000001b3ull;
+        }
+        assert(sum == k_map[m].sum);
+    }
+    assert(ar8030_interleaver(4, at) == 0);
+}
+
 int main(void) {
+    test_scrambling();
+    test_interleaver();
+    test_ldpc_rate(AR8030_LDPC_R34, 576);
+    test_ldpc_rate(AR8030_LDPC_R23, 768);
     test_ldpc_encode_decode_clean_and_scrambled();
     test_video_stream_records_and_framing();
     test_osd_and_air_commands();

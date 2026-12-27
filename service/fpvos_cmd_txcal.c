@@ -3,17 +3,21 @@
  *
  * Fires single TXDFE2 bursts (Goggles 3 Band-4 minimum gain, RFIC0 5G ch0) through the L1C RFC
  * splice with a chosen leading wait (ar8030_tx.h RFC layout contract) while streaming FIQ1 from
- * RFIC1 RX (default --ant-rx=0, unmuted during RFIC0 TX), finds our own TX leakage in the capture,
+ * RFIC1 RX (--ant-rx=0 or 1, unmuted during RFIC0 TX), finds our own TX leakage in the capture,
  * and prints measured-minus-intended start for each shot plus a linear fit against the wait.
- * The intercept is the correction to add to contract.json s2dsp.rfc_start_latency_ticks; slope ~0.
+ * The intercept is the correction to add to contract.json s2dsp.l1c_lite_rfc_latency_ticks; slope ~0.
  *
- *   fpvos_view tx-cal [--live-tx] [--tx-gain=0x80] [--channel=N] [--ant-rx=0] [--shots=5]
+ * N3: none of this measures anything. Antennas 0/1 are on the chip that transmits and are muted during the burst,
+ * and 2/3 are not captured (the L1C receives 0 and 1 and hands out antenna 0 instead).
+ *
+ *   fpvos_view tx-cal [--live-tx] [--tx-gain=0x00] [--channel=N] [--ant-rx=3] [--shots=5]
  *                     [--latency=TICKS] [--assets=DIR] [--no-lock] [--frames=48]
  *                     [--wait=TICKS] [--burst=SAMPLES] [--gap-ms=300] [--no-txdfe]
+ *                     [--wave=FILE (raw complex int16)] [--save=PREFIX (per-shot .fiq + .txt)]
  *
  * Isolation (live stall debugging): --wait forces the leading wait (2..131070 ticks), --burst
  * shortens the TX window (multiple of 1024 samples), --no-txdfe runs the live RFIC/GPIO program
- * without a TXDFE0 submit. After every shot the L1C counters are read; when stock L1C stops
+ * without a TXDFE submit. After every shot the L1C counters are read; when the L1C stops
  * advancing (no IPC / RFC calls) the run prints the state, stops shooting and restores stock.
  *
  * Suggested run plan: dryrun; --live-tx --no-txdfe --wait=2; --live-tx --burst=10240 --wait=2;
@@ -36,8 +40,11 @@
 #include <unistd.h>
 
 #include "ar8030_tx.h"
-#include "fpvdroid_reply.h"
+#include "fpvos_join_defaults.h"
+#include "fpvos_link.h"
+#include "fpvos_reply.h"
 #include "fpvos_rx.h"
+#include "fpvos_session.h"
 #include "fpvos_view_internal.h"
 #include "open8030_mac.h"
 #include "s2_loader.h"
@@ -78,32 +85,47 @@ static int cmp_dbl(const void *a, const void *b) {
 
 static double g_txcal_tone_hz = 250e3;
 static double g_txcal_amp = 1800.0;
+static const char *g_txcal_wave = NULL; /* --wave=FILE: raw complex int16 samples at FPVOS_REPLY_TX_HZ to play instead */
 
-/* Test waveform: first bind.bin reply (if --assets has it), else a +g_txcal_tone_hz tone burst. */
+/* Test waveform: with --assets a reply to address 0, else a +g_txcal_tone_hz tone burst. */
 static size_t build_waveform(const char *assets_dir, ar8030_ci16 *out, size_t cap, double *energy_lead_us,
                              const char **what) {
-    size_t n = cap < FPVDROID_OUT_SAMPLES ? cap : FPVDROID_OUT_SAMPLES;
+    size_t n = cap < FPVOS_REPLY_OUT_SAMPLES ? cap : FPVOS_REPLY_OUT_SAMPLES;
     n &= ~(size_t)1023u;
-    if (assets_dir && *assets_dir) {
-        char path[512];
-        snprintf(path, sizeof path, "%s/bind.bin", assets_dir);
-        fpvdroid_reply_file f;
-        if (fpvdroid_reply_file_load(path, &f) == 0) {
-            ar8030_ci16 *full = calloc(FPVDROID_OUT_SAMPLES, sizeof *full);
-            size_t got = full ? fpvdroid_body_to_s2(fpvdroid_reply_body(&f, 0), NULL, full, FPVDROID_OUT_SAMPLES) : 0u;
-            fpvdroid_reply_file_free(&f);
-            if (got == FPVDROID_OUT_SAMPLES) {
-                memcpy(out, full, n * sizeof *out);
-                free(full);
-                *energy_lead_us = FPVDROID_OUT_LEAD_US;
-                *what = "fpvDROID bind.bin[0]";
+    if (g_txcal_wave) {
+        FILE *wf = fopen(g_txcal_wave, "rb");
+        if (wf) {
+            memset(out, 0, n * sizeof *out);
+            size_t got = fread(out, sizeof *out, n, wf);
+            fclose(wf);
+            if (got > 0u) {
+                *energy_lead_us = 0.0;
+                *what = g_txcal_wave;
                 return n;
             }
-            free(full);
+        }
+        fprintf(stderr, "tx-cal: cannot read --wave=%s, using the default waveform\n", g_txcal_wave);
+    }
+    if (assets_dir && *assets_dir) {
+        ar8030_ci16 *full = calloc(FPVOS_REPLY_OUT_SAMPLES, sizeof *full);
+        const uint8_t none[4] = { 0 };
+        uint8_t seq = 0u, packet[FPVOS_REPLY_PACKET_MAX], ctl[7], bits[FPVOS_REPLY_SYMBOLS * FPVOS_REPLY_TONES];
+        fpvos_link link;
+        fpvos_link_init(&link, none, 0u, 0, 0u);
+        link.have_air = 1;
+        const size_t len = fpvos_link_next(&link, &seq, packet, ctl);
+        const int ok = full && fpvos_reply_bits(seq, ctl, packet, len, bits) == 0 &&
+                       fpvos_reply_wave(0u, bits, -493312.5, 500.0f, full, FPVOS_REPLY_OUT_SAMPLES) != 0u;
+        if (ok) memcpy(out, full, n * sizeof *out);
+        free(full);
+        if (ok) {
+            *energy_lead_us = FPVOS_REPLY_LEAD_US;
+            *what = "a reply to nobody";
+            return n;
         }
     }
     for (size_t i = 0; i < n; i++) {
-        double a = 2.0 * 3.14159265358979323846 * g_txcal_tone_hz * (double)i / FPVDROID_TX_FS_HZ;
+        double a = 2.0 * 3.14159265358979323846 * g_txcal_tone_hz * (double)i / FPVOS_REPLY_TX_HZ;
         out[i].i = (int16_t)lrint(g_txcal_amp * cos(a));
         out[i].q = (int16_t)lrint(g_txcal_amp * sin(a));
     }
@@ -324,68 +346,37 @@ out:
     return onset;
 }
 
-static int parse_rffe_opt(const char *s, ar8030_s2_rfc_tx_fe_opts *fe) {
-    unsigned port = 0, usid = 0, txm = 0, rxm = 0;
-    if (sscanf(s, "%u:%u:%x:%x", &port, &usid, &txm, &rxm) != 4 ||
-        port > 3u || usid > 15u || txm > 0xffu || rxm > 0xffu) {
-        return -1;
-    }
-    fe->rffe_en      = 1u;
-    fe->rffe_port    = (uint8_t)port;
-    fe->rffe_usid    = (uint8_t)usid;
-    fe->rffe_tx_mode = (uint8_t)txm;
-    fe->rffe_rx_mode = (uint8_t)rxm;
-    return 0;
-}
-
-static int parse_strobe_opt(const char *s, ar8030_s2_rfc_tx_fe_opts *fe) {
-    unsigned r0 = 0, r1 = 0;
-    int n = sscanf(s, "%x,%x", &r0, &r1);
-    if (n < 1 || r0 > 0xffu || r1 > 0xffu) return -1;
-    fe->tx_strobe_reg[0] = (uint8_t)r0;
-    fe->tx_strobe_reg[1] = (uint8_t)((n >= 2) ? r1 : 0u);
-    return 0;
-}
-
 int cmd_tx_cal(int argc, char **argv) {
     uint8_t ch = (uint8_t)TG_FPVOS_OPEN8030_DEFAULT_CHANNEL;
     int live_tx = 0, try_lock = 1, n_shots = 5, no_txdfe = 0, gap_ms = 300;
     long force_wait = -1, burst = 0;
     int dump_prog = 0, prog_variant = 0;
-    uint8_t chain_mask = 1u, spi_port = 0u; /* G3: TXDFE0+AFE_TX0 -> RFIC0 (SPI0) + Bank1 FEM 0x57; RFIC1 (ant 2..3) unmuted RX */
-    uint8_t tx_gain = AR8030_S2_TX_GAIN_SAFE_MAX;
+    uint8_t tx_gain = AR8030_S2_TX_GAIN_SAFE_MIN;
     uint32_t ant_rx = 3u, n_frames = 48u;
-    int32_t latency = AR8030_S2_RFC_START_LATENCY_TICKS;
-    const char *assets_dir = NULL;
+    int32_t latency = (int32_t)TG_S2DSP_L1C_LITE_RFC_LATENCY_TICKS;
+    const char *assets_dir = NULL, *save_prefix = NULL;
     ar8030_s2_rfc_tx_fe_opts fe;
     memset(&fe, 0, sizeof fe);
     fe.fem_bank1_en = 1u;
-    fe.fem_bank1_tx = 0x57u;
-    fe.fem_bank1_rx = 0x4bu;
+    fe.fem_bank1_tx = AR8030_S2_FEM_5G_TX;
+    fe.fem_bank1_rx = AR8030_S2_FEM_5G_RX;
+    fe.tx_off_first = TG_S2DSP_BOARD_N3;
+#if TG_S2DSP_BOARD_N3
+    fe.rx_off = 2u; /* ant 0/1 are on the chip that transmits */
+#endif
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--live-tx")) live_tx = 1;
         else if (!strcmp(argv[i], "--no-lock")) try_lock = 0;
         else if (!strcmp(argv[i], "--no-txdfe")) no_txdfe = 1;
-        else if (!strcmp(argv[i], "--no-gpio")) fe.no_gpio = 1;
-        else if (!strcmp(argv[i], "--afe-gpio")) fe.afe_gpio_en = 1;
-        else if (!strcmp(argv[i], "--no-fem")) fe.fem_bank1_en = 0u;
-        else if (!strcmp(argv[i], "--fem-tx")) { fe.fem_bank1_en = 1; fe.fem_bank1_tx = 0x57u; fe.fem_bank1_rx = 0x4bu; }
-        else if (!strncmp(argv[i], "--fem-tx=", 9)) {
-            fe.fem_bank1_en = 1;
-            fe.fem_bank1_tx = (uint8_t)strtoul(argv[i] + 9, NULL, 16);
-            fe.fem_bank1_rx = 0x4bu;
+        else if (!strncmp(argv[i], "--fem2=", 7)) {
+            unsigned t2 = 0, r2 = 0;
+            if (sscanf(argv[i] + 7, "%x:%x", &t2, &r2) == 2 && t2 <= 0xffu && r2 <= 0xffu) {
+                fe.fem_bank2_en = 1u; fe.fem_bank2_tx = (uint8_t)t2; fe.fem_bank2_rx = (uint8_t)r2;
+            }
         }
+        else if (!strcmp(argv[i], "--rx-off")) fe.rx_off = TG_S2DSP_BOARD_N3 ? 2u : 1u;
         else if (!strcmp(argv[i], "--env")) g_txcal_env = 1;
         else if (!strcmp(argv[i], "--dump-prog")) dump_prog = 1;
-        else if (!strncmp(argv[i], "--chain-mask=", 13)) {
-            chain_mask = (uint8_t)strtoul(argv[i] + 13, NULL, 0);
-            if (chain_mask < 1u || chain_mask > 3u) { fprintf(stderr, "tx-cal: --chain-mask=1..3\n"); return 2; }
-        }
-        else if (!strncmp(argv[i], "--spi-port=", 11)) {
-            unsigned long p = strtoul(argv[i] + 11, NULL, 0);
-            if (p > 1u) { fprintf(stderr, "tx-cal: --spi-port=0|1\n"); return 2; }
-            spi_port = (uint8_t)p;
-        }
         else if (!strncmp(argv[i], "--prog=", 7)) {
             /* bench isolation of the live program's middle section (header/wait/tail kept):
              * spi = RFIC SPI bursts only, gate = TX gate/trigger + burst wait only, rx = RX-restore SPI only */
@@ -396,8 +387,9 @@ int cmd_tx_cal(int argc, char **argv) {
         }
         else if (!strncmp(argv[i], "--wait=", 7)) {
             force_wait = strtol(argv[i] + 7, NULL, 0);
-            if (force_wait < 2 || force_wait > 131070) {
-                fprintf(stderr, "tx-cal: --wait must be 2..131070 ticks\n");
+            if (force_wait < (long)AR8030_S2_RFC_WAIT_MIN || force_wait > (long)AR8030_S2_RFC_WAIT_MAX) {
+                fprintf(stderr, "tx-cal: --wait must be %u..%u ticks\n",
+                        (unsigned)AR8030_S2_RFC_WAIT_MIN, (unsigned)AR8030_S2_RFC_WAIT_MAX);
                 return 2;
             }
         } else if (!strncmp(argv[i], "--burst=", 8)) {
@@ -440,48 +432,50 @@ int cmd_tx_cal(int argc, char **argv) {
             latency = (int32_t)strtol(argv[i] + 10, NULL, 0);
         } else if (!strncmp(argv[i], "--assets=", 9)) {
             assets_dir = argv[i] + 9;
-        } else if (!strncmp(argv[i], "--rffe=", 7)) {
-            if (parse_rffe_opt(argv[i] + 7, &fe) != 0) {
-                fprintf(stderr, "tx-cal: bad --rffe=PORT:USID:TXHEX:RXHEX\n");
-                return 2;
-            }
-        } else if (!strncmp(argv[i], "--tx-strobe=", 12)) {
-            if (parse_strobe_opt(argv[i] + 12, &fe) != 0) {
-                fprintf(stderr, "tx-cal: bad --tx-strobe=R0HEX[,R1HEX]\n");
-                return 2;
-            }
+        } else if (!strncmp(argv[i], "--wave=", 7)) {
+            g_txcal_wave = argv[i] + 7;
+        } else if (!strncmp(argv[i], "--save=", 7)) {
+            save_prefix = argv[i] + 7;
+        } else {
+            fprintf(stderr, "tx-cal: unknown option %s\n", argv[i]);
+            return 2;
         }
     }
     if (n_shots < 1) n_shots = 1;
     if (n_shots > TXCAL_MAX_SHOTS) n_shots = TXCAL_MAX_SHOTS;
 
+    if (TG_S2DSP_BOARD_N3 && fe.fem_bank2_en) {
+        fprintf(stderr, "tx-cal: GPIO bank 2 is for the Goggles 3\n");
+        return 2;
+    }
+    if (!fpvos_tx_gain_allowed(tx_gain, TG_S2DSP_BOARD_N3)) {
+        fprintf(stderr, "tx-cal: --tx-gain above 0x%02x is not allowed on these goggles (contract.json: tx_safe_gain_max)\n",
+                (unsigned)TG_S2DSP_TX_SAFE_GAIN_MAX);
+        return 2;
+    }
+    if (live_tx && !TG_S2DSP_TX_LIVE) {
+        fprintf(stderr, "tx-cal: transmitting is not enabled on these goggles (contract.json: tx_live)\n");
+        return 2;
+    }
     size_t ap_len = 0, l1c_len = 0;
-    uint8_t *ap_hook  = load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len);
-    uint8_t *l1c_hook = load_asset_file("fpvos_l1c_hook.bin", 4096u, &l1c_len);
-    if (!ap_hook || !l1c_hook) {
-        free(ap_hook);
-        free(l1c_hook);
+    uint8_t *ap = fpvos_load_ap_image(&ap_len), *l1c = fpvos_load_l1c_image(&l1c_len);
+    if (!ap || !l1c) {
+        free(ap);
+        free(l1c);
         return 1;
     }
-    s2_load_plan plan = {
-        .ap_hook         = ap_hook,
-        .ap_hook_len     = ap_len,
-        .l1c_hook        = l1c_hook,
-        .l1c_hook_len    = l1c_len,
-        .dsp_payload     = NULL,
-        .dsp_payload_len = 0u,
-        .widen_5g_band   = 1,
-    };
+    s2_load_plan plan = { .ap = ap, .ap_len = ap_len, .l1c = l1c, .l1c_len = l1c_len };
 
     int rc = 1;
+    int n_sent = 0; /* bursts that ran: all the N3 can tell */
     uint32_t freq_mhz = open8030_channel_freq_khz(ch) / 1000u;
-    ar8030_ci16 *wave = calloc(FPVDROID_OUT_SAMPLES, sizeof *wave);
+    ar8030_ci16 *wave = calloc(FPVOS_REPLY_OUT_SAMPLES, sizeof *wave);
     txcal_cap cap = { malloc((size_t)n_frames * S2_FIQ_SLOT_BYTES), 0u };
     double err_us[TXCAL_MAX_SHOTS], wait_x[TXCAL_MAX_SHOTS];
     int n_meas = 0;
 
     if (!wave || !cap.buf) goto done;
-    if (s2_radio_load_volatile(&plan, (const volatile int *)&g_stop) != 0) goto done;
+    if (fpvos_radio_load(&plan, (const volatile int *)&g_stop) != 0) goto done;
 
     s2_rx_stats st;
     memset(&st, 0, sizeof st);
@@ -498,7 +492,6 @@ int cmd_tx_cal(int argc, char **argv) {
         uint8_t *lock_buf = malloc((size_t)lock_frames * S2_FIQ_SLOT_BYTES);
         fpvos_rx_config rcfg;
         memset(&rcfg, 0, sizeof rcfg);
-        rcfg.assets_dir = assets_dir;
         rx = fpvos_rx_create(&rcfg);
         uint32_t got = 0;
         if (rx && lock_buf &&
@@ -514,6 +507,8 @@ int cmd_tx_cal(int argc, char **argv) {
     printf("tx-cal: CH %u (%u MHz) %s gain=0x%02x rx_ant=%u latency=%d ticks, %s\n", ch, freq_mhz,
            live_tx ? "LIVE-TX (Band4 min-gain, chain 0)" : "DRYRUN (RF OFF)", tx_gain, ant_rx, latency,
            rt ? "rhythm locked: firing in DL->UL gaps" : "free-running (no air unit lock)");
+    if (TG_S2DSP_BOARD_N3)
+        printf("tx-cal: N3: the capture is antenna %u, muted during the burst: onset is no measurement\n", ant_rx == 1u ? 1u : 0u);
 
     double e_lead_us = 0.0;
     const char *what = "";
@@ -528,31 +523,32 @@ int cmd_tx_cal(int argc, char **argv) {
     }
     ar8030_s2_rfc_tx_prog txprog;
     uint32_t tx_desc[AR8030_S2_TXDFE_DESC_WORDS];
-    uint32_t burst_ticks = ar8030_s2_txdfe_burst_ticks((uint32_t)n_wave);
+    uint32_t burst_ticks = ar8030_s2_txdfe_burst_ticks_at((uint32_t)n_wave, FPVOS_REPLY_TX_HZ);
     if (burst_ticks == 0u ||
-        ar8030_s2_build_rfc_tx_prog_ex(spi_port, chain_mask, tx_gain, 0x20u, burst_ticks, &fe, &txprog) != 0) {
+        ar8030_s2_build_rfc_tx_prog_ex(AR8030_S2_TX_5G_SPI_PORT, 1u, tx_gain, 0x20u, burst_ticks, &fe, &txprog) != 0) {
         goto unlock;
     }
     /* When --no-txdfe is used without an explicit --prog=gate / --prog=gate-on override,
      * convert 0x30xxxxxx TXDFE start/stop strobes into tick-identical pure waits (w & 0xffff):
-     * firing 0x3005xxxx START while TXDFE0 has 0 queued descriptors raises TXDFE0 empty-FIFO
+     * firing 0x3005xxxx START while TXDFE has 0 queued descriptors raises TXDFE empty-FIFO
      * IRQ bit 1 (0x5208001c -> fatal L1C assert file 0x400, line 0x46b). */
+    const unsigned body_lo = AR8030_S2_RFC_WAIT_IDX + AR8030_S2_RFC_WAIT_WORDS;
     if (no_txdfe && prog_variant != 2 && prog_variant != 4 && prog_variant != 5) {
-        for (unsigned k = 4u; k + 4u < txprog.desc_count; k++) {
+        for (unsigned k = body_lo; k + 4u < txprog.desc_count; k++) {
             if ((txprog.desc_words[k] >> 24) == 0x30u) {
                 txprog.desc_words[k] &= 0xffffu;
                 if (txprog.desc_words[k] == 0u) txprog.desc_words[k] = 1u;
             }
         }
     }
-    if (prog_variant > 0 && txprog.desc_count > 8u) {
+    if (prog_variant > 0 && txprog.desc_count > body_lo + 4u) {
         uint32_t keep[AR8030_S2_RFC_MAX_DESC_WORDS];
         unsigned n = 0, last_spi = 0;
-        for (unsigned k = 4; k + 4 < txprog.desc_count; k++)
+        for (unsigned k = body_lo; k + 4u < txprog.desc_count; k++)
             if ((txprog.desc_words[k] >> 28) == 0x9u) last_spi = k;
         for (unsigned k = 0; k < txprog.desc_count; k++) {
             uint32_t w = txprog.desc_words[k];
-            int mid = (k >= 4u && k + 4u < txprog.desc_count);
+            int mid = (k >= body_lo && k + 4u < txprog.desc_count);
             int is_spi = ((w >> 28) == 0x9u);
             if (mid && prog_variant == 1 && !is_spi) continue;
             if (mid && prog_variant == 2 && is_spi) continue;
@@ -574,12 +570,12 @@ int cmd_tx_cal(int argc, char **argv) {
         printf("\n");
     }
     printf("tx-cal: staged %zu samples (%.3f ms, %s); energy expected %.1f us after sample 0\n",
-           n_wave, (double)n_wave / 15360.0, what, e_lead_us);
+           n_wave, (double)n_wave * 1e3 / FPVOS_REPLY_TX_HZ, what, e_lead_us);
 
     /* DRYRUN program: stock header, the same leading wait, 2-word SPI bank-select no-op, stock tail */
     static const uint32_t k_noop_spi[2] = { 0x0780u, 0x7c00u };
-    uint32_t noop_desc[9] = { 0x383c0028u, 0x00000027u, 1u, 1u, 0x90000000u,
-                              0x0000000au, 0x10000000u, 0x00000001u, 0x00000001u };
+    uint32_t noop_desc[11] = { 0x383c0028u, 0x00000027u, 1u, 1u, 1u, 1u, 0x90000000u,
+                               0x0000000au, 0x10000000u, 0x00000001u, 0x00000001u };
     int async_warned = 0;
     {
         uint32_t warm_f = 0u;
@@ -616,11 +612,12 @@ int cmd_tx_cal(int argc, char **argv) {
         memset(&sres, 0, sizeof sres);
         int tx_rc;
         if (live_tx && no_txdfe) {
-            /* live RFIC/GPIO TX-on/RX-restore program, no TXDFE0 submit: isolates RFC from TXDFE */
+            /* live RFIC/GPIO TX-on/RX-restore program, no TXDFE submit: isolates RFC from TXDFE */
             tx_rc = s2_bridge_rfc_splice(tm.target_sf | TXCAL_SPLICE_ASYNC, txprog.spi_words, txprog.spi_count,
                                          txprog.desc_words, txprog.desc_count, &sres, 2000);
         } else if (live_tx) {
             (void)ar8030_s2_build_txdfe_desc(S2_TX_BUF_BASE, (uint32_t)n_wave, (uint8_t)(0x60u + s), tx_desc);
+            (void)ar8030_s2_txdfe_rate(tx_desc, FPVOS_REPLY_TX_HZ);
             tx_rc = s2_bridge_rfc_txdfe_splice(tm.target_sf | TXCAL_SPLICE_ASYNC,
                                                txprog.spi_words, txprog.spi_count,
                                                txprog.desc_words, txprog.desc_count,
@@ -629,14 +626,18 @@ int cmd_tx_cal(int argc, char **argv) {
             /* DRYRUN: same timed program shape, SPI replaced by a benign bank-select no-op */
             uint32_t ww[AR8030_S2_RFC_WAIT_WORDS];
             (void)ar8030_s2_rfc_split_wait(tm.wait_ticks, ww);
-            noop_desc[AR8030_S2_RFC_WAIT_IDX] = ww[0];
-            noop_desc[AR8030_S2_RFC_WAIT_IDX + 1u] = ww[1];
+            for (unsigned i = 0u; i < AR8030_S2_RFC_WAIT_WORDS; i++)
+                noop_desc[AR8030_S2_RFC_WAIT_IDX + i] = ww[i];
             tx_rc = s2_bridge_rfc_splice(tm.target_sf | TXCAL_SPLICE_ASYNC, k_noop_spi, 2u,
-                                         noop_desc, 9u, &sres, 2000);
+                                         noop_desc, 11u, &sres, 2000);
         }
         int armed_async = (sres.status == 2u);
         if (tx_rc != 0 && !armed_async) {
             printf("  shot %d: splice failed rc=%d status=0x%08x\n", s, tx_rc, sres.status);
+            if (live_tx) {
+                printf("tx-cal: stopping after a fault, %d of %d shots done\n", s, n_shots);
+                break;
+            }
             continue;
         }
         if (!armed_async && !async_warned) {
@@ -659,12 +660,28 @@ int cmd_tx_cal(int argc, char **argv) {
                 printf("  shot %d: splice still armed after capture (status=0x%08x txdfe_en=%u)\n", s, mbox[4], mbox[6]);
         }
         uint32_t exec_sf = (exec_bb28 >> 20) & 0x3ffu;
+        if (!armed_async || mbox[4] == 1u) n_sent++;
 
         if (armed_async && mbox[4] == 0xe0000018u) {
             printf("  shot %d: ul=%u:%06u splice_sf=%u wait=%u missed 2-sf idle window (cur_sf=%u)\n",
                    s, ul_bb28 >> 20, ul_bb28 & 0xfffffu, tm.splice_sf, tm.wait_ticks, exec_sf);
         } else {
             int64_t want = (int64_t)ar8030_bb28_to_ticks(ul_bb28) + (int64_t)llround(e_lead_us * AR8030_S2_TICKS_PER_US);
+            if (save_prefix && cap.frames > 0u) { /* raw FIQ slots + the intended start (linear ticks) */
+                char sp[512];
+                snprintf(sp, sizeof sp, "%s.%d.fiq", save_prefix, s);
+                FILE *sf = fopen(sp, "wb");
+                if (sf) {
+                    (void)fwrite(cap.buf, S2_FIQ_SLOT_BYTES, cap.frames, sf);
+                    fclose(sf);
+                }
+                snprintf(sp, sizeof sp, "%s.%d.txt", save_prefix, s);
+                sf = fopen(sp, "w");
+                if (sf) {
+                    fprintf(sf, "want_ticks=%lld frames=%u\n", (long long)want, cap.frames);
+                    fclose(sf);
+                }
+            }
             double snr = 0.0, all_snr = 0.0, all_us = 0.0;
             int64_t onset = (live_tx && cap.frames > 0u && mbox[0] == 0u)
                                 ? find_onset(&cap, want - 400 * 123, want + 1200 * 123, &snr,
@@ -693,7 +710,13 @@ int cmd_tx_cal(int argc, char **argv) {
             }
         }
 
-        /* L1C liveness: stock must keep calling IPC (1 kHz) and the RFC commit hook */
+        /* A live burst either ran (1) or missed its window (0xe0000018, nothing sent). Anything else: send no more. */
+        if (live_tx && armed_async && mbox[4] != 1u && mbox[4] != 0xe0000018u) {
+            printf("tx-cal: stopping after a fault, shot %d status=0x%08x\n", s, mbox[4]);
+            break;
+        }
+
+        /* L1C liveness: it must keep running (1 kHz), and the RFC commits */
         s2_l1c_stat cur;
         if (have_prev && s2_bridge_l1c_stat(&cur, 1000) == 0) {
             uint32_t d_ipc = cur.ipc_calls - prev.ipc_calls, d_rfc = cur.rfc_calls - prev.rfc_calls;
@@ -708,7 +731,7 @@ int cmd_tx_cal(int argc, char **argv) {
             if (ok_r) printf(" rxpend=%d/%d", (int)(rxcnt[0] - rxcnt[2]), (int)(rxcnt[1] - rxcnt[3]));
             printf("\n");
             if (d_ipc == 0u || d_rfc == 0u) {
-                printf("  STALL after shot %d: stock L1C stopped (ipc %s, rfc %s); re-reading 3x over 300 ms\n", s,
+                printf("  STALL after shot %d: the L1C stopped (ipc %s, rfc %s); re-reading 3x over 300 ms\n", s,
                        d_ipc ? "alive" : "DEAD", d_rfc ? "alive" : "DEAD");
                 dump_l1c_assert();
                 for (int k = 0; k < 3; k++) {
@@ -730,7 +753,10 @@ int cmd_tx_cal(int argc, char **argv) {
         usleep((useconds_t)gap_ms * 1000u);
     }
 
-    if (n_meas >= 2) {
+    if (TG_S2DSP_BOARD_N3 && live_tx) {
+        printf("tx-cal: %d of %d bursts ran; no latency figure on the N3\n", n_sent, n_shots);
+        rc = n_sent == n_shots ? 0 : 1;
+    } else if (n_meas >= 2) {
         double sx = 0, sy = 0, sxx = 0, sxy = 0;
         for (int i = 0; i < n_meas; i++) {
             sx += wait_x[i]; sy += err_us[i]; sxx += wait_x[i] * wait_x[i]; sxy += wait_x[i] * err_us[i];
@@ -742,11 +768,11 @@ int cmd_tx_cal(int argc, char **argv) {
         for (int i = 0; i < n_meas; i++) var += (err_us[i] - mean) * (err_us[i] - mean);
         printf("tx-cal: %d shots: mean err %+.2f us (sd %.2f us), fit err = %+.3f us + %.6f us/wait-tick\n",
                n_meas, mean, sqrt(var / n_meas), icpt, slope);
-        printf("tx-cal: set contract.json s2dsp.rfc_start_latency_ticks = %d (now %d)\n",
+        printf("tx-cal: set contract.json s2dsp.l1c_lite_rfc_latency_ticks = %d (now %d)\n",
                (int)lrint(latency + mean * AR8030_S2_TICKS_PER_US), latency);
         rc = 0;
     } else if (n_meas == 1) {
-        printf("tx-cal: one shot: set rfc_start_latency_ticks = %d (now %d)\n",
+        printf("tx-cal: one shot: set l1c_lite_rfc_latency_ticks = %d (now %d)\n",
                (int)lrint(latency + err_us[0] * AR8030_S2_TICKS_PER_US), latency);
         rc = 0;
     } else if (!live_tx) {
@@ -757,12 +783,16 @@ unlock:
     if (rx) fpvos_rx_destroy(rx);
 restore:
     fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");
-    (void)s2_radio_stock(1);
-    fprintf(stderr, "fpvos_view: stock O4 radio restored\n");
+    if (fpvos_radio_stock() == 0) {
+        fprintf(stderr, "fpvos_view: stock O4 radio restored\n");
+    } else {
+        fprintf(stderr, "fpvos_view: stock O4 radio NOT restored: restart the goggles\n");
+        rc = 1;
+    }
 done:
     free(wave);
     free(cap.buf);
-    free(ap_hook);
-    free(l1c_hook);
+    free(ap);
+    free(l1c);
     return rc;
 }

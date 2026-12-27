@@ -24,10 +24,36 @@ extern "C" {
 
 #define AR8030_REC_HEADER_MAGIC  0x80u
 #define AR8030_REC_HEADER_LEN    42u
+#define AR8030_REC_FPS           9u
+#define AR8030_REC_WIDTH         14u    /* u16 LE */
+#define AR8030_REC_HEIGHT        16u    /* u16 LE */
+#define AR8030_REC_SLICE         32u    /* which slice of the picture: */
+#define AR8030_SLICE_INDEX       0x1fu
+#define AR8030_SLICE_MORE        0x20u  /* others follow */
+#define AR8030_SLICE_LAST        0x40u
+/* kestrel-air's own additions (protocol/kestrel_air.h): zero from other air units */
+#define AR8030_REC_PTS           18u    /* u64 LE: capture, us of the air unit's clock */
+#define AR8030_REC_TAG           33u    /* 'K' */
+#define AR8030_REC_FEATURES      11u
+#define AR8030_FEATURE_TIMES     0x01u  /* the two below are there */
+#define AR8030_REC_T_ENCODED     35u    /* u16 LE, 10 us: capture until out of the encoder */
+#define AR8030_REC_T_QUEUED      37u    /* u16 LE, 10 us: from there until given to the radio */
+#define AR8030_KEYS_WAIT         1u     /* damaged keyframes to pass over before starting on one */
 #define AR8030_STREAM_MAX_BUF    (256u * 1024u)
 
 typedef void (*ar8030_au_cb)(const uint8_t *annexb, size_t len, int is_keyframe, void *ctx);
 typedef void (*ar8030_damage_cb)(void *ctx);
+
+/* When the air unit captured a picture, and how long after that it gave its last slice to the radio */
+typedef struct {
+    uint64_t capture_us; /* by its own clock */
+    uint32_t sent_us;
+    int      known;
+} ar8030_air_times;
+
+typedef struct {
+    unsigned width, height, fps;
+} ar8030_picture_mode;
 
 typedef struct {
     ar8030_au_cb     on_au;
@@ -37,6 +63,7 @@ typedef struct {
     uint64_t records;
     uint64_t bad_records;
     uint64_t frames_out;
+    uint64_t keys_bad;     /* keyframes not used as a start because something was missing */
 
     uint8_t *in_buf;
     size_t   in_len;
@@ -47,17 +74,19 @@ typedef struct {
     size_t   au_len;
     size_t   au_cap;
 
-    uint8_t *rec_buf;
-    size_t   rec_len;
-    size_t   rec_cap;
-
     int32_t  pic_counter;
+    ar8030_picture_mode mode; /* as `air`; zeros: not known */
+    ar8030_air_times air;  /* of the picture being put together; in on_au: of that one */
     uint8_t  started;
     uint8_t  has_slice;
     uint8_t  is_key;
     uint8_t  has_vps;
     uint8_t  stream_open;
     uint8_t  hurt;
+    uint8_t  use_records;  /* video comes in records: take nothing outside of an intact one */
+    uint8_t  skipping;
+    uint8_t  slices_n;     /* slices in this picture, 0: not known */
+    uint32_t slice_mask;   /* those received intact */
 } ar8030_video_stream;
 
 int  ar8030_stream_init(ar8030_video_stream *s, ar8030_au_cb on_au,

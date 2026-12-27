@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>fpvOS on N3 - screen mockups</title>
+<style>
+@font-face{font-family:CP;src:url(../../service/hud_font/ChakraPetch-SemiBold.ttf)}
+body{margin:0;background:#111;color:#eee;font-family:CP,sans-serif}
+.cap{font-size:28px;padding:24px 8px 8px}
+.s{position:relative;width:1920px;height:1080px;overflow:hidden;background:linear-gradient(175deg,#79a9e1 0 58%,#4a8046 58.2% 100%)}
+.s div{position:absolute;box-sizing:border-box;white-space:nowrap}
+.gallery .wrap{zoom:.5}
+</style>
+<body>
+<script>
+const TH={KESTREL:['#fff','#00e6ff','#b3ff00','6,32,51','#8c9eb3','#ffb826','#ff4d40'],
+EMBER:['#fff5e6','#ffb021','#ff6b1a','26,14,6','#b3a18f','#ffe838','#ff2424'],
+ICE:['#fff','#8fd4ff','#00e6ff','6,24,43','#94a8bd','#ffb826','#ff4d40'],
+MONO:['#fff','#cfd9de','#fff','16,19,20','#808a8f','#ffb826','#ff3b30'],
+VIOLET:['#fff','#7dc4ff','#d46bff','23,8,43','#9e94b8','#ffc42e','#ff3838']};
+let T=TH.KESTREL;
+const box=(x,y,w,h,st,t='')=>`<div style="left:${x}px;top:${y}px;width:${w}px;height:${h}px;${st}">${t}</div>`;
+const txt=(x,y,s,c,t,extra='')=>`<div style="left:${x}px;top:${y}px;font-size:${s}px;color:${c};text-shadow:2px 2px 0 #0008;${extra}">${t}</div>`;
+const mid=(y,s,c,t)=>txt(0,y,s,c,t,'width:1920px;text-align:center');
+const g=a=>`rgba(${T[3]},${a})`;
+const hud=()=>`<img src="02-hud.png" style="position:absolute;left:0;top:0">`;
+/* an unfolded blade: kestrel-gnd draws it flat, a third of the width, 6% down */
+function blade(side,title,tabs,tab,rows,sel,help){const x=side?1267:0;
+ let o=box(x,65,653,993,`background:${g(.94)};border-top:3px solid ${T[2]}`)+txt(x+30,88,22,T[2],side?'AIR UNIT':'GROUND UNIT');
+ let tx=x+30;tabs.forEach(n=>{o+=txt(tx,128,30,n===tab?T[0]:T[4],n,n===tab?`border-bottom:3px solid ${T[2]};padding-bottom:6px`:'');tx+=n.length*20+38});
+ rows.forEach((r,i)=>{const y=212+i*68;if(i===sel)o+=box(x+18,y-6,617,60,`border:3px solid ${T[1]}`);
+  o+=txt(x+34,y+7,31,r[2]?T[4]:T[0],r[0])+txt(x+320,y+7,31,r[3]?T[5]:r[2]?T[4]:T[1],r[1],'width:299px;text-align:right')});
+ return o+box(x+30,940,593,1,`background:${T[4]}`)+txt(x+30,956,26,T[4],help,'width:593px;white-space:normal;line-height:34px')}
+/* folded: each panel's name and sections stand above it, slanted and in depth with it */
+const tilt=side=>`transform:perspective(900px) rotateY(${side?-15:15}deg) rotate(${side?5:-5}deg)`;
+const names=()=>[['GOGGLE','HUD   DISPLAY   SYSTEM',60,T[0]],['AIR UNIT','VIDEO   RADIO   INFO',1500,T[4]]]
+ .map((p,i)=>txt(p[2],640,62,p[3],p[0],tilt(i)+(i?'':';border-bottom:4px solid '+T[2]))+txt(p[2],720,28,p[3],p[1],tilt(i)+';white-space:pre')).join('');
+const G=['HUD','DISPLAY','SYSTEM'],A=['VIDEO','RADIO','INFO'];
+const SCREENS=[
+['01-searching','Start: no picture yet',()=>mid(380,120,T[0],'fpvOS')+mid(560,44,T[2],'SEARCHING')+mid(640,32,T[0],'CH 15 &nbsp; 5839 MHz')+mid(1000,28,T[0],'Hold BACK to leave')],
+['02-hud','Flight HUD',()=>hud()],
+['03-hud-warning','Weak link',()=>`<img src="03-hud-warning.png" style="position:absolute;left:0;top:0">`],
+['04-menu','OK: the two panels',()=>hud()+names()],
+['05-goggle-hud','GOGGLE, HUD',()=>hud()+blade(0,'GOGGLE',G,'HUD',[['HUD','ON'],['Betaflight OSD','ON'],['HUD inset','3 %'],['Debug info','OFF']],0,'Up and Down pick a row. OK changes it.')],
+['06-goggle-theme','GOGGLE, DISPLAY: theme',()=>hud()+blade(0,'GOGGLE',G,'DISPLAY',[['Theme','\u25b2 KESTREL \u25bc'],['HUD size','100 %']],0,'Up and Down change the theme at once. OK keeps it.')],
+['07-air-video','AIR UNIT, VIDEO with a change waiting',()=>hud()+blade(1,'AIR UNIT',A,'VIDEO',[['Video mode','720p60 *',0,1],['Max width','20 MHz']],0,'Pending: 1080p60 \u2192 720p60. OK sends it.')],
+['08-air-radio','AIR UNIT, RADIO',()=>hud()+blade(1,'AIR UNIT',A,'RADIO',[['Channel','CH 15 \u00b7 5839'],['Air TX power','25 mW'],['Low power disarmed','KEEP'],['Pair air unit','OK to start']],0,'The channel to look for the air unit on.')],
+['09-air-info','AIR UNIT, INFO (read only)',()=>hud()+blade(1,'AIR UNIT',A,'INFO',[['Temperature','55 \u00b0C',1],['TX power set','25 mW',1],['Low power','NO',1],['Link','92 %',1]],-1,'Values the air unit reports.')],
+['10-goggle-system','GOGGLE, SYSTEM',()=>hud()+blade(0,'GOGGLE',G,'SYSTEM',[['Goggles','Goggles N3',1],['Delay','45 ms',1],['Pictures','60 fps',1],['Stop fpvOS','back to O4']],3,'OK asks again before stopping.')],
+['11-pair','Pairing',()=>box(510,330,900,420,`background:${g(.96)};border:4px solid ${T[1]}`)+mid(390,52,T[0],'PAIRING 87 s')+mid(500,34,T[0],'Push the button on the air unit')+mid(640,30,T[4],'BACK cancels')]];
+const one=new URLSearchParams(location.search).get('s');
+if(one){document.body.innerHTML=`<div class="s">${SCREENS.find(s=>s[0]===one)[2]()}</div>`}
+else{let h='';for(const s of SCREENS)h+=`<div class="cap">${s[1]}</div><div class="s">${s[2]()}</div>`;
+ for(const n in TH)h+=`<div class="cap">Theme ${n}</div><div class="s"><img src="theme-${n}.png"></div>`;
+ document.body.className='gallery';document.body.innerHTML=`<div class="wrap">${h}</div>`}
+</script>
