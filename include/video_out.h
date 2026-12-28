@@ -14,6 +14,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "fpvos_layers.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -46,6 +48,8 @@ void fpvos_video_claim_keys(fpvos_video_out *v, int keys);
  * 0xAARRGGBB with straight alpha, a few a second at most. -1: not available. One thread only. */
 int fpvos_video_overlay_open(fpvos_video_out *v);
 int fpvos_video_overlay_show(fpvos_video_out *v, const uint32_t *argb);
+/* The same, where argb differs from the picture given last only within `dirty`: only that is copied. */
+int fpvos_video_overlay_show_dirty(fpvos_video_out *v, const uint32_t *argb, const fpvos_ink *dirty);
 
 /* Submit one Annex-B Access Unit (H.265/H.264 NAL units with 00 00 00 01). */
 int fpvos_video_submit_au(fpvos_video_out *v, const uint8_t *au, size_t len, uint64_t pts_us);

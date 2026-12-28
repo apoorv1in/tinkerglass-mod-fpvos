@@ -138,6 +138,11 @@ jobs:
           /tmp/fpvos_stats_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_streamrec_test.c service/ar8030_osd.c -lpthread -o /tmp/fpvos_streamrec_test
           /tmp/fpvos_streamrec_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_motion_test.c -lm -o /tmp/fpvos_motion_test
+          /tmp/fpvos_motion_test
+          cc -std=c11 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -D_GNU_SOURCE -Iinclude -Igen \
+            service/fpvos_hud.c service/fpvos_menu.c service/ar8030_osd.c service/fpvos_region.c service/fpvos_region_data.c test/fpvos_layers_test.c -lm -o /tmp/fpvos_layers_test
+          /tmp/fpvos_layers_test
   # one zip for each goggles model in mod.json (zv902, zv300). All three pins are the head of tinkerglass pull request
   # 285, which was closed unmerged; move them to a commit on tinkerglass main that reads contract.json's per-model values.
   build:

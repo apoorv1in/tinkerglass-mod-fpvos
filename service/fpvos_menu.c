@@ -54,6 +54,7 @@ static const setting_t SETTINGS[] = {
     { FPVOS_SET_ALERT_PAIR, "Pairing Tones", "alert_pair", 0, 0, 0 },
     { FPVOS_SET_ALERT_START, "Startup Tone", "alert_start", 0, 0, 0 },
     { FPVOS_SET_SOURCE, "Source", "dvr_source", 0, 0, 0 },
+    { FPVOS_SET_DYNAMIC, "Dynamic HUD", "dynamic_hud", 0, 0, 0 },
     { FPVOS_SET_PICTURE, "Picture Size", "picture_size", 0, 0, 0 },
     { FPVOS_SET_SYNC, "Refresh Sync", "refresh_sync", 0, 0, 0 },
     { FPVOS_SET_LICENCE, "Amateur Licence", "amateur_licence", 0, 0, 0 },
@@ -248,7 +249,7 @@ static int32_t value_now(const fpvos_menu *m, const fpvos_menu_world *w, int id)
     case FPVOS_SET_ALERT_AIR: case FPVOS_SET_ALERT_REC: return w->no_buzzer ? m->want[id] & 2 : m->want[id];
     case FPVOS_SET_WIDTH: return m->want[id] != FPVOS_MENU_UNSET ? m->want[id] : m->width_default;
     case FPVOS_SET_SOURCE: return m->want[id] != FPVOS_MENU_UNSET ? m->want[id] : m->source_default;
-    case FPVOS_SET_PICTURE: case FPVOS_SET_LICENCE: case FPVOS_SET_SYNC: return m->want[id];
+    case FPVOS_SET_PICTURE: case FPVOS_SET_LICENCE: case FPVOS_SET_SYNC: case FPVOS_SET_DYNAMIC: return m->want[id];
     case FPVOS_SET_ZONE: return zone_of(m);
     case FPVOS_SET_AREA: return zone_of(m) < 0 ? -1 : fpvos_zones[zone_of(m)].area;
     case FPVOS_SET_COUNTRY: return zone_of(m) < 0 ? -1 : fpvos_zones[zone_of(m)].country;
@@ -323,6 +324,7 @@ void fpvos_menu_list(const fpvos_menu *m, const fpvos_menu_world *w, int id, fpv
         for (int i = 0; i < k; i++) add(c, list[i], id == FPVOS_SET_ZONE ? fpvos_zones[list[i]].city : fpvos_countries[list[i]].name);
         break;
     }
+    case FPVOS_SET_DYNAMIC: add(c, 0, "OFF"); add(c, 1, "SMALL"); add(c, 2, "MEDIUM"); add(c, 3, "EXTREME"); break;
     case FPVOS_SET_PICTURE:
         for (int v = 60; v <= 100; v += 5) {
             snprintf(t, sizeof t, "%d%%", v);
@@ -664,7 +666,8 @@ static void other_rows(const fpvos_menu *m, const fpvos_menu_world *w, int tab, 
         control(m, w, out, n, FPVOS_SET_CROSSHAIR, NULL);
         control(m, w, out, n, FPVOS_SET_VOLTS, NULL);
         control(m, w, out, n, FPVOS_SET_CLOCK, NULL);
-        LATER("Dynamic HUD", "Trick Score", "Trick Library");
+        control(m, w, out, n, FPVOS_SET_DYNAMIC, NULL);
+        LATER("Trick Score", "Trick Library");
         break;
     case FPVOS_TAB_DISPLAY:
         control(m, w, out, n, FPVOS_SET_THEME, NULL);
@@ -950,7 +953,7 @@ static void choose(fpvos_menu *m, const fpvos_menu_world *w, int id, int32_t val
 /* ---- buttons ---- */
 
 int fpvos_menu_live(int id) {
-    return id == FPVOS_SET_HUD || id == FPVOS_SET_OSD || id == FPVOS_SET_THEME || id == FPVOS_SET_CROSSHAIR ||
+    return id == FPVOS_SET_HUD || id == FPVOS_SET_OSD || id == FPVOS_SET_THEME || id == FPVOS_SET_CROSSHAIR || id == FPVOS_SET_DYNAMIC ||
            (id >= FPVOS_SET_VOLTS && id <= FPVOS_SET_ALERT_LINK);
 }
 
@@ -1125,6 +1128,7 @@ void fpvos_menu_init(fpvos_menu *m) {
     m->want[FPVOS_SET_ALERT_AIR] = m->want[FPVOS_SET_ALERT_REC] = 3;
     for (int id = FPVOS_SET_VOLTS; id <= FPVOS_SET_DEBUG; id++) m->want[id] = 0;
     m->want[FPVOS_SET_HUD_SCALE] = 10;
+    m->want[FPVOS_SET_DYNAMIC] = 0;
     m->want[FPVOS_SET_PICTURE] = 100;
     m->want[FPVOS_SET_SYNC] = 1;
     m->want[FPVOS_SET_LICENCE] = 0;

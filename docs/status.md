@@ -327,6 +327,22 @@ A new instruction in a kernel is right only once the kernel itself ran on the go
 
 ## Open items, in order
 
+**Dynamic HUD panels go on past the screen's edges (beta.16, not tried on the goggles).** While Dynamic HUD is on, the
+panels are drawn 320 px past each side and 96 rows past the foot (`fpvos_layers.h`), so that a panel moved
+away from an edge shows no gap there. Set in from the edge (HUD inset above 0), they end where they did. This is about
+three quarters as many panel pixels again to draw when a reading changes; moving them costs what it did. With Dynamic
+HUD off nothing extra is drawn. Check: on EXTREME, sharp yaw and pitch moves, in the canopy and ARENA themes.
+
+**Dynamic HUD and the faster drawing (beta.12, not tried on the goggles).** Check: the `join: hud: drawn ...` log line
+for the drawing, composing and moving times and the IMU message counts, the video with the HUD redrawing, and, with
+HUD tab > Dynamic HUD on, that the panels move against the aircraft's turns ([n3-ui-plan.md](n3-ui-plan.md), Dynamic HUD).
+The stick-overlay source of beta.13 to beta.16 is removed: only the gyros move the panels, and roll does not tilt them.
+
+**OSD frozen or missing (fixed in beta.15, not tried on the goggles).** The parser took one byte too many from each of the
+air unit's MSP messages (their length counts the type byte), so a 0 landed in every screen cut over two messages (over 172
+bytes), which then failed its checksum: the last good screen stayed, or none came. Check: `OSD screens` in the
+`join: hud:` line rises by many a second with `damaged` near 0.
+
 1. One start of our DSP image in eight gave no sign of life; the bridge tries up to three times. Cause unknown.
    It counts for more now that a session starts from the menu.
 2. Once in some 190 starts the bridge on the radio stopped answering after 3 blocks, about where our DSP image is started.

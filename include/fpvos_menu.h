@@ -38,6 +38,7 @@ typedef enum {
     FPVOS_SET_SOURCE, /* 0: the FPV stream, 1: the screen */
     FPVOS_SET_PICTURE, /* percent */
     FPVOS_SET_SYNC,    /* 1: the air unit's camera follows the screen (fpvos_lead.h) */
+    FPVOS_SET_DYNAMIC, /* Dynamic HUD: 0 off, 1 small, 2 medium, 3 extreme (fpvos_motion.h) */
     FPVOS_SET_LICENCE, FPVOS_SET_ZONE, /* fpvos_region.h; the zone is kept by its name */
     FPVOS_SET_AREA, FPVOS_SET_COUNTRY,  /* the zone's: not kept */
     /* camera and encoder: sent once, kept here and sent again to an air unit that reports another value */
