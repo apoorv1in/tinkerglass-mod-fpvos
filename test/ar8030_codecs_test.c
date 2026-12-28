@@ -380,7 +380,7 @@ static void test_osd_and_air_commands(void) {
     uint8_t tel[64];
     memset(tel, 0, sizeof tel);
     tel[0] = 0xfe; tel[1] = 0xa5;
-    uint16_t tlen = (uint16_t)(mp << 4);
+    uint16_t tlen = (uint16_t)((mp + 1u) << 4); /* the type byte counts */
     tel[4] = (uint8_t)(tlen & 0xffu);
     tel[5] = (uint8_t)(tlen >> 8);
     tel[6] = 2;
@@ -502,9 +502,9 @@ static void test_msp_hook(void) {
         tel[n] = (uint8_t)(msp_crc8(tel + n - 6, 6) ^ bad);
         n++;
     }
-    tel[4] = (uint8_t)((n - 7) << 4);
-    tel[5] = (uint8_t)((n - 7) >> 4);
-    (void)ar8030_osd_push(&p, tel, n);
+    tel[4] = (uint8_t)((n - 6) << 4); /* the type byte counts */
+    tel[5] = (uint8_t)((n - 6) >> 4);
+    (void)ar8030_osd_push(&p, tel, n + 5);
     assert(heard_msp.n == 2);
     assert(heard_msp.cmd[0] == 101 && heard_msp.len[0] == 2 && heard_msp.first[0] == 7);
     assert(heard_msp.cmd[1] == 130 && heard_msp.len[1] == 1 && heard_msp.first[1] == 42);

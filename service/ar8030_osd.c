@@ -129,7 +129,10 @@ static int msp_feed_byte(ar8030_osd_parser *p, uint8_t v) {
         if (p->on_msp) p->on_msp((uint16_t)func, p->msp_buf + 8u, size, p->msp_ctx);
         if (func == 182u) ok = apply_osd_frame(p, p->msp_buf + 8u, size);
         else if (p->msp_buf[2] == '>') take_fc(&p->fc, func, p->msp_buf + 8u, size);
-    }
+    } else if (func == 182u)
+        p->bad_screens++;
+    else
+        p->bad_other++;
     p->msp_len = 0u;
     return ok;
 }
@@ -329,9 +332,10 @@ int ar8030_osd_push(ar8030_osd_parser *p, const uint8_t *d, size_t n) {
             p->info_want = len;
             i += 7u;
             i += info_add(p, d + i, n - i);
-        } else if (type == 2u && i + 7u + len <= n) {
-            p->air.serial_bytes += (uint32_t)len;
-            for (size_t k = 0u; k < len; k++) fresh |= msp_feed_byte(p, d[i + 7u + k]);
+        } else if (type == 2u && len && i + 7u + len <= n) {
+            /* the length counts the type byte: taking one more puts a 0 into every screen longer than one message */
+            p->air.serial_bytes += (uint32_t)(len - 1u);
+            for (size_t k = 0u; k + 1u < len; k++) fresh |= msp_feed_byte(p, d[i + 7u + k]);
             i += 7u + len;
         } else {
             i += 2u;
