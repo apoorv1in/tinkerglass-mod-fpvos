@@ -76,6 +76,7 @@ typedef struct {
 /* What the goggles know; the owner sets it before each use. */
 typedef struct {
     int linked, can_send, binding, armed;
+    int bind_armed; /* armed, or armed until the link was lost a moment ago: no pairing window is opened */
     int no_buzzer; /* DJI's buzzer was not found */
     int recording;                      /* a recording is being written */
     const char *folder;                 /* where recordings go, or NULL */

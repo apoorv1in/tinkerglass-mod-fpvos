@@ -20,6 +20,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -105,7 +106,7 @@ typedef struct {
     uint8_t  strips_now; /* and how many it sends now */
     char     camlock[12]; /* the fastest fps its camera can be held at to our timing (command 0x46), empty: not said */
     uint16_t camera;     /* AR8030_CAM_*: the settings it applies */
-    uint16_t board;      /* 472: Lite+, 482: Lite, 0: not said */
+    uint16_t board;      /* 482: Lite, 472: Lite+, 4722: Nexus X5, 4861: GT Pro, 0: not said */
     char     model[32], os[24], version[24], radio_fw[16], sensor[24], radio[24], kernel[32];
     char     modes[256]; /* the video modes it runs, "1920x1080@60,...", 4:3 ones too; empty: not said */
     char     fov[192];   /* "1920x1080@60:73,...": the share of the sensor's width each mode takes */
@@ -123,6 +124,24 @@ typedef struct {
     uint32_t serial_fps, serial_bps; /* the reader's: frames and bytes in its last second */
     uint64_t count;
 } ar8030_air_report;
+
+/* The air unit's project number, as fpvOS has them (kestrel-gnd system/air/power.hpp). The P1 Air has none of its own:
+ * its info names it. 0: not said */
+enum { AR8030_PRJ_LITE = 4, AR8030_PRJ_GT_PRO = 5, AR8030_PRJ_LITE_PLUS = 7, AR8030_PRJ_NEXUS_X5 = 10, AR8030_PRJ_P1 = 100 };
+static inline int ar8030_air_prj(const ar8030_air_report *a) {
+    if (strstr(a->model, "P1 Air")) return AR8030_PRJ_P1;
+    if (a->have_prj && a->prj) return a->prj;
+    switch (a->board) {
+    case 482: return AR8030_PRJ_LITE;
+    case 472: return AR8030_PRJ_LITE_PLUS;
+    case 4722: return AR8030_PRJ_NEXUS_X5;
+    case 4861: return AR8030_PRJ_GT_PRO;
+    default: return 0;
+    }
+}
+
+/* A GT Pro's radio levels are 2 dB under the other Ascents' for the same power: what to add to its dBm */
+static inline int ar8030_air_scale_db(const ar8030_air_report *a) { return ar8030_air_prj(a) == AR8030_PRJ_GT_PRO ? 2 : 0; }
 
 /* What the flight controller answers to the air unit's MSP polls, where the air unit sends that on. */
 #define AR8030_FC_BATT  1u

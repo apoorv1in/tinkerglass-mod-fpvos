@@ -145,7 +145,7 @@ static void row(const page *p, const fpvos_stats_view *v, const int *held, int r
         default: {
             col = shade(STAGE[3], -ramp((float)val, 13, 26));
             const int mw = fpvos_hud_air_mw(0, val, 0);
-            if (mw >= 1000) snprintf(t, sizeof t, "%.3g W", mw / 1000.0);
+            if (mw >= 1000) snprintf(t, sizeof t, "%.3g W", mw == 2000 ? 2.5 : mw / 1000.0);
             else snprintf(t, sizeof t, "%d mW", mw);
             break;
         }

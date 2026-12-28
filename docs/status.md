@@ -183,6 +183,12 @@ correction passes a half burst at each step. `passes=` in the status line is the
 - **Keyframes.** The login's keyframe requests are answered at MCS -1, and with intra refresh no other keyframe
   follows. If that one is lost, `join` asks again every 0.5 s until a picture comes. The air unit ignores a message number
   it has seen.
+- **Air units.** The project number decides what TX Power offers, as fpvOS has it: P1 Air, Ascent Lite, Lite+, Nexus X5
+  and GT Pro (up to 4 W). Only the P1 Air with `kestrel-air` has been tried.
+- **TX Power on the HUD** is what the air unit measures, not the setting. A reading up to 1 dB over the level set reads as
+  that level (a P1 at 150 mW reads 21.1 to 22.0 dBm, and 22 is 200 mW in fpvOS's table).
+- **Bind** is refused while armed, and for 30 s after a link that was armed is lost. **Record on Arm** asks a start that
+  nothing came of again, four times in all, 2 s apart.
 - **Receive gain.** Next to the air unit the stock gain compresses its bursts. The bridge sets the gain of antennas 0 and 1,
   each by itself, from the radio's own power reading of each ms (`include/fpvos_rx_gain.h`), only between two bursts and
   away from our reply. It rewrites it every 8 ms, because the stock firmware writes its own back. It must do so from the
@@ -190,6 +196,9 @@ correction passes a half burst at each step. `passes=` in the status line is the
   `--no-rx-mute` the gain stays at the stock value. Even with the mute, switching the receivers on again reads 62 dB at any
   gain, and when that fell between two looks the gain dropped by 10 dB every 2 s; a ms that touches our reply no longer
   counts. Since then, live: no change after the first 0.4 s (before: 16..24 in 13..22 s), MCS 6 at 0.75..0.77 correction passes.
+  The gain goes up again below 44 dB (`FPVOS_GAIN_LOW`; 40 dB before, where about 2 dB more noise was measured
+  at 39 dB). 44 dB is not yet measured on the goggles. The `join:` line shows, per antenna, `level=` (dB the gain loop
+  measured) and `changes=` (gain changes since the line before), to compare with `bad=`.
 - **DSP image.** The L1C must stop sending to the stock DSP before the swap, or it stops the radio within 2 ms
   (`0x232:0x24df`). The M7 compares a few words of every block and copies it itself if they differ or the DSP is late.
   A block the DSP misses arrives raw and is resampled on the ARM.

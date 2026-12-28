@@ -235,12 +235,20 @@ int main(int argc, char **argv)
     fpvos_srec *r = fpvos_srec_new(req, media, "/nowhere/card", 1u << 30);
     touch(req);
     for (int i = 0; i < 100 && access(req, F_OK) == 0; i++) usleep(10000);
+    CHECK(fpvos_hud_live_dbm(150, 21.6f) == 21);       /* wobble over the level set reads as the level */
+    CHECK(fpvos_hud_live_dbm(150, 22.0f) == 21);
+    CHECK(fpvos_hud_live_dbm(150, 22.6f) == 23);       /* more than that is shown */
+    CHECK(fpvos_hud_live_dbm(150, 19.4f) == 19);
+    CHECK(fpvos_hud_live_dbm(0, 21.6f) == 22);
+    CHECK(fpvos_hud_live_dbm(150, 0.0f) == 0);
     CHECK(fpvos_hud_range(8, 20, 201, 22) == 11);      /* the HUD's range left, as fpvOS has it */
     CHECK(fpvos_hud_range(6, 20, 501, 26) == 8);
     CHECK(fpvos_hud_range(5, 5, 201, 22) == 5);
     CHECK(fpvos_hud_range(3, 5, 201, 22) == 3);
     CHECK(fpvos_hud_range(5, 5, 201, 13) == 9);        /* power still to add counts */
     CHECK(fpvos_hud_range(-99, 20, 201, 22) == -1);
+    CHECK(fpvos_hud_range(8, 20, 4001, 35) == 7);      /* 4 W AUTO: at its cap, measured against that cap */
+    CHECK(fpvos_hud_range(8, 20, 4001, 26) == 10);     /* 9 dB still to add */
     { /* the readings held 250 ms, as fpvOS's */
         fpvos_hud_hold h = { 0 };
         fpvos_hud_data d = fpvos_hud_none();
