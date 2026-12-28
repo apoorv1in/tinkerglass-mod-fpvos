@@ -116,6 +116,17 @@ int main(void) {
         assert(L.late == 0 && fabs(L.wait_us - 2000) < 1);
         assert(fpvos_lead_target(&L, 101, 8000, 1000, g + 20, 30) == g + 20); /* near enough: it stays */
         assert(fpvos_lead_target(&L, 0, 8000, 1000, 77, 30) == 77);
+        /* a few pictures far behind the rest: LEAD waits for them, LEAD TIGHT lets them be late */
+        for (int i = 0; i <= 100; i++) L.u[i] = i < 99 ? 1000 + 20.0 * i : 3900;
+        const double all = fpvos_lead_target(&L, 101, 8000, 1000, 0, 30);
+        (void)fpvos_lead_target(&L, 101, 8000, 1000, all, 30);
+        const double wait = L.wait_us;
+        assert(L.late == 0);
+        L.drop_us = FPVOS_LEAD_TIGHT_US;
+        const double tight = fpvos_lead_target(&L, 101, 8000, 1000, all, 30);
+        (void)fpvos_lead_target(&L, 101, 8000, 1000, tight, 30);
+        assert(L.late > 0.01 && L.late < 0.03 && L.wait_us < wait - 700);
+        L.drop_us = 0;
     }
     { /* the sorted cost is the plain one, wherever g is */
         static double s[400];
@@ -133,7 +144,7 @@ int main(void) {
             qsort(s, n, sizeof s[0], fpvos_lead_order);
             for (int j = 0; j < 40; j++) {
                 const double g = j < 20 ? P * uni() : fpvos_lead_mod(L.u[(uint32_t)j % n] + cut, P);
-                const double d = fabs(fpvos_lead_sorted_cost(s, n, sum, P, cut, g) - fpvos_lead_cost(L.u, n, P, cut, g, NULL, NULL));
+                const double d = fabs(fpvos_lead_sorted_cost(s, n, sum, P, cut, FPVOS_LEAD_DROPPED_US, g) - fpvos_lead_cost(L.u, n, P, cut, FPVOS_LEAD_DROPPED_US, g, NULL, NULL));
                 if (d > worst) worst = d;
             }
         }

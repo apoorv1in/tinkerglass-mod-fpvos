@@ -33,6 +33,7 @@
 #include "fpvos_hud.h"
 #include "fpvos_latency.h"
 #include "fpvos_link.h"
+#include "fpvos_sps.h"
 #include "fpvos_stats.h"
 #include "fpvos_menu.h"
 #include "fpvos_region.h"
@@ -273,6 +274,13 @@ typedef struct {
     int              session;       /* --session: run by fpvos_session.c, which wants to know why it ended */
     int              end;           /* FPVOS_END_* */
     fpvos_srec      *srec;          /* a session's camera stream recorder */
+    int              camera_start;  /* the DVR source was the camera stream when this run started */
+    int              armed_last;    /* armed, when last linked; menu_mu */
+    int              decoder_dead;  /* __atomic: the decoder did not start */
+    int              size_changed;  /* __atomic: the pictures are of another size than the decoders */
+    int              sized_for;     /* the number of strips these are for */
+    int              au_w, au_h;    /* the size the whole-picture decoder was set up for; the receive thread's */
+    int              strip_w[FPVOS_STRIPS_MAX], strip_h[FPVOS_STRIPS_MAX]; /* and each strip's */
     uint64_t         srec_asked_us; /* when it last asked for a keyframe */
     uint64_t         srec_osd_us;   /* atomic: when the air unit's last OSD screen came */
     uint8_t          channel;
@@ -434,12 +442,26 @@ static int join_strips_file(const join_ctx *c, char *path, size_t cap) {
     return n > 0 && (size_t)n < cap ? 0 : -1;
 }
 
+/* The mark names the number of strips it was made for. It holds until another is chosen, 1 among them. */
+static int join_strips_blocked(const char *path, int strips) {
+    FILE *f = fopen(path, "re");
+    if (!f) return 0;
+    int was = 0; /* an empty one, from before the number was kept: any */
+    if (fscanf(f, "%d", &was) != 1) was = 0;
+    (void)fclose(f);
+    if (strips > 1 && (!was || was == strips)) return 1;
+    (void)unlink(path);
+    return 0;
+}
+
 static void join_strips_mark_on(join_ctx *c) {
     char path[320];
     c->strips_marked = 1;
     if (join_strips_file(c, path, sizeof path) != 0) return;
     FILE *f = fopen(path, "we");
     if (!f) return;
+    (void)fprintf(f, "%d\n", c->strips);
+    (void)fflush(f);
     (void)fsync(fileno(f));
     (void)fclose(f);
     const int dir = open(c->data_dir, O_RDONLY | O_CLOEXEC); /* the new name too */
@@ -463,6 +485,16 @@ static int join_camera_rec(const join_ctx *c) {
     return c->srec && (chosen != FPVOS_MENU_UNSET ? chosen : c->menu.source_default) == 0;
 }
 
+/* A keyframe says its size. A decoder keeps the one it was set up for, so another takes a new start. 1: do not feed. */
+static int join_size_changed(join_ctx *c, const uint8_t *annexb, size_t len, int key, int *w, int *h) {
+    int now_w = 0, now_h = 0;
+    if (key && fpvos_hevc_size(annexb, len, &now_w, &now_h)) {
+        if (!*w) *w = now_w, *h = now_h;
+        else if (now_w != *w || now_h != *h) __atomic_store_n(&c->size_changed, 1, __ATOMIC_RELAXED);
+    }
+    return __atomic_load_n(&c->size_changed, __ATOMIC_RELAXED);
+}
+
 /* ---- RX: USB thread enqueues FIQ1 slots, decode thread feeds fpvos_rx ---- */
 static void join_on_au(const uint8_t *annexb, size_t len, int is_keyframe, void *ctx) {
     join_ctx *c = (join_ctx *)ctx;
@@ -484,7 +516,7 @@ static void join_on_au(const uint8_t *annexb, size_t len, int is_keyframe, void 
     int wanted = c->session && c->strips > 1 && !c->strips_blocked;
     if (wanted && c->gate.kind == FPVOS_GATE_NONE) {
         pthread_mutex_lock(&c->menu_mu);
-        if (join_camera_rec(c) || (c->menu_air.have_info && c->menu_air.strips < 2)) wanted = 0;
+        if (c->camera_start || (c->menu_air.have_info && c->menu_air.strips < 2)) wanted = 0;
         pthread_mutex_unlock(&c->menu_mu);
     }
     const int before = c->gate.kind;
@@ -499,6 +531,10 @@ static void join_on_au(const uint8_t *annexb, size_t len, int is_keyframe, void 
     pthread_mutex_lock(&c->au_mu);
     if (mode.width) c->mode_seen = mode;
     if (c->mode.width && (mode.width != c->mode.width || mode.height != c->mode.height)) { /* the decoder is set up for the other */
+        pthread_mutex_unlock(&c->au_mu);
+        return;
+    }
+    if (join_size_changed(c, annexb, len, is_keyframe, &c->au_w, &c->au_h)) {
         pthread_mutex_unlock(&c->au_mu);
         return;
     }
@@ -527,6 +563,11 @@ static void join_on_strip(const ar8030_strip *s, const uint8_t *annexb, size_t l
         return;
     }
     if (fpvos_gate_strip(&c->gate) != FPVOS_GATE_FEED) return;
+    if (c->sized_for != use) { /* another number of strips: each is of another size */
+        memset(c->strip_w, 0, sizeof c->strip_w);
+        memset(c->strip_h, 0, sizeof c->strip_h);
+        c->sized_for = use;
+    }
     if (!c->strips_marked) join_strips_mark_on(c); /* should a decoder take the goggles down, the next start does without */
     const ar8030_picture_mode mode = fpvos_rx_picture_mode(c->rx);
     int queued = 0;
@@ -539,6 +580,10 @@ static void join_on_strip(const ar8030_strip *s, const uint8_t *annexb, size_t l
     if (!c->strip_pts || s->picture != c->strip_picture) {
         c->strip_picture = s->picture;
         c->strip_pts = now > c->strip_pts ? now : c->strip_pts + 1u;
+    }
+    if (join_size_changed(c, annexb, len, s->key, &c->strip_w[s->index], &c->strip_h[s->index])) {
+        pthread_mutex_unlock(&c->au_mu);
+        return;
     }
     queued = join_queue(c, annexb, len, c->strip_pts, now, s->key, s->index + 1u, s->overlap, JOIN_AUQ * (unsigned)use);
     if (queued == 1 && s->last) {
@@ -577,6 +622,7 @@ static void *join_au_worker(void *arg) {
         int r = c->auq[i].strip ? fpvos_video_submit_strip(c->vout, c->auq[i].strip - 1u, c->auq[i].overlap, c->auq[i].data,
                                                            c->auq[i].len, c->auq[i].pts)
                                 : fpvos_video_submit_au(c->vout, c->auq[i].data, c->auq[i].len, c->auq[i].pts);
+        if (r == -4 && !c->auq[i].strip) __atomic_store_n(&c->decoder_dead, 1, __ATOMIC_RELAXED); /* for good */
         pthread_mutex_lock(&c->au_mu);
         if (r != 0) c->au_errs++;
         c->auq_tail++;
@@ -921,12 +967,17 @@ static void join_width(join_ctx *c, uint64_t now, const fpvos_rx_stats *st, int 
     pthread_mutex_unlock(&c->s_mu);
 }
 
+/* Armed, or armed when the link was lost: nothing then takes the video or the air unit away */
+static int join_armed(join_ctx *c);
+
 /* The setting, while the session runs */
 static void join_width_setting(join_ctx *c) {
     const int most = fpvos_setting_width();
     if ((!c->session && !getenv("FPVOS_AIR")) || c->widths.fixed || !c->widths.most || most == c->widths.most) return;
+    const int program = c->width && (most == 10) != (c->width == 10); /* 10 MHz is another program */
+    if (program && join_armed(c)) return; /* at disarming */
     printf("join: width: up to %d MHz from now on\n", most);
-    if (c->width && (most == 10) != (c->width == 10)) { /* another program */
+    if (program) {
         c->end = FPVOS_END_SETTING;
         g_stop = 1;
         return;
@@ -964,9 +1015,9 @@ static void join_lead_tick(join_ctx *c, int linked) {
     if (!c->vout) return;
     pthread_mutex_lock(&c->menu_mu);
     const double fastest = c->menu_air.have_info ? strtod(c->menu_air.camlock, NULL) : 0.0;
-    const int on = c->menu.want[FPVOS_SET_SYNC] == 1;
+    const int sync = c->menu.want[FPVOS_SET_SYNC], on = sync == 1 || sync == 2; /* 2: LEAD TIGHT */
     pthread_mutex_unlock(&c->menu_mu);
-    fpvos_video_lead_camera(c->vout, linked && on && fastest > 10.0 && fastest < 1000.0 ? fastest : 0.0);
+    fpvos_video_lead_camera(c->vout, linked && on && fastest > 10.0 && fastest < 1000.0 ? fastest : 0.0, sync == 2);
     uint32_t period, anchor;
     const uint32_t seq = fpvos_video_lead(c->vout, &period, &anchor);
     if (!linked || !c->live_tx || seq == c->lead_sent) return;
@@ -989,8 +1040,8 @@ static void join_lead_tick(join_ctx *c, int linked) {
 static void join_strips_tick(join_ctx *c) {
     pthread_mutex_lock(&c->menu_mu);
     const int most = c->menu_air.have_info ? c->menu_air.strips : 0, said = c->menu_air.strips_now;
-    const int camera = join_camera_rec(c);
     pthread_mutex_unlock(&c->menu_mu);
+    const int camera = c->camera_start;
     const int anew = __atomic_load_n(&c->gate_anew, __ATOMIC_RELAXED);
     if (!c->session || !c->vout || (most < 2 && !anew)) return;
     const int failed = fpvos_video_strips_failed(c->vout);
@@ -1042,11 +1093,24 @@ static void join_menu(join_ctx *c, int linked) {
             }
         }
     }
+    if (__atomic_load_n(&c->decoder_dead, __ATOMIC_RELAXED)) {
+        printf("join: the video decoder did not start\n");
+        c->end = FPVOS_END_DECODER;
+        g_stop = 1;
+        return;
+    }
+    if (__atomic_load_n(&c->size_changed, __ATOMIC_RELAXED) && !c->move_step) { /* armed too: nothing decodes as it is */
+        printf("join: the pictures changed size\n");
+        c->end = FPVOS_END_SETTING;
+        g_stop = 1;
+        return;
+    }
     /* Picture Size: the video is opened anew, once the menu is closed (its values are stepped through) and not in flight */
     pthread_mutex_lock(&c->menu_mu);
-    const int resize = c->picture && c->menu.want[FPVOS_SET_PICTURE] != c->picture && c->menu.stage == FPVOS_MENU_CLOSED && !join_world(c).armed;
+    const int resize = c->picture && c->menu.want[FPVOS_SET_PICTURE] != c->picture && c->menu.stage == FPVOS_MENU_CLOSED;
     pthread_mutex_unlock(&c->menu_mu);
-    if (resize && !c->move_step) {
+    const int armed = join_armed(c);
+    if (resize && !armed && !c->move_step) {
         printf("join: another picture size is set\n");
         c->end = FPVOS_END_SETTING;
         g_stop = 1;
@@ -1054,17 +1118,20 @@ static void join_menu(join_ctx *c, int linked) {
     }
     /* Strips: the decoders are set up for one number of them, so it too takes the video anew */
     pthread_mutex_lock(&c->menu_mu);
-    const int restrip = c->session && join_strips_kept(c) != c->strips && c->menu.stage == FPVOS_MENU_CLOSED && !join_world(c).armed;
+    const int restrip = c->session && join_strips_kept(c) != c->strips && c->menu.stage == FPVOS_MENU_CLOSED;
+    /* the DVR's source says whether there can be strips at all. At once: Record is the next row. */
+    const int resource = c->session && c->strips > 1 && !c->strips_blocked && !(c->menu_air.have_info && c->menu_air.strips < 2) &&
+                         join_camera_rec(c) != c->camera_start && !join_world(c).recording;
     pthread_mutex_unlock(&c->menu_mu);
-    if (restrip && !c->move_step) {
-        printf("join: another number of strips is set\n");
+    if ((restrip || resource) && !armed && !c->move_step) {
+        printf("join: %s\n", resource ? "the DVR source changes whether there are strips" : "another number of strips is set");
         c->end = FPVOS_END_SETTING;
         g_stop = 1;
         return;
     }
     if (linked) join_strips_tick(c);
     const ar8030_picture_mode want = fpvos_setting_video();
-    if (c->live_tx && !c->move_step && memcmp(&want, &c->video_set, sizeof want)) {
+    if (c->live_tx && !armed && !c->move_step && memcmp(&want, &c->video_set, sizeof want)) {
         printf("join: another resolution is set\n");
         c->end = FPVOS_END_SETTING;
         g_stop = 1;
@@ -1085,7 +1152,7 @@ static void join_menu(join_ctx *c, int linked) {
         return;
     }
     /* Air units pair on one channel only: once the link has held, take this one to where the goggles were */
-    if (c->then_ch >= 0 && linked && ++c->then_wait >= JOIN_THEN_S) {
+    if (c->then_ch >= 0 && linked && ++c->then_wait >= JOIN_THEN_S && !armed) {
         join_move(c, c->then_ch, linked);
         c->then_ch = -1;
         return;
@@ -1097,7 +1164,8 @@ static void join_menu(join_ctx *c, int linked) {
     if (!fgets(line, sizeof line, f)) line[0] = 0;
     fclose(f);
     (void)unlink(path);
-    join_move(c, atoi(line), linked);
+    if (armed) printf("join: move: not done (armed)\n");
+    else join_move(c, atoi(line), linked);
 }
 
 /* Tells the air unit to go to channel `to`: the list now, the move a second later (join_menu) */
@@ -1172,6 +1240,13 @@ static fpvos_menu_world join_world(join_ctx *c) {
         .recording = c->hud_data.rec_s >= 0, .folder = TG_FPVOS_CARD_MEDIA_DIR, .free_mb = c->free_mb, .channels = ch, .mhz = mhz, .channel_count = FPVOS_NCH, .air = a,
     };
     return w;
+}
+
+static int join_armed(join_ctx *c) {
+    pthread_mutex_lock(&c->menu_mu);
+    const int armed = c->menu_linked ? join_world(c).armed : c->armed_last;
+    pthread_mutex_unlock(&c->menu_mu);
+    return armed;
 }
 
 static void join_menu_load(join_ctx *c) {
@@ -1270,6 +1345,7 @@ static void join_menu_tick(join_ctx *c, int linked) {
     c->menu.width_default = fpvos_setting_width();
     c->menu.source_default = fpvos_setting_source();
     const fpvos_menu_world w = join_world(c);
+    if (linked) c->armed_last = w.armed;
     fpvos_menu_tick(&c->menu, &w);
     const int source = (int)c->menu.want[FPVOS_SET_SOURCE];
     char path[320]; /* DJI's UI program has the recorder: it reads this */
@@ -2465,6 +2541,7 @@ static void join_up(join_ctx *c, join_ctl *k, uint64_t now) {
     CHOSEN(FPVOS_SET_FOCUS, focus);
     CHOSEN(FPVOS_SET_ROTATE, angle);
     CHOSEN(FPVOS_SET_ANTIFLICKER, flicker);
+    CHOSEN(FPVOS_SET_STRATEGY, strategy);
 #undef CHOSEN
     if (want[FPVOS_SET_PWR] != FPVOS_MENU_UNSET) mw = (unsigned)want[FPVOS_SET_PWR];
     pthread_mutex_unlock(&c->menu_mu);
@@ -3142,9 +3219,9 @@ int cmd_join(int argc, char **argv) {
         printf("join: strips: %d chosen, DVR source %s\n", c->strips,
                (c->menu.want[FPVOS_SET_SOURCE] != FPVOS_MENU_UNSET ? c->menu.want[FPVOS_SET_SOURCE] : c->menu.source_default) ? "screen" : "camera stream");
         char tried[320];
-        if (c->strips > 1 && join_strips_file(c, tried, sizeof tried) == 0 && unlink(tried) == 0) {
+        if (join_strips_file(c, tried, sizeof tried) == 0 && join_strips_blocked(tried, c->strips)) {
             c->strips_blocked = 1;
-            printf("join: strips: the last try did not end well: whole pictures this time\n");
+            printf("join: strips: %d did not end well before: whole pictures until another number is chosen\n", c->strips);
         }
         if (fpvos_run_file(path, sizeof path, TG_FPVOS_MOVE_FILE) == 0) (void)unlink(path); /* meant for an earlier one */
         if (fpvos_run_file(path, sizeof path, TG_FPVOS_ARMED_FILE) == 0) (void)unlink(path);
@@ -3247,6 +3324,7 @@ int cmd_join(int argc, char **argv) {
     char rec_request[320];
     if (c->session && fpvos_run_file(rec_request, sizeof rec_request, TG_FPVOS_STREAM_REC_FILE) == 0)
         c->srec = fpvos_srec_new(rec_request, TG_FPVOS_CARD_MEDIA_DIR, TG_FPVOS_CARD_MOUNT, TG_FPVOS_RECORD_MAX_BYTES);
+    c->camera_start = join_camera_rec(c);
     pthread_cond_init(&c->au_cv, NULL);
     c->burst = calloc(1u, FPVOS_SLOT_MSG_AT);
     c->rxq = malloc((size_t)JOIN_RXQ_SLOTS * S2_FIQ_SLOT_BYTES);
@@ -3631,6 +3709,11 @@ int cmd_join(int argc, char **argv) {
             if (used) printf("join: osd %2d: %.*s\n", r, used, line);
         }
     }
+    /* the HUD's thread reads the recorder: it ends first */
+    if (hud_thr_ok) {
+        __atomic_store_n(&c->hud_done, 1, __ATOMIC_RELEASE);
+        pthread_join(hud_thr, NULL);
+    }
     if (c->rx) fpvos_rx_destroy(c->rx);
     fpvos_srec_free(c->srec); /* finishes the file */
     if (au_thr_ok) {
@@ -3641,10 +3724,6 @@ int cmd_join(int argc, char **argv) {
         pthread_join(au_thr, NULL);
     }
     if (c->strips_marked == 1) join_strips_mark_off(c); /* ended as it should */
-    if (hud_thr_ok) {
-        __atomic_store_n(&c->hud_done, 1, __ATOMIC_RELEASE);
-        pthread_join(hud_thr, NULL);
-    }
     fpvos_hud_close(c->hud);
     if (c->vout) {
         uint32_t dec = 0u, push = 0u, back = 0u, err = 0u;

@@ -61,6 +61,9 @@ static void policy(void) {
     for (int i = 1; i < FPVOS_SESSION_FAILS; i++) assert(fpvos_session_again(&p, i & 1 ? FPVOS_END_RADIO : -SIGSEGV, 5000));
     assert(!fpvos_session_again(&p, FPVOS_END_STREAM, 5000));
     for (int i = 0; i < 100; i++) assert(fpvos_session_again(&p, -SIGSEGV, FPVOS_SESSION_STEADY_MS));
+    fpvos_session_policy d = { 0 }; /* a decoder that never starts is not tried for ever */
+    for (int i = 1; i < FPVOS_SESSION_FAILS; i++) assert(fpvos_session_again(&d, FPVOS_END_DECODER, 3000));
+    assert(!fpvos_session_again(&d, FPVOS_END_DECODER, 3000));
 }
 
 static void setting(void) {

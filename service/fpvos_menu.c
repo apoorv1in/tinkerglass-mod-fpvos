@@ -78,6 +78,7 @@ static const setting_t SETTINGS[] = {
     { FPVOS_SET_PWR_MODE, "TX Power Mode", "", CMD_POWER, 2, 0 },
     { FPVOS_SET_PWR, "TX Power", "pwr", CMD_POWER, 2, 0 },
     { FPVOS_SET_STANDBY, "Auto Standby", "standby", CMD_STANDBY, 1, 0 },
+    { FPVOS_SET_STRATEGY, "Video Strategy", "strategy", AR8030_CMD_STRATEGY, 1, 0 },
     { FPVOS_SET_CHANNEL, "Channel", "", 0, 0, 0 },
     { FPVOS_SET_BIND, "Bind", "", 0, 0, 0 },
     { FPVOS_SET_SEARCH, "Find Air Unit", "", 0, 0, 0 },
@@ -88,6 +89,7 @@ static const setting_t SETTINGS[] = {
 static const char *const R_NO_LINK = "Connect an air unit.";
 static const char *const R_NO_REPORT = "Waiting for the air unit's settings.";
 static const char *const R_NOT_HERE = "Not on this air unit.";
+static const char *const R_ARMED = "Disarm first."; /* it takes the video away, or the air unit */
 static const char *const R_NO_TX = "Transmit is off in this build.";
 static const char *const R_ONE_MODE = "This air unit has this mode only.";
 static const char *const R_LATER = "Not available yet.";
@@ -265,6 +267,7 @@ static int32_t value_now(const fpvos_menu *m, const fpvos_menu_world *w, int id)
     case FPVOS_SET_PWR_MODE: return a->power ? pwr_auto(power_now(m, a)) : FPVOS_MENU_UNSET;
     case FPVOS_SET_PWR: return a->power ? pwr_top(power_now(m, a)) : FPVOS_MENU_UNSET;
     case FPVOS_SET_STANDBY: return a->low_setting >= 0 ? a->low_setting : FPVOS_MENU_UNSET;
+    case FPVOS_SET_STRATEGY: return rep ? a->strategy : FPVOS_MENU_UNSET;
     case FPVOS_SET_CHANNEL: return w->channel;
     default: /* the encoder's settings are not reported */
         return m->want[id];
@@ -301,7 +304,7 @@ void fpvos_menu_list(const fpvos_menu *m, const fpvos_menu_world *w, int id, fpv
         }
         break;
     case FPVOS_SET_SOURCE: add(c, 0, "FPV"); add(c, 1, "SCREEN"); break;
-    case FPVOS_SET_SYNC: add(c, 0, "OFF"); add(c, 1, "LEAD"); break;
+    case FPVOS_SET_SYNC: add(c, 0, "OFF"); add(c, 1, "LEAD"); add(c, 2, "LEAD TIGHT"); break;
     case FPVOS_SET_LICENCE: add(c, 0, "NO"); add(c, 1, "YES"); break;
     case FPVOS_SET_AREA:
         add(c, -1, "NOT SET");
@@ -400,6 +403,11 @@ void fpvos_menu_list(const fpvos_menu *m, const fpvos_menu_world *w, int id, fpv
         add_table(c, v, l, COUNT(v));
         break;
     }
+    case FPVOS_SET_STRATEGY: /* fpvOS's names; 1 has none and is listed only while the air unit runs it */
+        add(c, 0, "RACE");
+        if (value_now(m, w, id) == 1) add(c, 1, "MODE 1");
+        add(c, 2, "WING");
+        break;
     case FPVOS_SET_FOCUS: add(c, 2, "OFF"); add(c, 0, "AUTO"); add(c, 1, "ON"); break;
     case FPVOS_SET_MODE: {
         mode_t_ all[FPVOS_MENU_CHOICES];
@@ -517,12 +525,13 @@ static void video_rows(const fpvos_menu *m, const fpvos_menu_world *w, fpvos_men
     const ar8030_air_report *a = w->air;
     fpvos_menu_choices c;
     fpvos_menu_list(m, w, FPVOS_SET_MODE, &c);
-    control(m, w, out, n, FPVOS_SET_MODE, !w->linked ? R_NO_LINK : !a->have_settings && !a->width ? R_NO_REPORT : c.n <= 1 ? R_ONE_MODE : NULL);
+    control(m, w, out, n, FPVOS_SET_MODE, !w->linked ? R_NO_LINK : !a->have_settings && !a->width ? R_NO_REPORT : c.n <= 1 ? R_ONE_MODE :
+            w->armed ? R_ARMED : NULL);
     mode_t_ all[FPVOS_MENU_CHOICES];
     const int count = air_modes(a, all, FPVOS_MENU_CHOICES);
     int four_three = 0;
     for (int i = 0; i < count; i++) four_three |= is_4x3(&all[i]);
-    control(m, w, out, n, FPVOS_SET_ASPECT, !w->linked ? R_NO_LINK : !a->have_settings && !a->width ? R_NO_REPORT : !four_three ? R_NOT_HERE : NULL);
+    control(m, w, out, n, FPVOS_SET_ASPECT, !w->linked ? R_NO_LINK : !a->have_settings && !a->width ? R_NO_REPORT : !four_three ? R_NOT_HERE : w->armed ? R_ARMED : NULL);
     if (w->linked && a->fov[0] && a->width) { /* "WxH@fps:percent" of the sensor's width each mode takes */
         char key[32];
         snprintf(key, sizeof key, "%ux%u@%u:", a->width, a->height, a->fps);
@@ -559,14 +568,15 @@ static void radio_rows(const fpvos_menu *m, const fpvos_menu_world *w, fpvos_men
         if (w->searching) snprintf(r->value, sizeof r->value, "SEARCHING CH %d", w->searching);
         else snprintf(r->value, sizeof r->value, "OK: SEARCH");
     }
-    control(m, w, out, n, FPVOS_SET_CHANNEL, !w->linked ? R_NO_LINK : w->can_send ? NULL : R_NO_TX);
+    control(m, w, out, n, FPVOS_SET_CHANNEL, !w->linked ? R_NO_LINK : !w->can_send ? R_NO_TX : w->armed ? R_ARMED : NULL);
     LATER("Channel Hop");
     control(m, w, out, n, FPVOS_SET_PWR_MODE, power);
     control(m, w, out, n, FPVOS_SET_PWR, power);
     control(m, w, out, n, FPVOS_SET_MAX_MCS, NULL);
-    control(m, w, out, n, FPVOS_SET_WIDTH, NULL);
+    control(m, w, out, n, FPVOS_SET_WIDTH, w->armed ? R_ARMED : NULL);
     reading(out, n, "VRX Radio Firmware", "OPEN8030"); /* the only one there is here */
     control(m, w, out, n, FPVOS_SET_PROFILE, NULL);
+    control(m, w, out, n, FPVOS_SET_STRATEGY, !w->linked ? R_NO_LINK : a->have_settings ? NULL : R_NO_REPORT);
     control(m, w, out, n, FPVOS_SET_STANDBY, !w->linked ? R_NO_LINK : a->low_setting >= 0 ? NULL : R_NO_REPORT);
 }
 
@@ -668,7 +678,7 @@ static void other_rows(const fpvos_menu *m, const fpvos_menu_world *w, int tab, 
         LATER("Sync Margin", "Frame Mode");
         break;
     case FPVOS_TAB_DVR:
-        control(m, w, out, n, FPVOS_SET_SOURCE, w->recording ? "Stop recording first." : NULL);
+        control(m, w, out, n, FPVOS_SET_SOURCE, w->recording ? "Stop recording first." : w->armed ? R_ARMED : NULL);
         {
             fpvos_menu_row *r = row_new(out, n, "Record");
             r->id = FPVOS_SET_RECORD;
@@ -761,7 +771,7 @@ static const char *help_of(const char *name) {
         { "HUD Height", "Moves the HUD's panels up the screen." },
         { "HUD Inset", "Brings the HUD's panels in from the edges, for optics that cut them off." },
         { "Source", "What REC captures: the FPV stream, or the screen." },
-        { "Refresh Sync", "LEAD: the camera takes its pictures in time with this screen, so each waits less to be shown." },
+        { "Refresh Sync", "LEAD: the camera takes its pictures in time with this screen, so each waits less to be shown. TIGHT waits less still, with a few more late." },
         { "Picture Size", "Shrink the whole picture if your optics clip the edges." },
         { "Record", "Starts or stops a recording; the record button does the same." },
         { "Folder", "Where the video as received is written. DJI's recorder has its own place." },
@@ -795,6 +805,7 @@ static const char *help_of(const char *name) {
         { "Find Air Unit", "Listens on each channel for the paired air unit." },
         { "Channel", "Moves the air unit and the goggles to another channel." },
         { "TX Power Mode", "FIXED stays at the level. The goggles do not steer AUTO yet." },
+        { "Video Strategy", "RACE keeps delay low. WING gives video more of the link: sharper, less margin when weak." },
         { "Max MCS", "The fastest modulation to ask for. Lower holds further and carries less." },
         { "Link Profile", "LOW LATENCY steps down sooner. QUALITY holds high rates longer." },
         { "TX Power", "The air unit's transmit power. More power means more heat." },

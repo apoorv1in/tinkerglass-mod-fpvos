@@ -304,6 +304,18 @@ static void test_live(void) {
     assert(m.stage == FPVOS_MENU_PICK);
 }
 
+/* armed: what would take the video or the air unit away is greyed out */
+static void test_armed_lock(void) {
+    static const struct { int tab; const char *name; } rows[] = { { FPVOS_TAB_VIDEO, "Video Mode" }, { FPVOS_TAB_VIDEO, "Aspect Ratio" },
+        { FPVOS_TAB_RADIO, "Channel" }, { FPVOS_TAB_RADIO, "Max Bandwidth" }, { FPVOS_TAB_DVR, "Source" } };
+    start();
+    w.armed = 1;
+    for (unsigned i = 0; i < sizeof rows / sizeof rows[0]; i++) assert(find(rows[i].tab, rows[i].name)->disabled);
+    assert(!strcmp(find(FPVOS_TAB_RADIO, "Max Bandwidth")->reason, "Disarm first."));
+    w.armed = 0;
+    assert(!find(FPVOS_TAB_RADIO, "Max Bandwidth")->disabled && !find(FPVOS_TAB_DVR, "Source")->disabled);
+}
+
 /* Stats: the row opens it, Up and Down change its time span, Back closes it, and so does arming */
 static void test_stats(void) {
     start();
@@ -405,7 +417,48 @@ static void test_link_rows(void) {
     assert(fpvos_menu_save(&m, text, sizeof text) > 0 && strstr(text, "max_mcs=6\n") && strstr(text, "link_profile=2\n"));
 }
 
+/* RADIO: Video Strategy is the air unit's: it shows what that reports, is sent as 0x25, and the
+ * choice is kept, for the link-up configuration and an air unit that reports another */
+static void test_strategy_row(void) {
+    start();
+    assert(find(FPVOS_TAB_RADIO, "Video Strategy")->disabled);
+    w.linked = w.can_send = 1;
+    p1();
+    assert(!strcmp(find(FPVOS_TAB_RADIO, "Video Strategy")->value, "RACE"));
+    assert(find(FPVOS_TAB_RADIO, "Video Strategy")->help);
+    fpvos_menu_choices c;
+    fpvos_menu_list(&m, &w, FPVOS_SET_STRATEGY, &c);
+    assert(c.n == 2 && c.value[0] == 0 && c.value[1] == 2);
+    go(1, "Video Strategy");
+    key(FPVOS_KEY_OK, 1);
+    key(FPVOS_KEY_DOWN, 1);
+    key(FPVOS_KEY_OK, 1);
+    const fpvos_menu_act a = take_send();
+    assert(a.cmd == AR8030_CMD_STRATEGY && a.len == 1 && a.data[0] == 2);
+    p.air.strategy = 2;
+    assert(!strcmp(find(FPVOS_TAB_RADIO, "Video Strategy")->value, "WING"));
+    p.air.strategy = 1;
+    assert(!strcmp(find(FPVOS_TAB_RADIO, "Video Strategy")->value, "MODE 1"));
+    assert(m.want[FPVOS_SET_STRATEGY] == 2);
+    char text[1024];
+    assert(fpvos_menu_save(&m, text, sizeof text) > 0 && strstr(text, "strategy=2\n"));
+    fpvos_menu back;
+    fpvos_menu_init(&back);
+    fpvos_menu_load(&back, text);
+    assert(back.want[FPVOS_SET_STRATEGY] == 2);
+    /* the next link: the air unit reports RACE, the kept WING is sent */
+    m = back;
+    p.air.strategy = 0;
+    fpvos_menu_tick(&m, &w);
+    fpvos_menu_act r;
+    int sent = 0;
+    while (fpvos_menu_take(&m, &r))
+        if (r.type == FPVOS_ACT_SEND && r.cmd == AR8030_CMD_STRATEGY) sent = r.data[0];
+    assert(sent == 2);
+}
+
 int main(void) {
+    test_strategy_row();
     test_link_rows();
     test_unlinked();
     test_rows();
@@ -415,6 +468,7 @@ int main(void) {
     test_send();
     test_kept();
     test_live();
+    test_armed_lock();
     test_alerts();
     test_stats();
     printf("fpvos_menu_test: ok\n");

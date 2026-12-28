@@ -29,6 +29,7 @@
 #define FPVOS_LEAD_STAY_US      150.0   /* a better place by less than this is not worth a move */
 #define FPVOS_LEAD_CREEP_US     0.5     /* the grid comes earlier at least this fast, a frame */
 #define FPVOS_LEAD_DROPPED_US   100000.0 /* a picture too late is dropped: weighed as this much wait */
+#define FPVOS_LEAD_TIGHT_US     30000.0 /* the same for LEAD TIGHT: shorter waits, a few pictures in a hundred late */
 #define FPVOS_LEAD_RATE_S       40.0    /* the air clock's rate against ours: a reading a second, so many seconds */
 #define FPVOS_LEAD_RATE_MIN     10u
 #define FPVOS_LEAD_MAX_PPM      300.0
@@ -56,6 +57,7 @@ typedef struct {
     int      have, held, chasing, since;
     double   T0, E0, T, E;                 /* the first grid (the rate's reference), and the grid now */
     double   follow_err, wait_us, late;
+    double   drop_us;                      /* what a late picture weighs, 0: FPVOS_LEAD_DROPPED_US */
     uint32_t period_q8, anchor;            /* as last said, 0: nothing yet */
     uint64_t said_t;
     double   said_E, said_T;
@@ -82,7 +84,7 @@ static inline double fpvos_lead_wrap(double x, double P) { /* into [-P/2, P/2) *
 
 /* The cost of the refresh at shift g against the pictures' phases u: each shows at the first refresh at least cutoff
  * after it is ready. Also the wait alone, and the share too late. */
-static inline double fpvos_lead_cost(const double *u, uint32_t n, double P, double cutoff, double g, double *wait, double *late) {
+static inline double fpvos_lead_cost(const double *u, uint32_t n, double P, double cutoff, double drop, double g, double *wait, double *late) {
     const double C = P - cutoff;
     double w = 0;
     uint32_t n_late = 0;
@@ -93,7 +95,7 @@ static inline double fpvos_lead_cost(const double *u, uint32_t n, double P, doub
     }
     if (wait) *wait = n ? w / n : 0;
     if (late) *late = n ? (double)n_late / n : 0;
-    return n ? (w + n_late * FPVOS_LEAD_DROPPED_US) / n : 0;
+    return n ? (w + n_late * drop) / n : 0;
 }
 
 /* How many of the sorted s are below v; with `equal`, those equal to it too */
@@ -108,7 +110,7 @@ static inline uint32_t fpvos_lead_count(const double *s, uint32_t n, double v, i
 }
 
 /* fpvos_lead_cost() from the sorted phases and their sum, in two searches instead of a pass over all */
-static inline double fpvos_lead_sorted_cost(const double *s, uint32_t n, double sum, double P, double cutoff, double g) {
+static inline double fpvos_lead_sorted_cost(const double *s, uint32_t n, double sum, double P, double cutoff, double drop, double g) {
     if (!n) return 0;
     const uint32_t under = fpvos_lead_count(s, n, g, 0);
     const double xsum = sum - n * g + P * under;
@@ -121,7 +123,7 @@ static inline double fpvos_lead_sorted_cost(const double *s, uint32_t n, double 
         late = n - fpvos_lead_count(s, n, lo, 1) + under;
     }
     const double w = n * P - xsum + P * late;
-    return (w + late * FPVOS_LEAD_DROPPED_US) / n;
+    return (w + late * drop) / n;
 }
 
 static inline int fpvos_lead_order(const void *a, const void *b) {
@@ -133,14 +135,15 @@ static inline int fpvos_lead_order(const void *a, const void *b) {
  * one of the pictures, so those are tried. Of the ones within stay of the best, the nearest to G, where it is now.
  * wait_us and late: the figures at G. */
 static inline double fpvos_lead_target(fpvos_lead *l, uint32_t n, double P, double cutoff, double G, double stay) {
-    const double now = fpvos_lead_cost(l->u, n, P, cutoff, G, &l->wait_us, &l->late);
+    const double drop = l->drop_us > 0 ? l->drop_us : FPVOS_LEAD_DROPPED_US;
+    const double now = fpvos_lead_cost(l->u, n, P, cutoff, drop, G, &l->wait_us, &l->late);
     if (!n) return G;
     memcpy(l->s, l->u, n * sizeof l->s[0]);
     qsort(l->s, n, sizeof l->s[0], fpvos_lead_order);
     double sum = 0, best = 1e18;
     for (uint32_t i = 0; i < n; i++) sum += l->s[i];
     for (uint32_t i = 0; i < n; i++) {
-        l->w[i] = fpvos_lead_sorted_cost(l->s, n, sum, P, cutoff, fpvos_lead_mod(l->u[i] + cutoff, P));
+        l->w[i] = fpvos_lead_sorted_cost(l->s, n, sum, P, cutoff, drop, fpvos_lead_mod(l->u[i] + cutoff, P));
         if (l->w[i] < best) best = l->w[i];
     }
     if (now <= best + stay) return G;
@@ -280,7 +283,7 @@ static inline int fpvos_lead_update(fpvos_lead *l, uint64_t now_us, double refre
     }
     if (g != 0) {
         l->E -= g;
-        fpvos_lead_cost(l->u, l->n, l->P, FPVOS_LEAD_CUTOFF_US, fpvos_lead_mod(g, l->P), &l->wait_us, &l->late);
+        fpvos_lead_cost(l->u, l->n, l->P, FPVOS_LEAD_CUTOFF_US, FPVOS_LEAD_DROPPED_US, fpvos_lead_mod(g, l->P), &l->wait_us, &l->late);
     }
     /* where the camera is on it: the last half second's captures */
     uint32_t n = 0;
@@ -317,6 +320,7 @@ static inline int fpvos_lead_update(fpvos_lead *l, uint64_t now_us, double refre
 /* ---- at the screen's refreshes ---- */
 
 typedef struct {
+    int      tight;                        /* LEAD TIGHT is chosen */
     fpvos_lead lead;
     double     Pm, Pc;              /* the refresh and the camera's frame (us) as taken, 0: not yet known */
     uint64_t   vb_prev;
@@ -365,6 +369,7 @@ static inline int fpvos_lead_vblank(fpvos_lead_run *r, uint64_t vb, const fpvos_
         for (unsigned i = 0; i < n; i++)
             fpvos_lead_add(&r->lead, in[i].t_us, in[i].cap_us, fpvos_lead_mod((double)in[i].t_us - (double)r->vb_prev, r->Pm));
     r->vb_prev = vb;
+    r->lead.drop_us = r->tight ? FPVOS_LEAD_TIGHT_US : 0;
     if (++r->frames < 10) return 0;
     r->frames = 0;
     double k = floor(r->Pc / r->Pm + 0.5);

@@ -660,6 +660,16 @@ static void test_link(void) {
         }
     }
 
+    /* the camera lock: all 9 bytes of it, or the air unit ignores it without a word */
+    fpvos_link_ask_set(&l, AR8030_CMD_CAM_LOCK, (const uint8_t *)"\1\2\3\4\5\6\7\10\11", 9u);
+    for (int i = 0; i < 9; i++) {
+        const size_t n = fpvos_link_next(&l, &seq, packet, ctl);
+        assert(n && open8030_mac_parse(packet, n, &p) == 0 && p.payload_count == (i < 8));
+        if (i >= 8) continue;
+        const uint8_t *d = p.payloads[0].data;
+        assert(p.payloads[0].length == 21u && d[6] == 0x46u && !memcmp(d + 7, "\1\2\3\4\5\6\7\10\11", 9u));
+    }
+
     fpvos_link_ask_rate(&l, 6, 3u);
     int asked = 0, held = 0;
     for (int i = 0; i < 11; i++) {

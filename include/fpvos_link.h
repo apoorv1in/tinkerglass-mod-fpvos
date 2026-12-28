@@ -41,7 +41,7 @@ typedef struct {
     uint8_t  mode[6];             /* the video mode asked for, as it is sent */
     uint8_t  freq[6];             /* the frequency to move to: 0, 0, u32 LE kHz */
     uint32_t set_left;            /* one more command, of the HUD's menu */
-    uint8_t  set_no, set_cmd, set_len, set[6];
+    uint8_t  set_no, set_cmd, set_len, set[9]; /* 9: the camera lock's */
     int      taken;               /* it has said that it took us, since it last had no link */
     int      up_on;               /* set the air unit up at each link-up, with fpvos_link_up(), instead of only asking for video */
     unsigned up_step;             /* of FPVOS_LINK_UP_STEPS */

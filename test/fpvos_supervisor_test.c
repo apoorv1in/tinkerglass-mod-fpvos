@@ -2,7 +2,7 @@
  * fpvos_supervisor_test.c — cmd_session() with a stand-in for the receiver and the radio (Linux only: /proc/self/exe).
  *
  * This program is also the receiver: started as `join --session ...` it takes the next step of $TEST_STEPS, one letter
- * per start: L the air unit is lost, C crash, R the radio does not start, M moves the air unit to CH 24, S run until
+ * per start: L the air unit is lost, C crash, R the radio does not start, M moves the air unit to CH 24, N no air unit is heard, S run until
  * SIGTERM. $TEST_CHANNEL: the channel each start must be on, the last one for all that follow.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -66,6 +66,7 @@ static int receiver(void) {
         assert(f && fputs("channel=24\n", f) >= 0 && fclose(f) == 0);
         return FPVOS_END_MOVED;
     }
+    if (step == 'N') return FPVOS_END_NO_AIR_UNIT;
     return step == 'L' ? FPVOS_END_LOST : FPVOS_END_STOPPED;
 }
 
@@ -160,6 +161,13 @@ int main(int argc, char **argv) {
     kill(pid, SIGTERM);
     assert(end(pid) == 0 && !strcmp(events(), "jlsjlsjlsjls"));
     assert(remove(p) == 0); /* the move left its channel there */
+    /* moved, but the air unit is not heard there: back to the channel before */
+    setenv("TEST_CHANNEL", "15,24,15", 1);
+    pid = start("MNS");
+    until("jlsjlsjl");
+    kill(pid, SIGTERM);
+    assert(end(pid) == 0 && !strcmp(events(), "jlsjlsjls"));
+    (void)remove(p);
     setenv("TEST_CHANNEL", "15", 1);
 
     pid = start("S"); /* the supervisor is killed: the receiver ends by itself, and the lock is held until then */

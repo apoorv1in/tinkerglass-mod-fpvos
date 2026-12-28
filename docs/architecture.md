@@ -226,6 +226,9 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
   automatic goes (a link over 5 MHz does without MCS 5, so MCS 5 there means up to 3). BALANCED, the default, stops at MCS 8 at 40 MHz, as fpvOS does.
   LOW LATENCY needs one failure less for a step down, leaves a rate that failed alone twice as long and does without MCS 10. QUALITY tries MCS 10 at every
   width and puts up with one failure more. Checked by PC tests only.
+- *Video Strategy* (HUD menu, RADIO) is the air unit's setting (command `0x25`): RACE (0) or WING (2), fpvOS's names. The goggles keep the choice too, send it in the
+  link-up configuration and again to an air unit that reports another. WING
+  gives the video more of the link and lowers the frame rate on a very weak one. The row shows what the air unit reports. Checked by PC tests only.
 - *The setting* is read once a second. A change to or from 10 MHz ends the receiver, and the session starts it again; any other is made while linked.
 
 **Blocks finished unseen.** `ring_next()` dates a block by the subframe in which the write pointer is seen inside it. A poll
@@ -239,10 +242,23 @@ place each time.
 before the whole picture is here. A session feeds one kind of decoder only (`fpvos_strips_gate.h`): DJI's `vc_decoder`
 has panicked the kernel when a decoder began its first picture while another had already decoded. With strips chosen,
 whole pictures are held back for up to 5 s until strips come; if they stop coming, the session starts anew.
+The camera stream recorder takes whole pictures only, so a change of the DVR source also starts anew when strips are
+chosen.
+
+**Armed.** Nothing chosen takes the video or the air unit away: the menu greys out Video Mode, Aspect Ratio, Channel,
+Max Bandwidth and the DVR source, and a restart asked for elsewhere (tinkerglass's settings, the channel list) waits
+for disarming. A link lost while armed counts as armed.
+
+**When something goes wrong.** A decoder that does not start ends the run, and after four such runs the session gives
+up and says so. Pictures of another size than the decoders were set up for start it anew. Strips that did not end well
+stay off until another number is chosen. An air unit not heard for 30 s on the channel it was told to move to is looked
+for on the one before.
 
 **Refresh Sync** (`fpvos_lead.h`). The screen's timing is left alone. From each picture's capture time and the time it was
 ready, the goggles work out a frame length and a capture time and ask the air unit to hold its camera to them
-(kestrel-air, `camlock=`). It needs a refresh rate that is a whole multiple of the camera's frame rate.
+(kestrel-air, `camlock=`). It needs a refresh rate that is a whole multiple of the camera's frame rate. LEAD gives a late
+picture a very large weight, so it waits for nearly all of them. LEAD TIGHT, ours alone, gives it less
+(`FPVOS_LEAD_TIGHT_US`): pictures wait less and a few more are late.
 
 ### OSD
 
