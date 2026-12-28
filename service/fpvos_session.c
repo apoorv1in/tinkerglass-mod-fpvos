@@ -378,6 +378,7 @@ static const char *end_text(int code) {
     case FPVOS_END_NO_MODE:     return "No such resolution";
     case FPVOS_END_MOVED:       return "Changing channel";
     case FPVOS_END_BIND:        return "Pairing changed";
+    case FPVOS_END_DECODER:     return "The video decoder did not start";
     default:                    return "The receiver crashed";
     }
 }
@@ -410,6 +411,7 @@ int cmd_session(int argc, char **argv) {
     const char *detail = name;
     arhome_pause();
     int code = FPVOS_END_STOPPED, again = 1;
+    int back = -1; /* the channel before a move, until the air unit was heard on the new one */
     while (again && !g_stop) {
         fpvos_session_status("amber", "Starting", detail, "Starting", -1);
         const int64_t t0 = mono_ms();
@@ -426,7 +428,15 @@ int cmd_session(int argc, char **argv) {
         if (g_stop) break;
         again = fpvos_session_again(&policy, code, mono_ms() - t0);
         detail = code == FPVOS_END_MOVED ? name : end_text(code);
+        const int was = ch;
         ch = fpvos_ch_load(assets); /* the receiver keeps another when it moved the air unit, or found it there */
+        const int unmoved = code == FPVOS_END_NO_AIR_UNIT && back >= 0;
+        if (unmoved) {
+            printf("session: the air unit is not on CH %d: back to CH %d\n", fpvos_ch_number(ch), fpvos_ch_number(back));
+            fpvos_ch_save(assets, ch = back);
+        }
+        if (code == FPVOS_END_MOVED) back = was;
+        else if (code != FPVOS_END_RADIO && code >= 0) back = -1; /* a start that failed or crashed says nothing */
         if (code == FPVOS_END_LOST) pair = 0; /* it was heard and has had its replies */
         if (code == FPVOS_END_NO_MODE) missing = mode;
         if (code == FPVOS_END_BIND) pair = !pair, then = ch;

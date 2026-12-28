@@ -42,7 +42,7 @@ The HUD, menu, idle screen and Stats screen follow fpvOS (kestrel-gnd, GPL-3.0);
 | Item | Status | Note |
 |---|---|---|
 | HUD on a second display layer | Seen | |
-| Refresh Sync: the air unit's camera held to the screen's refresh | Seen | It engages, with no measured gain yet ([n3.md](n3.md)) |
+| Refresh Sync: the air unit's camera held to the screen's refresh | Seen | Locks on the goggles with a P1 ([n3.md](n3.md)). LEAD TIGHT: built, not run on the goggles |
 | Flight controller OSD, FPVOS glyph style | Seen | |
 | HUD styles (canopy, ARENA), Voltage, Clock, crosshair | Built | |
 | UI Scaling, HUD Height, HUD Inset, Picture Size | Built | |
@@ -66,6 +66,7 @@ The HUD, menu, idle screen and Stats screen follow fpvOS (kestrel-gnd, GPL-3.0);
 
 | Item | Note |
 |---|---|
+| P1 radio frame of 8680 ticks (5.555 ms), 3 to a 60 fps picture | **To do.** Changes the P1's Open8030 radio firmware (reply slot `0xa10` 0x0da3 to 0x0d28), 20 MHz only. Stock and changed images and the diff are built, in `fpvos-n3-build/p1-radio/` outside the repository; neither has run. Left: the goggles follow either frame length; check what the P1 runs and how it loads; a test from RAM; measure. Estimated 1 to 3 ms, 4 to 6 ms with the bursts timed to the camera too. Stop if it gains under 2 ms |
 | Lock the panel to the camera | The screen's clock is read and logged only. Writing it needs the owner's OK and a log from the goggles first; a wrong value could blank the screen until a restart |
 | Transmit power and timing measured | Only DJI's nominal figures are known ([n3-tx.md](n3-tx.md)) |
 | TX Power Mode AUTO | The goggles never ask the air unit to raise or lower its power |

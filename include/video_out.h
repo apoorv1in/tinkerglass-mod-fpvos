@@ -78,7 +78,7 @@ int fpvos_video_follow(fpvos_video_out *v, unsigned fps);
 void fpvos_video_rates(fpvos_video_out *v, double *camera_hz, double *camera_s, double *screen_hz, double *screen_s);
 /* The camera held to the screen's refresh (fpvos_lead.h), where the panel does not follow the camera instead.
  * fastest_hz: the fastest the air unit's camera goes, as its camlock= says; 0: leave the camera alone. */
-void fpvos_video_lead_camera(fpvos_video_out *v, double fastest_hz);
+void fpvos_video_lead_camera(fpvos_video_out *v, double fastest_hz, int tight);
 /* What to tell the air unit's camera: a frame of its grid (us x 256, 0: let go) and the low 32 bits of a capture time
  * on it. Returns the number of this request, which is new when there is something to say. */
 uint32_t fpvos_video_lead(fpvos_video_out *v, uint32_t *period_q8, uint32_t *anchor);

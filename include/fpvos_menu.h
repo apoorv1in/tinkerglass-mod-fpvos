@@ -43,6 +43,7 @@ typedef enum {
     /* camera and encoder: sent once, kept here and sent again to an air unit that reports another value */
     FPVOS_SET_MAX_KBPS, FPVOS_SET_STRIPS, FPVOS_SET_MAX_EXP, FPVOS_SET_ANTIFLICKER, FPVOS_SET_ROTATE, FPVOS_SET_SCENE,
     FPVOS_SET_EV, FPVOS_SET_WB, FPVOS_SET_SAT, FPVOS_SET_CONTRAST, FPVOS_SET_SHARP, FPVOS_SET_DNR, FPVOS_SET_FOCUS,
+    FPVOS_SET_STRATEGY,
     FPVOS_SET_KEPT,
     /* kept by the air unit itself */
     FPVOS_SET_MODE = FPVOS_SET_KEPT, FPVOS_SET_ASPECT, FPVOS_SET_PWR_MODE, FPVOS_SET_PWR, FPVOS_SET_STANDBY,

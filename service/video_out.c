@@ -235,6 +235,7 @@ struct fpvos_video_out {
     /* the camera held to the screen (fpvos_lead.h). Under mu but for `lead_run`, which is the refresh thread's */
     fpvos_lead_run *lead_run;
     double lead_fastest;
+    int lead_tight;
     fpvos_lead_arrival arrived[N_ARRIVED];
     unsigned arrived_n;
     uint32_t lead_period, lead_anchor, lead_seq;
@@ -771,6 +772,7 @@ static void lead_step(fpvos_video_out *v, uint64_t vb) {
     memcpy(in, v->arrived, n * sizeof in[0]);
     v->arrived_n = 0u;
     const double fastest = v->follow ? 0.0 : v->lead_fastest;
+    r->tight = v->lead_tight;
     const double screen = fpvos_hz_over(&v->screen_hz) >= 2.0 ? fpvos_hz_of(&v->screen_hz) : 0.0;
     const double camera = fpvos_hz_over(&v->camera_hz) >= 2.0 ? fpvos_hz_of(&v->camera_hz) : 0.0;
     pthread_mutex_unlock(&v->mu);
@@ -862,10 +864,11 @@ int fpvos_video_follow(fpvos_video_out *v, unsigned fps) {
     return r;
 }
 
-void fpvos_video_lead_camera(fpvos_video_out *v, double fastest_hz) {
+void fpvos_video_lead_camera(fpvos_video_out *v, double fastest_hz, int tight) {
     if (!v) return;
     pthread_mutex_lock(&v->mu);
     v->lead_fastest = fastest_hz;
+    v->lead_tight = tight;
     pthread_mutex_unlock(&v->mu);
 }
 
