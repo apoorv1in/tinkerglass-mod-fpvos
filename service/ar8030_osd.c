@@ -207,7 +207,11 @@ static void take_info(ar8030_osd_parser *p) {
         else if ((v = value_of(s, eol, "kernel"))) copy_value(a->kernel, sizeof a->kernel, v, eol, NULL);
         else if ((v = value_of(s, eol, "fov"))) copy_value(a->fov, sizeof a->fov, v, eol, NULL);
         else if ((v = value_of(s, eol, "camlock"))) copy_value(a->camlock, sizeof a->camlock, v, eol, NULL);
-        else if ((v = value_of(s, eol, "board"))) a->board = v < eol && eol - v >= 3 ? (uint16_t)((v[0] - '0') * 100 + (v[1] - '0') * 10 + (v[2] - '0')) : 0u;
+        else if ((v = value_of(s, eol, "board"))) { /* 482, 472, 4722, 4861 */
+            unsigned board = 0u;
+            for (; v < eol && *v >= '0' && *v <= '9' && board < 6000u; v++) board = board * 10u + (unsigned)(*v - '0');
+            a->board = (uint16_t)board;
+        }
         else if ((v = value_of(s, eol, "strips"))) { /* "N/M" */
             const char *m = memchr(v, '/', (size_t)(eol - v));
             if (m && m + 1 < eol && m[1] >= '0' && m[1] <= '9') a->strips = (uint8_t)(m[1] - '0');

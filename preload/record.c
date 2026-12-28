@@ -150,10 +150,11 @@ int record_failed(void)
 }
 
 /* The file fpvos_view records by. It removes it when it cannot record. */
-static void stream_step(int on, const char *request)
+static int stream_step(int on, const char *request)
 {
+    int failed = 0;
     if (!on) g_stream = 0;
-    if (g_asked && access(request, F_OK) != 0) g_failed |= g_stream, g_asked = 0, g_stream = 0;
+    if (g_asked && access(request, F_OK) != 0) failed = g_stream, g_failed |= g_stream, g_asked = 0, g_stream = 0;
     else if (g_stream && !g_asked) {
         const int fd = open(request, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
         if (fd >= 0) close(fd), g_asked = 1;
@@ -161,12 +162,13 @@ static void stream_step(int on, const char *request)
         (void)unlink(request);
         g_asked = 0;
     }
+    return failed;
 }
 
 void record_step(int on, int armed, int stream_mode, const char *request)
 {
     g_stream_mode = stream_mode;
-    stream_step(on, request);
+    const int failed = stream_step(on, request);
     if (!able()) return;
     if (state() != IDLE) g_idle_rounds = 0;
     else if (g_rate_ours && (++g_idle_rounds >= BACK_ROUNDS || !on)) { g_rate_ours = 0; rate_set(60u, 50u, 0); }
@@ -174,6 +176,7 @@ void record_step(int on, int armed, int stream_mode, const char *request)
         struct timespec t;
         clock_gettime(CLOCK_MONOTONIC, &t);
         const uint32_t ms = (uint32_t)t.tv_sec * 1000u + (uint32_t)(t.tv_nsec / 1000000);
+        if (failed) fpvos_rec_arm_failed(&g_arm, ms);
         const int act = fpvos_rec_arm_step(&g_arm, armed, record_runs(), ms);
         if (act == FPVOS_REC_START) go(1, BY_MOTOR_UP);
         else if (act == FPVOS_REC_STOP) go(0, BY_MOTOR_OFF);

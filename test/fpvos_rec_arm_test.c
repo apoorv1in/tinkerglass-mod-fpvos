@@ -53,7 +53,27 @@ int main(void) {
     memset(&s, 0, sizeof s);
     assert(fpvos_rec_arm_step(&s, 1, 0, 0xfffffff0u) == FPVOS_REC_START);
     assert(fpvos_rec_arm_step(&s, 1, 0, 100) == FPVOS_REC_KEEP && s.ours);
-    assert(fpvos_rec_arm_step(&s, 1, 0, 4000) == FPVOS_REC_KEEP && !s.ours);
+    /* asked again every 2 s while armed, four times in all */
+    assert(fpvos_rec_arm_step(&s, 1, 0, 2000) == FPVOS_REC_START);
+    assert(fpvos_rec_arm_step(&s, 1, 0, 4000) == FPVOS_REC_START);
+    assert(fpvos_rec_arm_step(&s, 1, 0, 6000) == FPVOS_REC_START);
+    assert(fpvos_rec_arm_step(&s, 1, 0, 8000) == FPVOS_REC_KEEP && !s.ours);
+
+    /* said it runs and failed at once: asked again. Failed later: that recording is over */
+    memset(&s, 0, sizeof s);
+    fpvos_rec_arm_step(&s, 1, 0, 0);
+    fpvos_rec_arm_step(&s, 1, 1, 100);
+    fpvos_rec_arm_failed(&s, 200);
+    assert(fpvos_rec_arm_step(&s, 1, 0, 2000) == FPVOS_REC_START);
+    fpvos_rec_arm_step(&s, 1, 1, 2100);
+    fpvos_rec_arm_failed(&s, 9000);
+    assert(fpvos_rec_arm_step(&s, 1, 0, 9000) == FPVOS_REC_KEEP && !s.ours);
+
+    /* disarmed before it ran: not asked again */
+    memset(&s, 0, sizeof s);
+    fpvos_rec_arm_step(&s, 1, 0, 0);
+    fpvos_rec_arm_step(&s, 0, 0, 500);
+    assert(fpvos_rec_arm_step(&s, 0, 0, 2500) == FPVOS_REC_KEEP && !s.ours);
     puts("fpvos_rec_arm_test: ok");
     return 0;
 }

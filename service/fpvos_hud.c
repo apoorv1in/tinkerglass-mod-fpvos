@@ -1122,7 +1122,7 @@ static void spot_rows(surf_t s, const fpvos_hud *h, const view_t *v, const fpvos
             else snprintf(head, sizeof head, "VTX CH%d", fpvos_ch_number(d.channel));
             size_t at = strlen(head);
             const char *cap = d.air_auto ? " (A)" : "";
-            if (d.air_mw >= 1000) snprintf(head + at, sizeof head - at, " " BULLET " %d.%dW%s", d.air_mw / 1000, d.air_mw % 1000 / 100, cap);
+            if (d.air_mw >= 1000) snprintf(head + at, sizeof head - at, " " BULLET " %d.%dW%s", d.air_mw / 1000, d.air_mw == 2000 ? 5 : d.air_mw % 1000 / 100, cap);
             else if (d.air_mw > 0) snprintf(head + at, sizeof head - at, " " BULLET " %dmW%s", d.air_mw, cap);
             p[n++] = (part_t){ 0, head, white, 10 };
             if (d.air_temp_c != AR8030_NO_TEMP) {
@@ -1258,7 +1258,7 @@ static void arena_input(fpvos_arena_input *in, const fpvos_hud_data *d, const th
     in->connected = present;
     in->mcs = d->mcs;
     in->standby = d->low_power == 1;
-    if (d->air_mw >= 1000) snprintf(in->power, sizeof in->power, "%d.%dW", d->air_mw / 1000, d->air_mw % 1000 / 100);
+    if (d->air_mw >= 1000) snprintf(in->power, sizeof in->power, "%d.%dW%s", d->air_mw / 1000, d->air_mw == 2000 ? 5 : d->air_mw % 1000 / 100, d->air_auto ? " (A)" : "");
     else if (d->air_mw > 0) snprintf(in->power, sizeof in->power, "%dmW%s", d->air_mw, d->air_auto ? " (A)" : "");
     in->rx_mbps = (float)d->link_kbps / 1000.0f;
     in->freq_mhz = d->mhz, in->width_mhz = d->width_mhz;

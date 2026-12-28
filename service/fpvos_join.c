@@ -142,7 +142,7 @@ typedef struct {
     fpvos_rx_order   orders[JOIN_ORDERS], order_out; /* under a_mu: what the DSP is to be told */
     unsigned         order_head, order_tail;
     int              use_bins;
-    uint32_t         gain_ant, gain_down, gain_bench, gain_tlm[4], comb_tlm, comb_tlm2, comb_excl;
+    uint32_t         gain_ant, gain_down, gain_bench, gain_tlm[4], gain_changes, comb_tlm, comb_tlm2, comb_excl;
     int              comb_ants;  /* 1 (--no-both), 2, or 4 (--quad) */
     pthread_mutex_t  au_mu;
     pthread_cond_t   au_cv;
@@ -276,6 +276,7 @@ typedef struct {
     fpvos_srec      *srec;          /* a session's camera stream recorder */
     int              camera_start;  /* the DVR source was the camera stream when this run started */
     int              armed_last;    /* armed, when last linked; menu_mu */
+    uint64_t         armed_us;      /* when it was last armed and linked; menu_mu */
     int              decoder_dead;  /* __atomic: the decoder did not start */
     int              size_changed;  /* __atomic: the pictures are of another size than the decoders */
     int              sized_for;     /* the number of strips these are for */
@@ -1236,6 +1237,9 @@ static fpvos_menu_world join_world(join_ctx *c) {
         .searching = __atomic_load_n(&c->searching, __ATOMIC_RELAXED) ? fpvos_ch_number(c->channel) : 0,
         /* the flight controller's word; without one, full power with low-until-armed set */
         .armed = c->menu_linked && (c->fc_armed >= 0 ? c->fc_armed : a->low_setting == 1 && a->low_power == 0),
+        /* a link lost in flight is when a press would cost the most; a craft that stays away stops refusing after 30 s,
+         * as fpvOS has it (kestrel-gnd ui/bind_guard.hpp) */
+        .bind_armed = !c->menu_linked && c->armed_last && join_now_us() - c->armed_us < 30000000u,
         .channel = c->channel, .width_mhz = c->hud_data.width_mhz, .no_buzzer = c->no_buzzer,
         .recording = c->hud_data.rec_s >= 0, .folder = TG_FPVOS_CARD_MEDIA_DIR, .free_mb = c->free_mb, .channels = ch, .mhz = mhz, .channel_count = FPVOS_NCH, .air = a,
     };
@@ -1346,6 +1350,7 @@ static void join_menu_tick(join_ctx *c, int linked) {
     c->menu.source_default = fpvos_setting_source();
     const fpvos_menu_world w = join_world(c);
     if (linked) c->armed_last = w.armed;
+    if (linked && w.armed) c->armed_us = join_now_us();
     fpvos_menu_tick(&c->menu, &w);
     const int source = (int)c->menu.want[FPVOS_SET_SOURCE];
     char path[320]; /* DJI's UI program has the recorder: it reads this */
@@ -1441,10 +1446,13 @@ static void join_hud_values(join_ctx *c, int linked, int kbps, int quality, int 
         if (fps > 0 && c->menu_air.fps) d.fps = c->menu_air.fps;
         d.low_power = c->menu_air.low_power == 1;
         const int set_mw = c->menu_air.power; /* AUTO is the level plus one */
-        d.air_auto = set_mw == 26 || set_mw == 101 || set_mw == 151 || set_mw == 201 || set_mw == 317 || set_mw == 401 || set_mw == 501;
-        d.air_mw = fpvos_hud_air_mw(set_mw ? set_mw - d.air_auto : 0, (int)(c->menu_air.dbm + 0.5f), d.low_power);
+        d.air_auto = set_mw > 1 && set_mw % 5 == 1; /* 26, 101 ... 4001 */
+        const float heard_dbm = c->menu_air.dbm;
+        const int live_dbm = fpvos_hud_live_dbm(set_mw ? set_mw - d.air_auto : 0,
+                                                heard_dbm > 0.0f ? heard_dbm + (float)ar8030_air_scale_db(&c->menu_air) : 0.0f);
+        d.air_mw = fpvos_hud_air_mw(set_mw ? set_mw - d.air_auto : 0, live_dbm, d.low_power);
         d.range_blocks = fpvos_hud_range(c->rate.received >= 0 ? k_fpvos_rate[c->rate.received].mcs : -99,
-                                         d.width_mhz, set_mw, (int)c->menu_air.dbm);
+                                         d.width_mhz, set_mw, live_dbm);
         if (d.armed < 0 && c->fc_armed >= 0) d.armed = c->fc_armed; /* by its OSD */
         if (d.armed < 0 && join_world(c).armed) d.armed = 1;       /* no word from the FC: the air unit at full power */
     }
@@ -1726,7 +1734,7 @@ static void *join_hud_worker(void *ctx) {
         memcpy(is.data.rec_why, rec_why, sizeof is.data.rec_why); /* drawn from the next round at the latest */
         memcpy(&osd, &c->osd_screen, sizeof osd);
         is.osd_seq = c->osd_seq, is.dji = dji;
-        is.linked = w.linked, is.can_send = w.can_send, is.binding = w.binding, is.armed = w.armed, is.channel = w.channel;
+        is.linked = w.linked, is.can_send = w.can_send, is.binding = w.binding, is.armed = w.armed | w.bind_armed << 1, is.channel = w.channel;
         pthread_mutex_unlock(&c->menu_mu);
         const int open = is.menu.stage != FPVOS_MENU_CLOSED;
         fpvos_video_claim_keys(c->vout, dji || !keys_ok ? FPVOS_KEYS_NONE : open ? FPVOS_KEYS_MENU : FPVOS_KEYS_OK);
@@ -2057,8 +2065,12 @@ static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     if (!wide) join_enqueue(c, slot);
     s2_sched_tlm_from_slot(slot, &c->tlm);
     c->tlm_valid = 1;
+    uint32_t was[4];
+    memcpy(was, c->gain_tlm, sizeof was);
     memcpy(c->gain_tlm, slot + S2_FIQ_RXGAIN_OFF, 8u);
     memcpy(c->gain_tlm + 2, slot + S2_FIQ_RXGAIN2_OFF, 8u);
+    for (int a = 0; a < 4; a++) /* for the log: how often a gain was changed */
+        if (was[a] >> 31 && c->gain_tlm[a] >> 31 && (was[a] ^ c->gain_tlm[a]) >> 24) c->gain_changes++;
     memcpy(&c->comb_tlm, slot + S2_FIQ_COMB_OFF, sizeof c->comb_tlm);
     memcpy(&c->comb_tlm2, slot + S2_FIQ_COMB2_OFF, sizeof c->comb_tlm2);
     memcpy(&c->comb_excl, slot + S2_FIQ_COMB_EXCL_OFF, sizeof c->comb_excl);
@@ -2484,6 +2496,7 @@ typedef struct {
     uint32_t           idle_s, last_dec;
     int                clip_told;
     uint32_t           ramp_ms, ramp_from; /* FPVOS_GAIN_RAMP; where it began, 0: not yet */
+    uint32_t           gain_changes;      /* as in the last log line */
     uint64_t           ramp_t0, halves, passes;
     uint8_t            falls;         /* c->falls at the last look */
     uint32_t           notes;         /* of fpvos_rx_order_notes(), told so far */
@@ -2547,6 +2560,8 @@ static void join_up(join_ctx *c, join_ctl *k, uint64_t now) {
     pthread_mutex_unlock(&c->menu_mu);
     ar8030_config_reported(&cfg, &r);
     if (!mw) mw = r.power;
+    /* watts are a GT Pro's alone: one chosen on it is not sent to another unit */
+    if (mw >= 1000u && ar8030_air_prj(&r) != AR8030_PRJ_GT_PRO) mw = mw % 5u == 1u ? 501u : 500u;
     cfg.power_mw = (uint16_t)mw;
     ar8030_picture_mode m = c->mode;
     if (!m.width && r.have_settings) m = (ar8030_picture_mode){ r.width, r.height, r.fps };
@@ -3019,7 +3034,7 @@ static void *join_ctl_worker(void *arg) {
             }
             uint32_t shown = 0u, verr = 0u;
             if (c->vout) fpvos_video_stats(c->vout, NULL, &shown, NULL, &verr);
-            char gstr[40], sstr[40], astr[96];
+            char gstr[96], sstr[40], astr[96];
             join_air_text(&st.air, astr, sizeof astr);
             if (c->comb_ants == 4) {
                 snprintf(gstr, sizeof gstr, "-%u/-%u/-%u/-%u",
@@ -3036,6 +3051,11 @@ static void *join_ctl_worker(void *arg) {
                 snprintf(sstr, sizeof sstr, "%u/%u",
                          (c->comb_tlm & 0xffffu) * 100u >> 15, (c->comb_tlm >> 16) * 100u >> 15);
             }
+            const uint32_t changes = c->gain_changes; /* each antenna's level in dB, and the changes since the last line */
+            for (int a = 0; a < (c->comb_ants == 4 ? 4 : 2); a++)
+                snprintf(gstr + strlen(gstr), sizeof gstr - strlen(gstr), "%s%u", a ? "/" : " level=", c->gain_tlm[a] >> 8 & 0xffu);
+            snprintf(gstr + strlen(gstr), sizeof gstr - strlen(gstr), " changes=%u", changes - k->gain_changes);
+            k->gain_changes = changes;
             printf("join: t=%3llus %s seq=%u | fire=%u miss=%u late=%u wd=%u wait=%u slots=%u/%u | "
                    "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u logins=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=%s sum=%s bad=%llu/%llu,%llu/%llu,%llu/%llu,%llu/%llu,%llu/%llu passes=%.1f base=%llu/%llu,%llu/%llu gaps=%llu late=%llu again=%llu mended=%llu bins=%llu words=%llu/%llu track=%u%s link=%dkbps/%d%% ask=%u falls=%u air=%s\n",
                    (unsigned long long)((now - k->t0) / 1000000u), login ? "LOGIN" : "LINK",
@@ -3551,6 +3571,7 @@ int cmd_join(int argc, char **argv) {
     c->gain_ant = ant;
     c->gain_down = S2_RXGAIN_AUTO; /* 0 steps down would be the highest gain there is */
     c->gain_req = !c->free_run;
+    printf("join: receive gain goes up below %u dB\n", fpvos_rx_gain_db(FPVOS_GAIN_LOW));
     int stream_ok = cfg_ok;
     uint32_t epoch_frames = S2_DUPLEX_CONTINUOUS;
     const char *ef = getenv("FPVOS_JOIN_EPOCH"); /* bench: short epochs to exercise the restart */

@@ -168,10 +168,13 @@ static int power_offer(const ar8030_air_report *a, const int **out) {
     static const int plus_fine[] = { 25, 100, 150, 200, 316, 500, 26, 101, 151, 201, 317, 501 };
     static const int plus_400[] = { 25, 100, 150, 200, 316, 400, 500, 26, 101, 151, 201, 317, 401, 501 };
     static const int p1_fine[] = { 25, 100, 150, 200, 26, 101, 151, 201 };
+    static const int gt_pro[] = { 25, 100, 200, 500, 1000, 2000, 4000, 26, 101, 201, 501, 1001, 2001, 4001 };
     const int fine = a->features & AR8030_FEAT_PWR_LEVELS ? (a->flags & AR8030_AIR_PWR400 ? 2 : 1) : 0;
+    const int prj = ar8030_air_prj(a);
 #define OFFER(x) (*out = (x), COUNT(x))
-    if (!strcmp(a->model, "BETAFPV P1 Air") && fine) return OFFER(p1_fine);
-    if (a->board == 472) return fine >= 2 ? OFFER(plus_400) : fine ? OFFER(plus_fine) : OFFER(plus);
+    if (prj == AR8030_PRJ_P1 && fine) return OFFER(p1_fine);
+    if (prj == AR8030_PRJ_GT_PRO && fine) return OFFER(gt_pro);
+    if (prj == AR8030_PRJ_LITE_PLUS || prj == AR8030_PRJ_NEXUS_X5) return fine >= 2 ? OFFER(plus_400) : fine ? OFFER(plus_fine) : OFFER(plus);
     return fine ? OFFER(lite_fine) : OFFER(lite);
 #undef OFFER
 }
@@ -441,7 +444,11 @@ void fpvos_menu_list(const fpvos_menu *m, const fpvos_menu_world *w, int id, fpv
         const int automatic = a->power && pwr_auto(power_now(m, a));
         const int n = power_levels(a, automatic, lv);
         for (int i = 0; i < n; i++) {
-            snprintf(t, sizeof t, automatic ? "%dmW max" : "%dmW", lv[i]);
+            /* stock calls its 2000 "2.5W" */
+            if (lv[i] == 2000) snprintf(t, sizeof t, "2.5W");
+            else if (lv[i] >= 1000) snprintf(t, sizeof t, "%dW", lv[i] / 1000);
+            else snprintf(t, sizeof t, "%dmW", lv[i]);
+            if (automatic) strcat(t, " max");
             add(c, lv[i], t);
         }
         break;
@@ -560,6 +567,7 @@ static void radio_rows(const fpvos_menu *m, const fpvos_menu_world *w, fpvos_men
         r->action = 1;
         snprintf(r->value, sizeof r->value, "%s", w->binding ? "PAIRING" : "OK: BIND");
         if (!w->can_send) { r->disabled = 1; r->action = 0; r->reason = R_NO_TX; }
+        else if (w->bind_armed && !w->binding) { r->disabled = 1; r->action = 0; r->reason = R_ARMED; }
         /* listening only, so also with transmit off; pairing has a channel of its own */
         r = row_new(out, n, "Find Air Unit");
         r->id = FPVOS_SET_SEARCH;
@@ -584,12 +592,6 @@ static void radio_rows(const fpvos_menu *m, const fpvos_menu_world *w, fpvos_men
 static const char *sn_prefix(int prj) {
     static const char *const names[] = { "Avatar_", "AvatarSE_", "AvatarMini_", "L_Sky_", "H_Sky_", "G_Sky_", "H_Sky_", "H_Sky_", "GR_Sky_" };
     return prj == 100 ? "P1_Sky_" : prj >= 0 && prj < COUNT(names) ? names[prj] : "AvatarX_";
-}
-
-static int air_prj(const ar8030_air_report *a) {
-    if (strstr(a->model, "P1 Air")) return 100;
-    if (a->have_prj) return a->prj;
-    return a->board == 472u ? 7 : a->board == 482u ? 4 : 0;
 }
 
 #define CAPS_LINE 28 /* characters of capability names on one row */
@@ -634,7 +636,7 @@ static void info_rows(const fpvos_menu_world *w, fpvos_menu_row *out, int *n) {
     const int ver = w->linked && a->have_version && a->hw;
     char hw[24] = "", sn[32] = "", sw[32] = "";
     if (ver && a->have_rf_hw) snprintf(hw, sizeof hw, "%d.%d-%d.%d", a->hw >> 4, a->hw & 15, a->rf_hw >> 4, a->rf_hw & 15);
-    const int prj = w->linked ? air_prj(a) : 0;
+    const int prj = w->linked ? ar8030_air_prj(a) : 0;
     if (ver && prj > 0 && !(prj == 100 && !a->chipid)) snprintf(sn, sizeof sn, "%s%06X", sn_prefix(prj), (unsigned)(a->chipid & 0xffffffu));
     if (ver) snprintf(sw, sizeof sw, "%u.%u.%u", a->sw[0], a->sw[1], a->sw[2]);
     reading(out, n, "HW Version", hw);

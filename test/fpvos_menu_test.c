@@ -457,7 +457,48 @@ static void test_strategy_row(void) {
     assert(sent == 2);
 }
 
+/* Bind: no pairing window while armed, or armed a moment ago with the link lost */
+static void test_bind_armed(void) {
+    start();
+    w.can_send = 1;
+    assert(!find(FPVOS_TAB_RADIO, "Bind")->disabled);
+    w.bind_armed = 1;
+    assert(find(FPVOS_TAB_RADIO, "Bind")->disabled && !strcmp(find(FPVOS_TAB_RADIO, "Bind")->reason, "Disarm first."));
+    w.binding = 1; /* an open window can still be closed */
+    assert(!find(FPVOS_TAB_RADIO, "Bind")->disabled);
+}
+
+/* each air unit's board, and what it offers for TX Power */
+static void test_air_units(void) {
+    static const struct { const char *info; int prj, top, scale; } units[] = {
+        { "model=Ascent\nboard=482\n", AR8030_PRJ_LITE, 100, 0 },
+        { "model=Ascent\nboard=472\n", AR8030_PRJ_LITE_PLUS, 500, 0 },
+        { "model=Ascent\nboard=4722\n", AR8030_PRJ_NEXUS_X5, 500, 0 },
+        { "model=Ascent\nboard=4861\n", AR8030_PRJ_GT_PRO, 4000, 2 },
+    };
+    static const uint8_t version[20] = { 'K', 'A', 2, AR8030_FEAT_PWR_LEVELS };
+    for (unsigned i = 0; i < sizeof units / sizeof units[0]; i++) {
+        start();
+        message(0x50u, (const uint8_t *)units[i].info, strlen(units[i].info));
+        message(4u, version, sizeof version);
+        assert(ar8030_air_prj(&p.air) == units[i].prj && ar8030_air_scale_db(&p.air) == units[i].scale);
+        static fpvos_menu_choices c;
+        fpvos_menu_list(&m, &w, FPVOS_SET_PWR, &c);
+        int top = 0;
+        for (int k = 0; k < c.n; k++)
+            if (c.value[k] > top) top = c.value[k];
+        assert(top == units[i].top);
+    }
+    /* the GT Pro, the last of them, on AUTO: stock's names for its watts */
+    static fpvos_menu_choices c;
+    p.air.power = 4001;
+    fpvos_menu_list(&m, &w, FPVOS_SET_PWR, &c);
+    assert(c.n > 2 && !strcmp(c.label[c.n - 1], "4W max") && !strcmp(c.label[c.n - 2], "2.5W max"));
+}
+
 int main(void) {
+    test_bind_armed();
+    test_air_units();
     test_strategy_row();
     test_link_rows();
     test_unlinked();

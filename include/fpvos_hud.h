@@ -67,7 +67,8 @@ static inline int fpvos_hud_range(int mcs, int width_mhz, int air_set, int live_
     static const struct { int mcs; float down_db; } rows[] = {
         { -1, -0.9f }, { 0, 2.6f }, { 3, 5.2f }, { 5, 8.3f }, { 6, 11.2f }, { 8, 14.2f }, { 10, 16.1f } };
     static const struct { int set, dbm; } caps[] = { /* the AUTO levels */
-        { 26, 13 }, { 101, 19 }, { 151, 21 }, { 201, 22 }, { 317, 24 }, { 401, 25 }, { 501, 26 } };
+        { 26, 13 }, { 101, 19 }, { 151, 21 }, { 201, 22 }, { 317, 24 }, { 401, 25 }, { 501, 26 },
+        { 1001, 29 }, { 2001, 32 }, { 4001, 35 } };
     float db = -1.0f, power = 0.0f, full = (14.2f - rows[0].down_db) + 9.0f;
     for (unsigned i = 0; i < sizeof rows / sizeof rows[0]; i++)
         if (mcs >= rows[i].mcs) db = rows[i].down_db - rows[0].down_db;
@@ -80,6 +81,17 @@ static inline int fpvos_hud_range(int mcs, int width_mhz, int air_set, int live_
     }
     const float norm = (db + power) / full;
     return (int)((norm > 1.0f ? 1.0f : norm) * 12.0f + 0.5f);
+}
+
+/* The air unit's measured dBm as a whole number for the HUD. It wobbles about the level set (21.1 to 22.0 on a P1 at
+ * 150 mW), so up to 1 dB over that level reads as the level; more than that is shown as it is. `set_mw` 0: not known */
+static inline int fpvos_hud_live_dbm(int set_mw, float dbm) {
+    static const int lv[][2] = { { 25, 13 },  { 100, 19 },  { 150, 21 },  { 200, 22 },  { 316, 24 },
+                                 { 400, 25 }, { 500, 26 }, { 1000, 29 }, { 2000, 32 }, { 4000, 35 } };
+    if (dbm <= 0.0f) return 0;
+    for (unsigned i = 0; i < sizeof lv / sizeof lv[0]; i++)
+        if (lv[i][0] == set_mw && dbm > (float)lv[i][1] && dbm <= (float)lv[i][1] + 1.0f) return lv[i][1];
+    return (int)(dbm + 0.5f);
 }
 
 /* The power the air unit transmits now, mW, as fpvOS shows it (kestrel-gnd system/air/power.hpp): from its radio's
