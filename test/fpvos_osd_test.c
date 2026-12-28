@@ -179,8 +179,8 @@ static void test_info(void) {
 
 /* the flight controller's answers, MSP v1 in one packet of the air unit's MSP stream */
 static void fc_say(ar8030_osd_parser *p, uint8_t func, const uint8_t *d, uint8_t n) {
-    uint8_t m[7 + 6 + 64] = { 0xfe, 0xa5, 0, 0, 0, 0, 2, '$', 'M', '>' };
-    const size_t len = 6u + n;
+    uint8_t m[7 + 6 + 64 + 5] = { 0xfe, 0xa5, 0, 0, 0, 0, 2, '$', 'M', '>' };
+    const size_t len = 7u + n; /* the type byte counts */
     assert(n <= 64);
     m[4] = (uint8_t)(len << 4), m[5] = (uint8_t)(len >> 4);
     m[10] = n, m[11] = func;
@@ -188,7 +188,7 @@ static void fc_say(ar8030_osd_parser *p, uint8_t func, const uint8_t *d, uint8_t
     uint8_t sum = n ^ func;
     for (int i = 0; i < n; i++) sum ^= d[i];
     m[12 + n] = sum;
-    (void)ar8030_osd_push(p, m, 13u + n);
+    (void)ar8030_osd_push(p, m, 18u + n);
 }
 
 static void test_fc(void) {
@@ -215,6 +215,51 @@ static void test_fc(void) {
     assert(p.fc.heard == (AR8030_FC_BATT | AR8030_FC_MODE | AR8030_FC_HOME | AR8030_FC_ALT));
 }
 
+/* As the air unit sends the flight controller's bytes: at most 172 a message, after the type byte, which the length
+ * counts; then a 0 and the checksum. A message of the flight controller's runs on into the next one. */
+static void air_say(ar8030_osd_parser *p, const uint8_t *d, size_t n) {
+    for (size_t at = 0; at < n;) {
+        uint8_t m[7 + 172 + 5] = { 0xfe, 0xa5, 0, 0, 0, 0, 2 };
+        const size_t k = n - at < 172u ? n - at : 172u, len = k + 1u;
+        m[4] = (uint8_t)(len << 4), m[5] = (uint8_t)(len >> 4);
+        memcpy(m + 7, d + at, k);
+        memset(m + 8 + k, 0x5a, 4);
+        (void)ar8030_osd_push(p, m, 11u + len);
+        at += k;
+    }
+}
+
+static uint8_t dvb_s2(const uint8_t *d, size_t n) {
+    uint8_t c = 0;
+    while (n--) {
+        c ^= *d++;
+        for (int b = 0; b < 8; b++) c = (uint8_t)(c & 0x80u ? (c << 1) ^ 0xd5 : c << 1);
+    }
+    return c;
+}
+
+/* a screen longer than one message: eighteen full rows */
+static void test_long_screen(void) {
+    static ar8030_osd_parser p;
+    static uint8_t m[8 + 3 + 18 * 24 + 1];
+    ar8030_osd_init(&p);
+    size_t n = 8u;
+    m[0] = '$', m[1] = 'X', m[2] = '>', m[3] = 0, m[4] = 182, m[5] = 0;
+    m[n++] = 0x35, m[n++] = 1, m[n++] = 0;
+    for (int r = 0; r < 18; r++) {
+        m[n++] = 24, m[n++] = (uint8_t)r, m[n++] = 3, m[n++] = 0;
+        memset(m + n, 'A' + r, 20);
+        n += 20;
+    }
+    m[6] = (uint8_t)(n - 8u), m[7] = (uint8_t)((n - 8u) >> 8);
+    m[n] = dvb_s2(m + 3, n - 3u);
+    n++;
+    for (int i = 0; i < 2; i++) air_say(&p, m, n);
+    assert(p.screen.count == 2 && p.bad_screens == 0 && p.bad_other == 0);
+    assert(p.screen.cell[0][3] == 'A' && p.screen.cell[17][22] == 'R' && !p.screen.cell[17][23]);
+    assert(p.air.serial_bytes == 2u * n);
+}
+
 static void say(ar8030_osd_screen *s, int r, int c, const char *text) {
     for (; *text; text++) s->cell[r][c++] = (uint8_t)*text;
 }
@@ -237,6 +282,7 @@ int main(void) {
     test_figures();
     test_info();
     test_fc();
+    test_long_screen();
     test_feed();
     test_link();
     printf("fpvos_osd_test: ok\n");

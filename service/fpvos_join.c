@@ -36,6 +36,7 @@
 #include "fpvos_sps.h"
 #include "fpvos_stats.h"
 #include "fpvos_menu.h"
+#include "fpvos_motion.h"
 #include "fpvos_region.h"
 #include "fpvos_picture.h"
 #include "fpvos_air.h"
@@ -97,7 +98,8 @@
 #define JOIN_THEN_S         5       /* linked this long after pairing before the air unit is moved */
 #define JOIN_SEARCH_TRIES   4       /* Find Air Unit: about a second on each channel of the list */
 #define JOIN_LEVEL_US       5000000u /* the status is on flash: new signal bars at most this often */
-#define JOIN_HUD_FRAME_US    200000u /* the HUD is drawn at most this often */
+#define JOIN_HUD_FRAME_US    100000u /* the HUD is drawn at most this often */
+#define JOIN_HUD_SLOW_US     200000u /* and, where drawing is slow, no further apart than this to keep to 40% of a core */
 #define JOIN_NO_PICTURE_US  1500000u /* without video for this long the idle screen is back */
 #define JOIN_FADE_US         450000u /* from the idle screen into the first picture */
 #define JOIN_HUD_VALUES_US   250000u /* and its numbers are taken this often */
@@ -298,6 +300,10 @@ typedef struct {
     fpvos_hud       *hud;
     int              hud_done;      /* __atomic */
     int              hud_on;        /* __atomic; our HUD is up: DJI's screen stays hidden */
+    pthread_mutex_t  motion_mu;
+    fpvos_motion_in  motion_in;     /* under motion_mu: what the Dynamic HUD moves by */
+    int              motion_on;     /* __atomic: Dynamic HUD is set */
+    int              motion_cam;    /* __atomic: the air unit has a camera IMU to read; 2: its camera is turned 180 */
     int              level;         /* signal bars in the status, and since when */
     uint64_t         level_us;
 } join_ctx;
@@ -385,7 +391,28 @@ static void join_on_osd(const ar8030_osd_screen *s, void *ctx) {
 
 /* The camera stream recorder keeps the flight controller's messages themselves, its screen among them */
 static void join_on_msp(uint16_t cmd, const uint8_t *payload, size_t len, void *ctx) {
-    fpvos_srec_msp(((join_ctx *)ctx)->srec, cmd, payload, len);
+    join_ctx *c = (join_ctx *)ctx;
+    fpvos_srec_msp(c->srec, cmd, payload, len);
+    if (cmd == 2u || cmd == 102u) { /* MSP_FC_VARIANT, MSP_RAW_IMU */
+        pthread_mutex_lock(&c->motion_mu);
+        if (cmd == 2u) fpvos_motion_variant(&c->motion_in, payload, len);
+        else fpvos_motion_raw_imu(&c->motion_in, payload, len, join_now_us());
+        pthread_mutex_unlock(&c->motion_mu);
+    }
+}
+
+/* The camera IMU's message in a picture, if the air unit sends one and the Dynamic HUD is set */
+static void join_motion_picture(join_ctx *c, const uint8_t *annexb, size_t len, uint64_t now) {
+    const int cam = __atomic_load_n(&c->motion_cam, __ATOMIC_RELAXED);
+    if (!cam || !__atomic_load_n(&c->motion_on, __ATOMIC_RELAXED)) return;
+    fpvos_motion_in got;
+    memset(&got, 0, sizeof got);
+    fpvos_motion_picture(&got, annexb, len, cam == 2, now);
+    if (!got.cam_n) return;
+    pthread_mutex_lock(&c->motion_mu);
+    c->motion_in.cam[0] = got.cam[0], c->motion_in.cam[1] = got.cam[1], c->motion_in.cam_us = now;
+    c->motion_in.cam_n++;
+    pthread_mutex_unlock(&c->motion_mu);
 }
 
 /* The picture to the camera stream recorder, timed by the air unit's clock where it says, and a keyframe asked for
@@ -512,6 +539,7 @@ static void join_on_au(const uint8_t *annexb, size_t len, int is_keyframe, void 
     }
     if (c->srec) join_record(c, annexb, len, is_keyframe, now);
     if (!c->vout) return;
+    join_motion_picture(c, annexb, len, now);
     /* strips are chosen: the whole-picture decoder waits for them (fpvos_strips_gate.h). The camera stream recorder
      * needs whole pictures, so with it there are none. */
     int wanted = c->session && c->strips > 1 && !c->strips_blocked;
@@ -1584,7 +1612,84 @@ static void join_stats(int fps, char *out, size_t cap) {
     if (fps >= 0 && at >= 0 && (size_t)at < cap) snprintf(out + at, cap - (size_t)at, "%d FPS", fps);
 }
 
-/* The HUD and its menu: reads the buttons, and draws the layer over the video when something changed, five times a second
+/*
+ * What is on the screen layer: the panels (which the Dynamic HUD moves) under everything else (fpvos_layers.h).
+ * The HUD thread draws into the buffers that are not shown and then swaps; the mover only puts the shown ones
+ * together again, at other offsets, FPVOS_MOTION_STEP_US apart, so that the panels move smoothly however long a
+ * drawing takes.
+ */
+typedef struct {
+    pthread_mutex_t mu; /* guards all but the back buffers, and the calls to the screen layer */
+    join_ctx *c;
+    uint32_t *out;                /* as handed to the screen layer */
+    uint32_t *fixed[2], *pan[2];  /* [front] is shown */
+    fpvos_ink ink[2];             /* of fixed[] */
+    fpvos_panels panels[2];
+    int front;
+    fpvos_composed composed;
+    fpvos_motion motion;
+    float scale;  /* the Dynamic HUD's, 0: the panels stay */
+    int live;     /* out is the panels and fixed alone: they may be moved */
+    int ox, oy;
+    int done;     /* __atomic */
+    unsigned moves;
+    uint64_t move_us; /* spent moving, since last logged */
+} join_screen;
+
+static void *join_screen_mover(void *ctx) {
+    join_screen *s = (join_screen *)ctx;
+    join_ctx *c = s->c;
+    uint64_t next = join_now_us();
+    while (!__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) {
+        /* even steps, whatever the last one took */
+        next += FPVOS_MOTION_STEP_US;
+        const uint64_t at = join_now_us();
+        if (next <= at) next = at + FPVOS_MOTION_STEP_US;
+        usleep((useconds_t)(next - at));
+        if (!__atomic_load_n(&c->motion_on, __ATOMIC_RELAXED)) continue;
+        pthread_mutex_lock(&c->motion_mu);
+        fpvos_motion_in in = c->motion_in;
+        pthread_mutex_unlock(&c->motion_mu);
+        pthread_mutex_lock(&s->mu);
+        if (s->live && s->scale > 0.0f) {
+            const uint64_t now = join_now_us(), last = __atomic_load_n(&c->last_video_us, __ATOMIC_RELAXED);
+            if (!last || (now > last && now - last > 400000u)) in.cam_us = in.fc_us = 0u; /* no link: back to the middle */
+            int ox, oy;
+            fpvos_motion_step(&s->motion, &in, s->scale, now, &ox, &oy);
+            if (ox != s->ox || oy != s->oy) {
+                fpvos_ink dirty;
+                s->ox = ox, s->oy = oy;
+                fpvos_compose(&s->composed, s->out, &s->panels[s->front], s->fixed[s->front], &s->ink[s->front], ox, oy, 0, &dirty);
+                (void)fpvos_video_overlay_show_dirty(c->vout, s->out, &dirty);
+                s->moves++, s->move_us += join_now_us() - now;
+            }
+        }
+        pthread_mutex_unlock(&s->mu);
+    }
+    return NULL;
+}
+
+static join_screen *join_screen_new(join_ctx *c) {
+    const size_t bytes = (size_t)FPVOS_HUD_W * FPVOS_HUD_H * 4u;
+    join_screen *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->c = c;
+    s->out = calloc(1, bytes);
+    for (int i = 0; i < 2; i++) s->fixed[i] = calloc(1, bytes), s->pan[i] = calloc(1, (size_t)FPVOS_PAN_STRIDE * FPVOS_HUD_H * 4u);
+    if (!s->out || !s->fixed[0] || !s->fixed[1] || !s->pan[0] || !s->pan[1]) return NULL; /* goes with the process */
+    pthread_mutex_init(&s->mu, NULL);
+    return s;
+}
+
+static void join_screen_free(join_screen *s) {
+    if (!s) return;
+    pthread_mutex_destroy(&s->mu);
+    free(s->out);
+    for (int i = 0; i < 2; i++) free(s->fixed[i]), free(s->pan[i]);
+    free(s);
+}
+
+/* The HUD and its menu: reads the buttons, and draws the layer over the video when something changed, ten times a second
  * at most. DJI's UI is invisible but for while it is in use: its quick bar (down: record, defog, brightness), menu or a
  * popup. Then the HUD makes way for it, the OSD stays, and the buttons are DJI's. */
 static void *join_hud_worker(void *ctx) {
@@ -1598,15 +1703,21 @@ static void *join_hud_worker(void *ctx) {
     char busy[320];
     snprintf(busy, sizeof busy, "%s/%s", fpvos_run_root(), TG_FILE_UI_BUSY);
     const size_t bytes = (size_t)FPVOS_HUD_W * FPVOS_HUD_H * 4u;
-    uint32_t *px = malloc(bytes);
     uint32_t *small = c->picture && c->picture < 100 ? malloc(bytes) : NULL; /* Picture Size: the HUD shrinks with the video */
-    /* all but the menu, as last drawn: a key press only draws the menu over it, without waiting for the HUD */
-    uint32_t *base = malloc(bytes);
+    /* what is shown, and all but the menu as last drawn: a key press only draws the menu over that, without waiting
+     * for the HUD */
+    join_screen *sc = join_screen_new(c);
+    pthread_t mover;
+    const int moving_thr = sc && pthread_create(&mover, NULL, join_screen_mover, sc) == 0;
+    uint32_t *const px = sc ? sc->out : NULL;
+    int shown_small = 0; /* the screen layer was last given another picture than px */
+    unsigned draws = 0u, shows = 0u;
+    uint64_t draw_us = 0u, draw_max = 0u, show_us = 0u, said_at = 0u;
+    uint64_t frame_us = JOIN_HUD_FRAME_US; /* between drawings for changed figures: by how long the last one took */
     /* what the last picture was drawn from; compared as bytes */
     static struct { fpvos_menu menu; fpvos_hud_data data; ar8030_air_report air; int linked, can_send, binding, armed, channel, dji, searching; unsigned veil; uint32_t osd_seq; char clock[12], stats[80]; int bound; uint32_t peer; } was, is, hud_is;
     memset(&was, 0, sizeof was);
     static fpvos_menu was_menu; /* as last shown */
-    uint64_t cost_at = 0u;
     int stats_up = 0;
     int drawn = 0, bar_busy = 0, move_us = 0; /* move_us: the HUD wants drawing again this soon, changed or not */
     uint64_t drawn_at = 0u, linked_at = 0u, temp_at = 0u, bar_until = 0u;
@@ -1625,7 +1736,7 @@ static void *join_hud_worker(void *ctx) {
     uint64_t lock_us = 0u, locked_us = 0u; /* the pairing figure's clocks */
     uint64_t stats_at = 0u;
     uint64_t picture_at = 0u; /* when the picture now showing began; 0: none is */
-    while (px && base && !__atomic_load_n(&c->hud_done, __ATOMIC_ACQUIRE)) {
+    while (sc && !__atomic_load_n(&c->hud_done, __ATOMIC_ACQUIRE)) {
         int wait_ms = 100;
         if (move_us && move_us < 100000) { /* from the last drawing, so its own time is not waited twice */
             const int64_t left = (int64_t)(drawn_at + (uint64_t)move_us) - (int64_t)join_now_us();
@@ -1768,10 +1879,18 @@ static void *join_hud_worker(void *ctx) {
             const int boxed = fpvos_video_slot(c->vout, 1, 1310, 28);
             if (!fresh && theme == drawn_theme && boxed == drawn_boxed) continue;
             drawn_boxed = boxed;
+            pthread_mutex_lock(&sc->mu);
+            sc->live = 0; /* from here the mover keeps off px */
+            fpvos_ink_full(&sc->composed.ink);
+            fpvos_ink_full(&sc->composed.panels);
+            pthread_mutex_unlock(&sc->mu);
             fpvos_stats_page(c->hud, px, theme, &view, &figures, fpvos_stats_window_s(w_i));
             if (!boxed) /* no engine: a dark box, not a corner of the picture */
                 fpvos_hud_box(px, 1310, 28, 1310 + FPVOS_SLOT_W, 28 + FPVOS_SLOT_H, 0x0f111au, 1.0f);
+            pthread_mutex_lock(&sc->mu);
             (void)fpvos_video_overlay_show(c->vout, px); /* the whole panel at any Picture Size, as the box's place */
+            pthread_mutex_unlock(&sc->mu);
+            shown_small = 0;
             drawn_theme = theme, drawn_at = now, stats_up = 1;
             continue;
         }
@@ -1783,12 +1902,12 @@ static void *join_hud_worker(void *ctx) {
         memcpy(hud_is.menu.want, is.menu.want, sizeof hud_is.menu.want);
         const int urgent = !drawn || is.dji != was.dji || is.data.menu != was.data.menu || is.data.menu_side != was.data.menu_side ||
                            memcmp(hud_is.menu.want, was.menu.want, sizeof was.menu.want);
-        const int redraw = urgent || moving || (now - drawn_at >= JOIN_HUD_FRAME_US && memcmp(&hud_is, &was, sizeof was));
+        const int redraw = urgent || moving || (now - drawn_at >= frame_us && memcmp(&hud_is, &was, sizeof was));
         if (!redraw && !memcmp(&is.menu, &was_menu, sizeof was_menu)) continue;
         memcpy(&was_menu, &is.menu, sizeof was_menu);
         const uint64_t began = join_now_us();
-        fpvos_menu_world shows = w; /* with our copy of the report, not the one the control thread writes */
-        shows.air = &is.air;
+        fpvos_menu_world world = w; /* with our copy of the report, not the one the control thread writes */
+        world.air = &is.air;
         const int theme = (int)is.menu.want[FPVOS_SET_THEME];
         if (redraw) {
         memcpy(&was, &hud_is, sizeof was);
@@ -1797,9 +1916,14 @@ static void *join_hud_worker(void *ctx) {
     is.data.style = is.menu.want[FPVOS_SET_HUD] >= 2 ? (uint8_t)(is.menu.want[FPVOS_SET_HUD] - 1) : 0;
         fpvos_hud_place(c->hud, (int)is.menu.want[FPVOS_SET_HUD_UP], (int)is.menu.want[FPVOS_SET_HUD_INSET], (int)is.menu.want[FPVOS_SET_HUD_SCALE]);
         is.data.menu_only = !hud;
-        if (!dji) move_us = fpvos_hud_draw(c->hud, px, &is.data, theme, now); /* HUD off: the menu's side names */
-        else memset(px, 0, bytes);
-        if (is.menu.want[FPVOS_SET_OSD] && w.linked) fpvos_hud_osd(hud ? c->hud : NULL, c->hud, is.menu.want[FPVOS_SET_OSD], px, &osd);
+        /* the panels kept apart, except where something goes behind them or the picture is shrunk */
+        const int layered = !dji && !small && !is.veil;
+        const int back = sc->front ^ 1;
+        uint32_t *const draw = sc->fixed[back];
+        fpvos_ink_clear(draw, &sc->ink[back]);
+        fpvos_hud_layered(c->hud, layered && is.menu.want[FPVOS_SET_DYNAMIC] ? 2 : layered);
+        if (!dji) move_us = fpvos_hud_draw(c->hud, draw, &is.data, theme, now); /* HUD off: the menu's side names */
+        if (is.menu.want[FPVOS_SET_OSD] && w.linked) fpvos_hud_osd(hud ? c->hud : NULL, c->hud, is.menu.want[FPVOS_SET_OSD], draw, &osd);
         if (is.veil && !dji) {
             char number[16] = "";
             if (is.searching) snprintf(number, sizeof number, "CH %d", is.searching);
@@ -1807,7 +1931,7 @@ static void *join_hud_worker(void *ctx) {
             const int ready = !is.binding && !is.searching && !is.linked; /* as fpvOS: "HD Ready" waits for the link */
             const char *head = is.searching ? "Searching " : ready ? "HD " : "", *tail = is.searching ? number : ready ? "Ready" : "";
             if (is.binding || is.bound) head = "", tail = ""; /* the pairing figure says it */
-            fpvos_hud_backdrop(c->hud, px, theme, is.veil, side, head, tail);
+            fpvos_hud_backdrop(c->hud, draw, theme, is.veil, side, head, tail);
         }
         if (is.veil && is.veil < 255u && (!move_us || move_us > 33000)) move_us = 33000; /* the fade */
         /* pairing, and its result: fpvOS's figure, over the idle screen or the picture */
@@ -1821,29 +1945,81 @@ static void *join_hud_worker(void *ctx) {
                                       (unsigned)(is.peer >> 16 & 255u), (unsigned)(is.peer >> 8 & 255u), (unsigned)(is.peer & 255u));
                 else snprintf(sub, sizeof sub, "saved");
             }
-            fpvos_hud_lock(c->hud, px, theme, (float)(now - lock_us) / 1e6f, locked_us ? (float)(now - locked_us) / 1e6f : -1.0f,
+            fpvos_hud_lock(c->hud, draw, theme, (float)(now - lock_us) / 1e6f, locked_us ? (float)(now - locked_us) / 1e6f : -1.0f,
                            is.bound ? "BOUND" : "BINDING", sub);
             if (!move_us || move_us > 33000) move_us = 33000;
         } else lock_us = locked_us = 0u;
-        if (is.menu.want[FPVOS_SET_CROSSHAIR] == 1 && !dji && !is.veil) fpvos_hud_crosshair(px);
-        if (!dji) fpvos_hud_corner(c->hud, px, theme, is.clock, is.stats);
-        memcpy(base, px, bytes);
+        if (is.menu.want[FPVOS_SET_CROSSHAIR] == 1 && !dji && !is.veil) fpvos_hud_crosshair(draw);
+        if (!dji) fpvos_hud_corner(c->hud, draw, theme, is.clock, is.stats);
+        fpvos_ink_scan(&sc->ink[back], draw);
+        if (layered) fpvos_hud_panels(c->hud, sc->pan[back], &sc->panels[back]);
+        else memset(&sc->panels[back], 0, sizeof sc->panels[back]);
         drawn_at = now;
-        } else memcpy(px, base, bytes);
-        const uint64_t composed = join_now_us();
-        if (!dji) fpvos_hud_menu(c->hud, px, &is.menu, &shows, theme);
-        if (small) fpvos_picture_shrink(small, px, FPVOS_HUD_W, FPVOS_HUD_H, c->picture);
-        if (fpvos_video_overlay_show(c->vout, small ? small : px) != 0 && !drawn) {
+        const uint64_t took = join_now_us() - began;
+        draws++, draw_us += took;
+        if (took > draw_max) draw_max = took;
+        frame_us = took * 5u / 2u;
+        if (frame_us < JOIN_HUD_FRAME_US) frame_us = JOIN_HUD_FRAME_US;
+        if (frame_us > JOIN_HUD_SLOW_US) frame_us = JOIN_HUD_SLOW_US;
+        }
+        const uint64_t composing = join_now_us();
+        const float scale = 0.5f * (float)(is.menu.want[FPVOS_SET_DYNAMIC] == 3 ? 6 : is.menu.want[FPVOS_SET_DYNAMIC]);
+        __atomic_store_n(&c->motion_on, scale > 0.0f, __ATOMIC_RELAXED);
+        __atomic_store_n(&c->motion_cam, is.air.features & AR8030_FEAT_CAM_IMU ? (is.air.angle ? 2 : 1) : 0, __ATOMIC_RELAXED);
+        pthread_mutex_lock(&sc->mu);
+        if (redraw) sc->front ^= 1;
+        /* the panels stay in the middle under a menu, and in a shrunk picture: the mover does not shrink */
+        const int still = is.menu.stage != FPVOS_MENU_CLOSED || dji || scale <= 0.0f || small ||
+                          !(sc->panels[sc->front].on[0] || sc->panels[sc->front].on[1]);
+        sc->scale = scale;
+        if (still) sc->ox = sc->oy = 0, memset(&sc->motion, 0, sizeof sc->motion);
+        fpvos_ink dirty;
+        fpvos_compose(&sc->composed, px, &sc->panels[sc->front], sc->fixed[sc->front], &sc->ink[sc->front], sc->ox, sc->oy, 1, &dirty);
+        sc->live = !still;
+        if (!dji && is.menu.stage != FPVOS_MENU_CLOSED) {
+            fpvos_hud_menu(c->hud, px, &is.menu, &world, theme);
+            fpvos_ink_scan(&sc->composed.ink, px);
+            fpvos_ink_or(&dirty, &sc->composed.ink);
+        }
+        int gave;
+        if (small) {
+            fpvos_picture_shrink(small, px, FPVOS_HUD_W, FPVOS_HUD_H, c->picture);
+            gave = fpvos_video_overlay_show(c->vout, small);
+            shown_small = 1;
+        } else {
+            gave = shown_small ? fpvos_video_overlay_show(c->vout, px) : fpvos_video_overlay_show_dirty(c->vout, px, &dirty);
+            shown_small = 0;
+        }
+        const unsigned moves = sc->moves;
+        const uint64_t moved_us = sc->move_us;
+        const int say = !said_at || now - said_at >= 10000000u;
+        if (say) sc->moves = 0u, sc->move_us = 0u;
+        pthread_mutex_unlock(&sc->mu);
+        shows++, show_us += join_now_us() - composing;
+        if (gave != 0 && !drawn) {
             printf("join: hud: the screen layer takes no picture\n");
             __atomic_store_n(&c->hud_on, 0, __ATOMIC_RELEASE);
             fpvos_video_show_ui(c->vout, FPVOS_UI_SHOWN);
             break;
         }
         drawn = 1;
-        if (is.menu.stage != FPVOS_MENU_CLOSED && (!cost_at || now - cost_at >= 10000000u)) {
-            printf("join: hud: menu shown in %u ms (%s %u ms)\n", (unsigned)((join_now_us() - began) / 1000u),
-                   redraw ? "HUD drawn in" : "HUD copied in", (unsigned)((composed - began) / 1000u));
-            cost_at = now;
+        if (say) {
+            pthread_mutex_lock(&c->motion_mu);
+            const unsigned cam_n = c->motion_in.cam_n, fc_n = c->motion_in.fc_n;
+            pthread_mutex_unlock(&c->motion_mu);
+            printf("join: hud: drawn %u times, %u ms each (%u at most); shown %u times, %u ms each", draws,
+                   (unsigned)(draws ? draw_us / draws / 1000u : 0u), (unsigned)(draw_max / 1000u), shows,
+                   (unsigned)(shows ? show_us / shows / 1000u : 0u));
+            if (scale > 0.0f)
+                printf("; panels moved %u times, %u ms each; IMU messages: camera %u, flight controller %u", moves,
+                       (unsigned)(moves ? moved_us / moves / 1000u : 0u), cam_n, fc_n);
+            if (c->rx) {
+                const ar8030_osd_parser *o = fpvos_rx_osd(c->rx);
+                printf("; OSD screens %u, damaged %u, other damaged messages %u", (unsigned)o->screen.count, (unsigned)o->bad_screens,
+                       (unsigned)o->bad_other);
+            }
+            printf("\n");
+            draws = shows = 0u, draw_us = draw_max = show_us = 0u, said_at = now;
         }
     }
     pthread_mutex_lock(&c->menu_mu);
@@ -1851,8 +2027,11 @@ static void *join_hud_worker(void *ctx) {
     pthread_mutex_unlock(&c->menu_mu);
     if (failed) fpvos_osd_link_beep(&c->osd, FPVOS_TONE_FAIL);
     fpvos_video_claim_keys(c->vout, FPVOS_KEYS_NONE);
-    free(px);
-    free(base);
+    if (moving_thr) {
+        __atomic_store_n(&sc->done, 1, __ATOMIC_RELEASE);
+        pthread_join(mover, NULL);
+    }
+    join_screen_free(sc);
     free(small);
     for (int i = 0; i < 2; i++)
         if (fd[i].fd >= 0) close(fd[i].fd);
@@ -3339,6 +3518,7 @@ int cmd_join(int argc, char **argv) {
     pthread_cond_init(&c->q_cv, NULL);
     pthread_mutex_init(&c->s_mu, NULL);
     pthread_mutex_init(&c->menu_mu, NULL);
+    pthread_mutex_init(&c->motion_mu, NULL);
     pthread_mutex_init(&c->a_mu, NULL);
     pthread_mutex_init(&c->au_mu, NULL);
     char rec_request[320];
@@ -3778,6 +3958,7 @@ int cmd_join(int argc, char **argv) {
     pthread_cond_destroy(&c->q_cv);
     pthread_mutex_destroy(&c->s_mu);
     pthread_mutex_destroy(&c->menu_mu);
+    pthread_mutex_destroy(&c->motion_mu);
     pthread_mutex_destroy(&c->a_mu);
     if (c->session) rc = c->end;
     free(c);

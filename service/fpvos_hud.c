@@ -58,7 +58,10 @@ typedef struct {
 } anim_t;
 
 #define MAP_Y0  (FPVOS_HUD_H / 6) /* as high as the panels can be moved and scaled */
-#define MAP_N   (FPVOS_HUD_W * (FPVOS_HUD_H - MAP_Y0))
+#define MAP_W   FPVOS_PAN_STRIDE /* wider and taller than the screen (fpvos_layers.h): column MX is its column 0 */
+#define MAP_MX  FPVOS_PAN_MX
+#define MAP_H   FPVOS_PAN_ROWS(MAP_Y0)
+#define MAP_N   (MAP_W * MAP_H)
 #define MAP_OUT 0xffffffffu
 
 struct fpvos_hud {
@@ -70,15 +73,20 @@ struct fpvos_hud {
     anim_t anim;
     fpvos_layout layout;
     int dy[2]; /* each panel's lift or sink now, pixels */
+    int layered, live[2]; /* the panels are kept apart from px; live: the last drawing made that side's */
     int arena; /* the map is for ARENA: no slant */
     float ux, uy, ex, by; /* the flat panel in fpvOS's world units */
     float up, inset, scale; /* fpvos_hud_place() */
     uint32_t *map; /* per screen pixel of the lower half: where in the flat panel, 1/16 pixel, x low and y high */
     uint32_t wing[WING_W * WING_H];
+    /* each panel's ground as drawn last, and what it was drawn from: most of a panel's cost, and it seldom changes */
+    uint32_t ground[2][WING_W * WING_H];
+    float ground_of[2][6];
+    int ground_made[2];
     /* each panel as last projected, kept while its flat picture stays the same: the projection is the costly part */
     uint32_t drawn[2][WING_W * WING_H], shown[MAP_N];
     uint8_t have[2];
-    struct { int16_t from, to; } span[2][FPVOS_HUD_H - MAP_Y0]; /* the columns of a row the panel reaches */
+    struct { int16_t from, to; } span[2][MAP_H]; /* the screen's columns of a row the panel reaches */
 };
 
 typedef struct { const char *name; uint32_t text, data, accent, ground, quiet, warn, crit; } theme_t;
@@ -538,8 +546,8 @@ static void make_map(fpvos_hud *h) {
     const float UX = fw * 2 / 1200 / mag, U = fh * 2 / 620 / mag, BY = (-fh + 0.02f) / mag;
     const float py = BY + (620 - 12 - 502) * U;
     h->ux = UX, h->uy = U, h->ex = ex, h->by = BY;
-    for (int Y = MAP_Y0; Y < FPVOS_HUD_H; Y++)
-        for (int X = 0; X < FPVOS_HUD_W; X++) {
+    for (int Y = MAP_Y0; Y < MAP_Y0 + MAP_H; Y++)
+        for (int X = -MAP_MX; X < FPVOS_HUD_W + MAP_MX; X++) {
             const int right = X >= FPVOS_HUD_W / 2;
             const float yaw_sin = right ? -st : st, angle = h->arena ? 0.0f : right ? -0.05934f : 0.05934f;
             const float px = right ? ex - 56 * UX : -ex + 56 * UX, ca = cosf(angle), sa = sinf(angle);
@@ -555,17 +563,42 @@ static void make_map(fpvos_hud *h) {
             const float mx = px + (sx - px) * ca + (sy - py) * sa;
             const float my = py - (sx - px) * sa + (sy - py) * ca;
             const float x = right ? (ex - mx) / UX : (mx + ex) / UX, y = 620 - 12 - (my - BY) / U;
-            const float ox = fx_of(right, x) - 0.5f, oy = fy_of(y) - 0.5f;
+            float ox = fx_of(right, x) - 0.5f;
+            const float oy = fy_of(y) - 0.5f;
+            /* past the flat panel's outer end its ground and lines go on as they end, unless it is set in from the edge */
+            if (h->inset == 0) {
+                if (!right && ox < 0) ox = 0;
+                else if (right && ox > WING_W - 1.0625f) ox = WING_W - 1.0625f; /* mirrored: its outer end is last */
+            }
             const int in = ox >= 0 && oy >= 0 && ox < WING_W - 1 && oy < WING_H - 1;
-            map[(Y - MAP_Y0) * FPVOS_HUD_W + X] = in ? (uint32_t)(ox * 16) | (uint32_t)(oy * 16) << 16 : MAP_OUT;
+            map[(Y - MAP_Y0) * MAP_W + MAP_MX + X] = in ? (uint32_t)(ox * 16) | (uint32_t)(oy * 16) << 16 : MAP_OUT;
         }
     for (int right = 0; right < 2; right++)
-        for (int Y = 0; Y < FPVOS_HUD_H - MAP_Y0; Y++) {
-            int from = right ? FPVOS_HUD_W / 2 : 0, to = from + FPVOS_HUD_W / 2;
-            while (from < to && map[Y * FPVOS_HUD_W + from] == MAP_OUT) from++;
-            while (to > from && map[Y * FPVOS_HUD_W + to - 1] == MAP_OUT) to--;
+        for (int Y = 0; Y < MAP_H; Y++) {
+            const uint32_t *row = map + Y * MAP_W + MAP_MX;
+            int from = right ? FPVOS_HUD_W / 2 : -MAP_MX, to = right ? FPVOS_HUD_W + MAP_MX : FPVOS_HUD_W / 2;
+            while (from < to && row[from] == MAP_OUT) from++;
+            while (to > from && row[to - 1] == MAP_OUT) to--;
             h->span[right][Y].from = (int16_t)from, h->span[right][Y].to = (int16_t)to;
         }
+}
+
+void fpvos_hud_layered(fpvos_hud *h, int on) {
+    if ((on == 2) != (h->layered == 2)) h->have[0] = h->have[1] = 0; /* the margins are wanted, or no longer */
+    h->layered = on;
+}
+
+void fpvos_hud_panels(const fpvos_hud *h, uint32_t *to, fpvos_panels *out) {
+    memset(out, 0, sizeof *out);
+    out->px = to, out->y0 = MAP_Y0, out->mx = MAP_MX, out->rows = MAP_H;
+    for (int side = 0; side < 2; side++) {
+        out->on[side] = h->live[side], out->dy[side] = h->dy[side];
+        for (int r = 0; h->live[side] && r < MAP_H; r++) {
+            const int from = h->span[side][r].from, n = h->span[side][r].to - from;
+            out->from[side][r] = (int16_t)from, out->to[side][r] = h->span[side][r].to;
+            if (n > 0) memcpy(to + r * MAP_W + MAP_MX + from, h->shown + r * MAP_W + MAP_MX + from, (size_t)n * 4u);
+        }
+    }
 }
 
 void fpvos_hud_place(fpvos_hud *h, int up, int inset, int scale) {
@@ -596,16 +629,37 @@ void fpvos_hud_corner(fpvos_hud *h, uint32_t *px, int theme, const char *clock, 
     if (stats[0]) text(s, &h->font[F_SMALL], 28, 44, stats, t->text);
 }
 
+/* h->wing as the panel's ground on a clear panel: the canopy's blade, or ARENA's grid (`arena`) */
+static void arena_ground(surf_t s, const fpvos_hud *h, int right, uint32_t ground);
+static void wing_ground(fpvos_hud *h, int right, uint32_t rgb, float k, int arena) {
+    const float of[6] = { (float)rgb, arena ? -1.0f - h->inset : k, arena ? h->ex : 0.0f, arena ? h->ux : 0.0f,
+                          arena ? h->by : 0.0f, arena ? h->uy : 0.0f };
+    if (!h->ground_made[right] || memcmp(h->ground_of[right], of, sizeof of)) {
+        const surf_t s = { h->ground[right], WING_W, WING_H };
+        memset(h->ground[right], 0, sizeof h->ground[right]);
+        if (arena) arena_ground(s, h, right, rgb);
+        else wedge(s, right, rgb, k);
+        memcpy(h->ground_of[right], of, sizeof of);
+        h->ground_made[right] = 1;
+    }
+    memcpy(h->wing, h->ground[right], sizeof h->wing);
+}
+
 /* the flat panel in h->wing, sampled premultiplied, onto its half of the lower screen */
 static void project_wing(fpvos_hud *h, uint32_t *screen, int right) {
     const uint32_t *wing = h->wing;
     if (!h->have[right] || memcmp(h->drawn[right], wing, sizeof h->wing)) {
         memcpy(h->drawn[right], wing, sizeof h->wing);
         h->have[right] = 1;
-        for (int Y = 0; Y < FPVOS_HUD_H - MAP_Y0; Y++)
-            for (int X = h->span[right][Y].from; X < h->span[right][Y].to; X++) {
-                uint32_t *d = &h->shown[Y * FPVOS_HUD_W + X];
-                const uint32_t m = h->map[Y * FPVOS_HUD_W + X];
+        for (int Y = 0; Y < MAP_H; Y++)
+        {
+            /* past the screen's edges only when the panels may be moved: it is near half as much again to draw */
+            int X = h->span[right][Y].from, end = h->span[right][Y].to;
+            if (h->layered != 2 && X < 0) X = 0;
+            if (h->layered != 2 && end > FPVOS_HUD_W) end = FPVOS_HUD_W;
+            for (; X < end; X++) {
+                uint32_t *d = &h->shown[Y * MAP_W + MAP_MX + X];
+                const uint32_t m = h->map[Y * MAP_W + MAP_MX + X];
                 *d = 0;
                 if (m == MAP_OUT) continue;
                 const unsigned ix = (m & 0xffff) >> 4, iy = m >> 20, dx = m & 15, dy = m >> 16 & 15;
@@ -631,13 +685,17 @@ static void project_wing(fpvos_hud *h, uint32_t *screen, int right) {
                 *d = ((r * 256 + half) / a) << 16 | ((g * 256 + half) / a) << 8 | (b * 256 + half) / a |
                      ((a + 128) >> 8) << 24;
             }
+        }
     }
+    h->live[right] = 1;
+    if (h->layered) return;
     /* the screen is clear here and the two panels do not overlap */
     for (int Y = 0; Y < FPVOS_HUD_H - MAP_Y0; Y++) {
-        const int from = h->span[right][Y].from, to = h->span[right][Y].to;
+        const int from = h->span[right][Y].from > 0 ? h->span[right][Y].from : 0;
+        const int to = h->span[right][Y].to < FPVOS_HUD_W ? h->span[right][Y].to : FPVOS_HUD_W;
         const int at = Y + MAP_Y0 + h->dy[right];
         if (to > from && at >= 0 && at < FPVOS_HUD_H)
-            memcpy(screen + at * FPVOS_HUD_W + from, h->shown + Y * FPVOS_HUD_W + from, (size_t)(to - from) * 4);
+            memcpy(screen + at * FPVOS_HUD_W + from, h->shown + Y * MAP_W + MAP_MX + from, (size_t)(to - from) * 4);
     }
 }
 
@@ -698,7 +756,7 @@ static int under_panel(const fpvos_hud *h, int x, int y, int w, int height) {
             const int from = x > h->span[side][r].from ? x : h->span[side][r].from;
             const int to = x + w < h->span[side][r].to ? x + w : h->span[side][r].to;
             for (int X = from; X < to; X++)
-                if (h->shown[r * FPVOS_HUD_W + X] >> 24 > 16) return 1; /* (the ground's faint tips are free) */
+                if (h->shown[r * MAP_W + MAP_MX + X] >> 24 > 16) return 1; /* (the ground's faint tips are free) */
         }
     return 0;
 }
@@ -1201,7 +1259,10 @@ static void arena_ground(surf_t s, const fpvos_hud *h, int right, uint32_t groun
         for (int i = 0; i < s.w; i++) {
             const float dx = right ? WING_X1 - ((float)i + 0.5f) / KX : WING_X0 + ((float)i + 0.5f) / KX;
             const float wx = right ? h->ex - dx * h->ux : dx * h->ux - h->ex;
-            const float in = arena_cover(wx, pw, from, sw), rx = clamp01((wx - from) / sw);
+            /* unless it is set in from the edge, the ground goes on past its outer side, for when the panel is moved in */
+            const int past = h->inset == 0 && (right ? wx > from + sw / 2 : wx < from + sw / 2);
+            const float in = past ? 1.0f : arena_cover(wx, pw, from, sw);
+            const float rx = past && (right ? wx > from + sw : wx < from) ? (right ? 1.0f : 0.0f) : clamp01((wx - from) / sw);
             if (in <= 0) continue;
             const float fade_x = right ? rx : 1.0f - rx, fade_top = 1.0f - ry;
             pixel(s, i, j, ground, (unsigned)(255.0f * 0.95f * fminf(1.0f, 1.25f * fade_x * fade_top) * in + 0.5f));
@@ -1270,7 +1331,8 @@ int fpvos_hud_draw(fpvos_hud *h, uint32_t *px, const fpvos_hud_data *now_d, int 
     const surf_t wing = { h->wing, WING_W, WING_H };
     anim_t *a = &h->anim;
     int next = 0;
-    memset(px, 0, sizeof *px * FPVOS_HUD_W * FPVOS_HUD_H);
+    if (!h->layered) memset(px, 0, sizeof *px * FPVOS_HUD_W * FPVOS_HUD_H);
+    h->live[0] = h->live[1] = 0;
 
     /* whether an aircraft is there, held through 1.5 s of silence; its last readings stay while it is not */
     if (now_d->link_pct >= 0) {
@@ -1325,8 +1387,7 @@ int fpvos_hud_draw(fpvos_hud *h, uint32_t *px, const fpvos_hud_data *now_d, int 
         fpvos_arena_panel panel;
         arena_input(&in, &d, t, a->present);
         for (int i = 0; i < 2; i++) {
-            memset(h->wing, 0, sizeof h->wing);
-            arena_ground(wing, h, i, t->ground);
+            wing_ground(h, i, t->ground, 0.0f, 1);
             (i ? fpvos_arena_right : fpvos_arena_left)(&in, &panel);
             arena_draw(wing, h, i, &panel);
             pick_names(h, wing, t, &d, i);
@@ -1396,8 +1457,7 @@ int fpvos_hud_draw(fpvos_hud *h, uint32_t *px, const fpvos_hud_data *now_d, int 
     const font_t *fs = &h->font[F_STATE], *frow = &h->font[F_ROW];
 
     /* ---- the left panel: the aircraft and these goggles ---- */
-    memset(h->wing, 0, sizeof h->wing);
-    wedge(wing, 0, t->ground, f_shade * idle_dim);
+    wing_ground(h, 0, t->ground, f_shade * idle_dim, 0);
 
     const float state_x = spot_figures(wing, h, &v, &d, 0);
 
@@ -1431,6 +1491,8 @@ int fpvos_hud_draw(fpvos_hud *h, uint32_t *px, const fpvos_hud_data *now_d, int 
     if (tag && bar) lx += bar_w + 24.0f;
 
     const char *old = a->tag_old[0] && !warning && wipe < 1 ? a->tag_old : NULL;
+    /* the word ends where the flat panel does: with REC and the Debug mark before it, DISARMED would be cut */
+    if (tag && bar) lx = fminf(lx, fmaxf(bar_w + 14.0f, WING_X1 - 4.0f - (float)advance(fs, tag) / KX));
     float new_from = 0, new_to = 1, old_from = 1, old_to = 1, new_w = 0, old_w = 0;
     float gap[2][2];
     int gaps = 0;
@@ -1501,8 +1563,7 @@ int fpvos_hud_draw(fpvos_hud *h, uint32_t *px, const fpvos_hud_data *now_d, int 
     project_wing(h, px, 0);
 
     /* ---- the right panel: the links ---- */
-    memset(h->wing, 0, sizeof h->wing);
-    wedge(wing, 1, t->ground, f_shade * idle_dim);
+    wing_ground(h, 1, t->ground, f_shade * idle_dim, 0);
 
     const float disarmed_end = EDGE + 46.0f + (float)advance(fs, "DISARMED") / KX;
     if (d.low_power != a->standby_prev) a->standby_prev = d.low_power, a->standby_change = a->ever ? now : 0;

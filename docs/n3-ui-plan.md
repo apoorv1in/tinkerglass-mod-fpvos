@@ -28,9 +28,27 @@ Each panel is drawn flat in a 1200x620 design grid and then projected:
 
 The menus that unfold are flat, as in fpvOS: a third of the width, from 6 % down.
 
-Left out: fpvOS's "Dynamic HUD", which tilts the panels with the air unit's
-motion sensor. We do not receive that data, and it would need a redraw on every
-frame.
+**Dynamic HUD** (HUD tab, OFF by default; SMALL, MEDIUM, EXTREME): the side panels move with the aircraft, at most
+25, 49 or 147 pixels, on a spring. Not tried on the goggles yet.
+
+The motion is ported from kestrel-gnd (`include/fpvos_motion.h`): the panels lag behind the aircraft's pitch and yaw and
+spring back, level. The rates come from the air unit's camera IMU where it has one (air feature 0x04), else from the
+flight controller's gyro (`MSP_RAW_IMU`), which needs a flight controller wired to the air unit. With neither, the
+panels stay where they are. The camera's tilt on the airframe is not known and taken as 0.
+
+### How the screen layer is drawn
+
+The panels are a layer under everything else (`include/fpvos_layers.h`). A
+change of the figures draws both layers again, at most ten times a second and,
+where drawing is slow, no more than 40 % of a core allows (never less often
+than five times a second). Moving the panels only puts the drawn layers
+together again, up to 60 times a second, on its own thread. Only the spans of
+the screen that changed are cleared and copied. The panels' grounds, most of a redraw, are kept until their
+colour or place changes. The log line
+`join: hud: drawn ...` gives the counts and times every 10 s.
+
+Behind the idle screen, DJI's UI and a Picture Size under 100 % the layer is
+drawn in one and the panels stay still, as under an open menu.
 
 ### What the panels show
 

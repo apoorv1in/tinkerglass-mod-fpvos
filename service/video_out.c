@@ -186,6 +186,7 @@ struct fpvos_video_out {
     void *over[N_OVER_BUFS], *over_va[N_OVER_BUFS];
     int8_t over_plane;  /* -1: no layer */
     int over_next;
+    fpvos_ink over_stale[N_OVER_BUFS]; /* where each buffer differs from the picture given last */
     void *disp_dev, *disp, *ion, *vdec;
     int8_t plane;
     int w, h, stride;
@@ -450,6 +451,7 @@ int fpvos_video_overlay_open(fpvos_video_out *v) {
         U32(f, FRM_VALID_A) = size;
         U32(f, FRM_PLANES) = 1u;
         v->over[i] = f;
+        fpvos_ink_full(&v->over_stale[i]);
     }
     v->over_plane = plane;
     return 0;
@@ -458,14 +460,26 @@ fail: /* what was allocated goes with the process */
     return -1;
 }
 
-int fpvos_video_overlay_show(fpvos_video_out *v, const uint32_t *argb) {
+static int overlay_push(fpvos_video_out *v, const uint32_t *argb, const fpvos_ink *dirty) {
+    _Static_assert(PANEL_W == FPVOS_INK_W && PANEL_H == FPVOS_INK_H, "fpvos_layers.h is for another screen");
     if (!v || v->over_plane < 0) return -1;
-    /* in turn: at a few pictures a second the one before last is long off the panel */
+    /* in turn: at a few pictures a second, or 30 of the panels moving, the one before last is long off the panel */
     const int i = v->over_next;
     v->over_next = (i + 1) % N_OVER_BUFS;
-    memcpy(v->over_va[i], argb, (size_t)PANEL_W * PANEL_H * 4);
+    for (int k = 0; k < N_OVER_BUFS; k++) {
+        if (dirty) fpvos_ink_or(&v->over_stale[k], dirty);
+        else fpvos_ink_full(&v->over_stale[k]);
+    }
+    fpvos_ink_copy(v->over_va[i], argb, &v->over_stale[i]);
+    fpvos_ink_reset(&v->over_stale[i]);
     if (H.mem_sync && H.mem_sync(PTR(v->over[i], FRM_MEM), 1) != 0) return -1;
     return H.push_frame(v->disp, v->over_plane, v->over[i]) == 0 ? 0 : -1;
+}
+
+int fpvos_video_overlay_show(fpvos_video_out *v, const uint32_t *argb) { return overlay_push(v, argb, NULL); }
+
+int fpvos_video_overlay_show_dirty(fpvos_video_out *v, const uint32_t *argb, const fpvos_ink *dirty) {
+    return overlay_push(v, argb, dirty);
 }
 
 static void gui_hide_end(int fd) {

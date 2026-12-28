@@ -70,6 +70,7 @@ extern "C" {
 #define AR8030_AIR_ANTIFLICKER 0x40u
 
 /* Feature bits of its version message */
+#define AR8030_FEAT_CAM_IMU    0x04u /* the camera's IMU samples come with the pictures */
 #define AR8030_FEAT_864P120    0x40u
 #define AR8030_FEAT_PWR_LEVELS 0x80u
 
@@ -173,6 +174,7 @@ typedef struct {
     /* every MSP message with a right checksum, as it came; NULL: nobody wants them. Set after ar8030_osd_init(). */
     ar8030_msp_cb     on_msp;
     void             *msp_ctx;
+    uint32_t          bad_screens, bad_other; /* MSP messages with a wrong checksum: the OSD's (182), the others */
 } ar8030_osd_parser;
 
 /* The figures the flight controller has on its OSD, by the Betaflight symbol next to each: what the HUD shows of them

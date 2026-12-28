@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #include "ar8030_osd.h"
+#include "fpvos_layers.h"
 #include "fpvos_menu.h"
 
 #define FPVOS_HUD_W      1920
@@ -211,6 +212,12 @@ void        fpvos_hud_layout(fpvos_hud *h, const char *text);
  * only goes forward). Returns in how many microseconds it wants drawing again with the same values, because something
  * moves or blinks; 0: only when a value changes. */
 int         fpvos_hud_draw(fpvos_hud *h, uint32_t *px, const fpvos_hud_data *d, int theme, uint64_t now_us);
+/* 1: fpvos_hud_draw() leaves the side panels out of px and does not clear it (the caller has): they are taken with
+ * fpvos_hud_panels() and put under px by fpvos_compose(), where they can be moved without drawing them again.
+ * 2: the same, and the panels are also drawn past the screen's edges, so that moving them in from one opens no gap. */
+void        fpvos_hud_layered(fpvos_hud *h, int on);
+/* Copies the panels of the last drawing into `to` (FPVOS_PAN_STRIDE wide, FPVOS_HUD_H rows), and says where they are. */
+void        fpvos_hud_panels(const fpvos_hud *h, uint32_t *to, fpvos_panels *out);
 /* Where the panels sit: `up` and `inset` in percent of the screen (the panels never go lower than at 0), `scale` their
  * size in tenths. Cheap while unchanged; a change works the projection out anew. */
 void        fpvos_hud_place(fpvos_hud *h, int up, int inset, int scale);
