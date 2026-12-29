@@ -572,18 +572,20 @@ static void video_rows(const fpvos_menu *m, const fpvos_menu_world *w, fpvos_men
 static void radio_rows(const fpvos_menu *m, const fpvos_menu_world *w, fpvos_menu_row *out, int *n) {
     const ar8030_air_report *a = w->air;
     const char *power = !w->linked ? R_NO_LINK : a->power && a->have_info ? NULL : R_NO_REPORT;
+    /* Bind stays in sight while linked, greyed, saying how to get at it */
+    fpvos_menu_row *r = row_new(out, n, "Bind");
+    r->id = FPVOS_SET_BIND;
+    r->action = 1;
+    snprintf(r->value, sizeof r->value, "%s", w->binding ? "OK: CANCEL" : "OK: BIND");
+    static char left[48];
+    snprintf(left, sizeof left, "Binding: %d seconds remaining.", w->bind_s);
+    if (w->binding) r->reason = left;
+    else if (w->bind_state == FPVOS_BIND_FAILED) r->reason = "No air unit found. Press OK to retry.";
+    else if (w->bind_state == FPVOS_BIND_OK) r->reason = "Binding succeeded.";
+    if (!w->can_send) { r->disabled = 1; r->action = 0; r->reason = R_NO_TX; }
+    else if (w->linked) { r->disabled = 1; r->action = 0; if (!r->reason) r->reason = "Shut down the air unit first."; }
+    else if (w->bind_armed && !w->binding) { r->disabled = 1; r->action = 0; r->reason = R_ARMED; }
     if (!w->linked) {
-        fpvos_menu_row *r = row_new(out, n, "Bind");
-        r->id = FPVOS_SET_BIND;
-        r->action = 1;
-        snprintf(r->value, sizeof r->value, "%s", w->binding ? "OK: CANCEL" : "OK: BIND");
-        static char left[48];
-        snprintf(left, sizeof left, "Binding: %d seconds remaining.", w->bind_s);
-        if (w->binding) r->reason = left;
-        else if (w->bind_state == FPVOS_BIND_FAILED) r->reason = "No air unit found. Press OK to retry.";
-        else if (w->bind_state == FPVOS_BIND_OK) r->reason = "Binding succeeded.";
-        if (!w->can_send) { r->disabled = 1; r->action = 0; r->reason = R_NO_TX; }
-        else if (w->bind_armed && !w->binding) { r->disabled = 1; r->action = 0; r->reason = R_ARMED; }
         /* listening only, so also with transmit off; pairing has a channel of its own */
         r = row_new(out, n, "Find Air Unit");
         r->id = FPVOS_SET_SEARCH;

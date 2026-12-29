@@ -69,7 +69,7 @@ decoder cannot be closed within a process.
   "Channel Mode" start only the link anew (`join_relink`, `fpvos_join.c`): DJI's radio and ours are loaded again as at a
   start, or only the channel is changed if nothing was sent yet. Screen, decoders, HUD, menu and recorder stay up. If the radio
   does not come up the program ends and the supervisor starts it again. Another resolution, Strips, Picture Size or a DVR
-  source that changes the strips restarts only the video (see "Video Decoder"). **Bind** in the HUD's menu (RADIO, with no air unit linked) opens a window of 120 s (`fpvos_bind.h`), as
+  source that changes the strips restarts only the video (see "Video Decoder"). **Bind** in the HUD's menu (RADIO; greyed while an air unit is linked) opens a window of 120 s (`fpvos_bind.h`), as
   kestrel-gnd does: it counts down, a second press closes it, and the result shows for 6 s. If nothing is found the goggles
   go back to their channel and air unit.
 - **Screen.** DJI's UI stays, without what it shows of an O4 link, and the goggles stay awake (`stock_osd.c`). All

@@ -113,6 +113,9 @@ static void test_unlinked(void) {
     w.can_send = 0;
     assert(find(FPVOS_TAB_RADIO, "Bind")->disabled);
     assert(find(FPVOS_TAB_RADIO, "Find Air Unit")->action); /* it only listens */
+    w.can_send = 1, w.linked = 1; /* linked: Bind is there, greyed, and says why */
+    const fpvos_menu_row *r = find(FPVOS_TAB_RADIO, "Bind");
+    assert(r->disabled && !r->action && !strcmp(r->reason, "Shut down the air unit first."));
 }
 
 static void test_rows(void) {
