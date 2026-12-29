@@ -45,6 +45,9 @@ foreach ($s in @(@('small', 30), @('mid', 44), @('label', 12), @('note', 17), @(
     $bw.Write([Text.Encoding]::ASCII.GetBytes('TGF1'))
     $bw.Write([uint16]$px); $bw.Write([uint16]$lineH); $bw.Write([uint16]$ascent); $bw.Write([uint16]$chars.Count); $bw.Write([uint32]0)
     $bw.Write($table.ToArray()); $bw.Write($data.ToArray())
-    [IO.File]::WriteAllBytes((Join-Path (Resolve-Path $out_dir).Path "hud_$name.tgf"), $out.ToArray())
-    "hud_$name.tgf $($out.Length) bytes"
+    # stored compressed: the HUD reads it through zlib
+    $file = Join-Path (Resolve-Path $out_dir).Path "hud_$name.tgf"
+    $gz = [IO.Compression.GZipStream]::new([IO.File]::Create($file), [IO.Compression.CompressionLevel]::SmallestSize)
+    $gz.Write($out.ToArray(), 0, [int]$out.Length); $gz.Dispose()
+    "hud_$name.tgf $($out.Length) bytes, $((Get-Item $file).Length) stored"
 }

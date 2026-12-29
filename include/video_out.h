@@ -67,6 +67,13 @@ int fpvos_video_strips_failed(fpvos_video_out *v);
 /* Pictures put together from strips so far */
 uint32_t fpvos_video_strips_joined(const fpvos_video_out *v);
 
+/* Another stream: the decoder's program ends and a new one starts. The last picture stays on the panel until the new stream has
+ * one. Waits a little; no submit may run meanwhile. The number of strips is to be set again. -1: the video cannot go on in this
+ * program. The arguments as for fpvos_video_open. */
+int fpvos_video_again(fpvos_video_out *v, int codec, int width, int height);
+/* It ended by itself: fpvos_video_again */
+int fpvos_video_decoder_gone(const fpvos_video_out *v);
+
 /* Release GUI lease, display plane, and decoder resources. */
 void fpvos_video_close(fpvos_video_out *v);
 

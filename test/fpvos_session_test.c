@@ -56,7 +56,7 @@ static void policy(void) {
         assert(fpvos_session_again(&p, FPVOS_END_PAIRING, 9000));
         assert(fpvos_session_again(&p, FPVOS_END_SETTING, 9000));
         assert(fpvos_session_again(&p, FPVOS_END_NO_MODE, 9000));
-        assert(fpvos_session_again(&p, FPVOS_END_MOVED, 9000));
+        assert(fpvos_session_again(&p, FPVOS_END_SETTING, 9000));
     }
     for (int i = 1; i < FPVOS_SESSION_FAILS; i++) assert(fpvos_session_again(&p, i & 1 ? FPVOS_END_RADIO : -SIGSEGV, 5000));
     assert(!fpvos_session_again(&p, FPVOS_END_STREAM, 5000));

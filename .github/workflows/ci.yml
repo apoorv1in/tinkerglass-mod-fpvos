@@ -42,6 +42,14 @@ jobs:
             service/fpvos_reply.c service/ar8030_ldpc.c service/ar8030_osd.c service/open8030_mac.c \
             service/open8030_dev.c service/ar8030_tx.c service/ar8030_dsp_rx.c test/fpvos_reply_test.c -lm -o /tmp/fpvos_reply_test
           /tmp/fpvos_reply_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude \
+            service/fpvos_reply.c service/ar8030_ldpc.c service/ar8030_osd.c service/open8030_mac.c \
+            service/open8030_dev.c service/ar8030_tx.c service/ar8030_dsp_rx.c test/fpvos_air_pwr_test.c -lm -o /tmp/fpvos_air_pwr_test
+          /tmp/fpvos_air_pwr_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude \
+            service/fpvos_reply.c service/ar8030_ldpc.c service/ar8030_osd.c service/open8030_mac.c \
+            service/open8030_dev.c service/ar8030_tx.c service/ar8030_dsp_rx.c test/fpvos_air_test.c -lm -o /tmp/fpvos_air_test
+          /tmp/fpvos_air_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen \
             service/ar8030_dsp_rx.c service/s2_loader.c service/ar8030_tx.c service/fpvos_rx.c \
             service/ar8030_ldpc.c service/ar8030_stream.c service/ar8030_osd.c \
@@ -77,6 +85,10 @@ jobs:
           /tmp/fpvos_enlarge_test
           cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude test/fpvos_panel_test.c -lm -o /tmp/fpvos_panel_test
           /tmp/fpvos_panel_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen test/fpvos_channels_test.c -o /tmp/fpvos_channels_test
+          /tmp/fpvos_channels_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen service/open8030_mac.c test/fpvos_hop_test.c -lm -o /tmp/fpvos_hop_test
+          /tmp/fpvos_hop_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_width_test.c -o /tmp/fpvos_width_test
           /tmp/fpvos_width_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_sps_test.c -o /tmp/fpvos_sps_test
@@ -85,6 +97,10 @@ jobs:
           /tmp/fpvos_rec_arm_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_beep_test.c -o /tmp/fpvos_beep_test
           /tmp/fpvos_beep_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_bind_test.c -o /tmp/fpvos_bind_test
+          /tmp/fpvos_bind_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_apply_test.c -o /tmp/fpvos_apply_test
+          /tmp/fpvos_apply_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_arena_test.c -o /tmp/fpvos_arena_test
           /tmp/fpvos_arena_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude service/fpvos_region.c service/fpvos_region_data.c test/fpvos_region_test.c -o /tmp/fpvos_region_test
@@ -141,7 +157,7 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_motion_test.c -lm -o /tmp/fpvos_motion_test
           /tmp/fpvos_motion_test
           cc -std=c11 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -D_GNU_SOURCE -Iinclude -Igen \
-            service/fpvos_hud.c service/fpvos_menu.c service/ar8030_osd.c service/fpvos_region.c service/fpvos_region_data.c test/fpvos_layers_test.c -lm -o /tmp/fpvos_layers_test
+            service/fpvos_hud.c service/fpvos_menu.c service/ar8030_osd.c service/fpvos_region.c service/fpvos_region_data.c test/fpvos_layers_test.c -lm -lz -o /tmp/fpvos_layers_test
           /tmp/fpvos_layers_test
   # one zip for each goggles model in mod.json (zv902, zv300). All three pins are the head of tinkerglass pull request
   # 285, which was closed unmerged; move them to a commit on tinkerglass main that reads contract.json's per-model values.

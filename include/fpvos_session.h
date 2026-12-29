@@ -35,8 +35,6 @@ enum {
     FPVOS_END_SCREEN,       /* no picture possible, so nothing to transmit for */
     FPVOS_END_SETTING,      /* a setting has changed that it cannot change to */
     FPVOS_END_NO_MODE,      /* the air unit does not have the resolution asked for */
-    FPVOS_END_MOVED,        /* the air unit was told to move to another channel */
-    FPVOS_END_BIND,         /* Bind in the HUD's menu: start again, pairing or no longer */
     FPVOS_END_DECODER       /* the video decoder did not start: counts as a failure */
 };
 
@@ -56,8 +54,6 @@ static inline int fpvos_session_again(fpvos_session_policy *p, int code, int64_t
     case FPVOS_END_LOST:
     case FPVOS_END_SETTING:
     case FPVOS_END_NO_MODE:
-    case FPVOS_END_MOVED:
-    case FPVOS_END_BIND:
         p->fails = 0;   /* the radio works */
         return 1;
     default:

@@ -425,7 +425,7 @@ static void tx_poll_oneshot(volatile struct fpvos_l1c_mbox *mb)
 }
 
 /* Autonomous one-reply-per-TDD-cycle scheduler (struct fpvos_sched @ 0x733f8500). */
-static void tx_poll_sched(volatile struct fpvos_l1c_mbox *mb)
+static void tx_poll_sched(volatile struct fpvos_l1c_mbox *mb, volatile struct fpvos_l1c_hop *hop)
 {
     struct fpvos_sched *sc = (struct fpvos_sched *)(uintptr_t)FPVOS_SCHED_BASE;
     struct l1c_rfc_cmd_shm *cmd = (struct l1c_rfc_cmd_shm *)(uintptr_t)L1C_RFC_CMD_ADDR;
@@ -456,6 +456,16 @@ static void tx_poll_sched(volatile struct fpvos_l1c_mbox *mb)
     if (rem >= (FPVOS_SCHED_WRAP / 2u) || rem > TX_PRE_LEAD_MAX) {
         sc->next_tx   = tx;
         sc->next_frac = frac;
+        return;
+    }
+
+    /* The radio is to be on another channel before this one would be out: none this time */
+    if (hop->seq != hop->done && fpvos_l1c_hop_cuts(hop->at, tx, sc->burst_ticks)) {
+        hop->skipped++;
+        fpvos_sched_advance(&tx, &frac, sc->period_q8);
+        sc->next_tx   = tx;
+        sc->next_frac = frac;
+        cm7_dsb();
         return;
     }
 

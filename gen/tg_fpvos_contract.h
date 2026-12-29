@@ -28,6 +28,7 @@
 #define TG_FPVOS_WIDTH_KEY "max_bandwidth"
 #define TG_FPVOS_WIDTH_DEFAULT_MHZ 20
 #define TG_FPVOS_AIR_POWER_KEY "air_power"
+#define TG_FPVOS_AIR_POWER_DEFAULT 201
 #define TG_FPVOS_LOW_POWER_KEY "low_power"
 #define TG_FPVOS_VIDEO_KEY "video_mode"
 #define TG_FPVOS_MOVE_FILE "move"
@@ -38,7 +39,7 @@
 #define TG_FPVOS_OPEN_OFDM_LOCK "open_ofdm/view.lock"
 #define TG_FPVOS_RAVEN_LOCK "twotoz_analog/view.lock"
 #define TG_FPVOS_RAVEN_STANDALONE_LOCK "/data/raven/run/session.lock"
-#define TG_FPVOS_LOG_MAX_BYTES 1048576
+#define TG_FPVOS_LOG_MAX_BYTES 4194304
 #define TG_FPVOS_OPEN8030_MAC_MAGIC 88
 #define TG_FPVOS_OPEN8030_CMD_MAGIC 74
 #define TG_FPVOS_OPEN8030_CHANNEL_COUNT 42

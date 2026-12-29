@@ -27,6 +27,7 @@
   "capabilities": [
     "restarts the goggles' O4 radio with an fpvOS/Open8030 program in its RAM while a session runs, and with DJI's firmware afterwards, also after a crash",
     "on the Goggles 3, transmits on 5.8 GHz while a session runs: the replies the air unit needs to send its video; transmit is off on the Goggles N3",
+    "moves a linked air unit to the channel that is chosen, or has it change channels by itself (AUTO, AUTO HOP)",
     "does not start while an O4 aircraft is armed, or while Analog or OpenOFDM has the radio",
     "adds an FPVOS row to the stock Select Aircraft menu; choosing another aircraft there ends the session",
     "records what the goggles show with their own recorder during a session, by the Record button",
@@ -111,6 +112,7 @@
           "service/fpvos_rx.c",
           "service/s2_loader.c",
           "service/video_out.c",
+          "service/video_dec.c",
           "service/fpvos_enlarge.c",
           "service/panel_out.c",
           "service/fpvos_reply.c",
@@ -131,7 +133,8 @@
         ],
         "libs": [
           "dl",
-          "m"
+          "m",
+          ":libz.a"
         ]
       }
     },
@@ -173,10 +176,10 @@
     "air_power": {
       "type": "enum",
       "label": "Air unit power",
-      "default": "Keep",
-      "options": ["Keep", "25 mW", "100 mW", "200 mW"],
+      "default": "Up to 200 mW",
+      "options": ["25 mW", "Up to 100 mW", "Up to 200 mW", "Up to 500 mW"],
       "live": true,
-      "help": "The power the air unit sends its video with. Keep leaves it as it is. The air unit remembers it, and stays below it where its hardware or its heat ask for that."
+      "help": "The most the air unit may send its video with. While the signal is strong it uses less, which gives a cleaner picture, and all of it as soon as that is needed. The air unit remembers this, and stays below it where its hardware or its heat ask for that. Mind what is allowed where you fly: 25 mW is a fixed level."
     },
     "low_power": {
       "type": "enum",

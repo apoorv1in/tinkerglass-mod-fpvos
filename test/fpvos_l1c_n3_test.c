@@ -107,6 +107,7 @@ static uint32_t *mock32(uint32_t addr)
 #undef rxdfe_measure_dc
 #ifdef N3_TX_LIVE
 #include "../dsp/m7/l1c/txdfe.c"
+static volatile struct fpvos_l1c_hop g_no_hop; /* no change of channel is ordered */
 #endif
 
 static void rxdfe_set_dcoc_bypass(int b) { (void)b; }
@@ -613,7 +614,7 @@ static void test_n3_watchdog(void)
         for (uint32_t ms = 0u; ms < FPVOS_SCHED_HB_MAX; ms++) tx_on_1khz_tick(mb);
         CHECK(sc->enable == FPVOS_SCHED_MAGIC && sc->wd_trips == 0u);
         if (at) {
-            tx_poll_sched(mb);
+            tx_poll_sched(mb, &g_no_hop);
             CHECK(sc->fires == 1u && g_tx_active == 1u && *slot(DAC_REG) == 1u && *slot(MDM_SEQ0_CTRL + 0x10u) == 1u);
             CHECK(sc->slot[0].state == FPVOS_SLOT_PLAYING);
         }
@@ -633,7 +634,7 @@ static void test_n3_watchdog(void)
             TIMER(PLAY_AT + ms * FPVOS_SCHED_TICKS_SF);
             tx_on_1khz_tick(mb);
             tx_poll_completion(mb);
-            tx_poll_sched(mb);
+            tx_poll_sched(mb, &g_no_hop);
         }
         CHECK(sc->fires == fires && !g_tx_active && *slot(DAC_REG) == 0u && *slot(BANK1_REG) == rx);
         CHECK(sc->wd_trips == 1u && sc->enable == 0u);
@@ -650,7 +651,7 @@ static void test_n3_watchdog(void)
                 sc->heartbeat++;
                 tx_on_1khz_tick(mb);
             }
-            tx_poll_sched(mb);
+            tx_poll_sched(mb, &g_no_hop);
             CHECK(sc->fires == fires + n && g_tx_active == n && *slot(DAC_REG) == n);
             if (!n) tx_on_1khz_tick(mb);
             CHECK(sc->enable == (n ? FPVOS_SCHED_MAGIC : 0u));

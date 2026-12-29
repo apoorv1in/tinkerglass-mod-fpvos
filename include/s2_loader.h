@@ -102,7 +102,9 @@ int s2_bridge_tx_stage(const void *iq_ci16, size_t n_samples, int timeout_ms);
 #define S2_STREAM_F_RING     0x100u      /* take the samples from the radio's IQ dump ring (6 ms), not the L1C's copy; it never pauses */
 #define S2_STREAM_F_BOTH     0x1000u     /* with RING and DDC, once our DSP image runs: antennas 0 and 1 combined (16-bit);
                                           * the antenna is then the one for samples as they are */
+#define S2_STREAM_F_HOPS     0x4000u     /* go with the air unit to another channel, and look for a lost one on the others (fpvos_hop.h) */
 #define S2_STREAM_F_QUAD     0x2000u     /* with RING and DDC, once our DSP image runs: all 4 antennas combined (native 4x8-bit) */
+#define S2_STREAM_F_HOP_SEARCH 0x8000u   /* with HOPS: an air unit lost on a link is looked for on the other channels */
 #define S2_FIQ_SLOT_BYTES    65536u      /* 64 B hdr + 61,440 B IQ + pad + seq_tail @ 0xfffc */
 #define S2_FIQ_PAYLOAD_BYTES 61440u      /* 15,360 complex int16 = 1.000 ms @ 15.36 MS/s */
 #define S2_FIQ_BINS_BYTES    22528u      /* payload of a slot with symbols our DSP image has transformed: up to 11 x 512 bins */
@@ -199,12 +201,12 @@ int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
 #define S2_FIQ_RXGAIN2_OFF   61616u /* 2 words, antennas 2 and 3 (same format as S2_FIQ_RXGAIN_OFF) */
 #define S2_FIQ_COMB2_OFF     61624u /* 1 word: how much of ant 2 and (<<16) of ant 3 was in the last burst's sum; 2^15 = 1 */
 #define S2_FIQ_COMB_EXCL_OFF 61628u /* 1 word: 4-bit clipping-excluded antenna mask */
-#define S2_FIQ_DXPROF_OFF    61568u /* 8 AP duplex profiling words: the last two are idle ms and frames */
-#define S2_FIQ_RATE_OFF      61568u /* 1 word, the first of them: FPVOS_RATE_REPORT */
-#define S2_FIQ_WIDTH_OFF     61572u /* 1 word, the second: FPVOS_WIDTH_REPORT */
-#define S2_FIQ_KEYS_OFF      61576u /* 1 word, the third: FPVOS_KEYS_REPORT */
+#define S2_FIQ_RATE_OFF      61568u /* 1 word: FPVOS_RATE_REPORT */
+#define S2_FIQ_WIDTH_OFF     61572u /* 1 word: FPVOS_WIDTH_REPORT */
+#define S2_FIQ_KEYS_OFF      61576u /* 1 word: FPVOS_KEYS_REPORT */
 #define S2_FIQ_HURT_OFF      61588u /* 1 word, bench (FPVOS_RXGAIN_HURT0): first halves made unreadable and how many of their packets came again, second
                                      * halves and theirs, 8 bits each; the next word: blocks it took them, summed, 16 bits each */
+#define S2_FIQ_PWR_OFF       61596u /* 1 word: FPVOS_PWR_REPORT */
 #define S2_FIQ_CORRECT_OFF   61580u /* 2 words: a wide link's correction jobs so far: their time in ticks of 122.88 MHz; their passes (20 bits) and how many (12) */
 #define S2_DUPLEX_MAX_FRAMES 65535u
 #define S2_DUPLEX_CONTINUOUS 0xffffffffu /* unlimited continuous duplex streaming (standalone DWC3 AP) */

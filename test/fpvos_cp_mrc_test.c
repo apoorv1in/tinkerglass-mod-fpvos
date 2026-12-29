@@ -32,6 +32,69 @@ static double urand(void) {
 }
 static double nrand(void) { return sqrt(-2.0 * log(1.0 - urand())) * cos(2.0 * PI_D * urand()); }
 
+/* Is a hop still read from the few tones that the header core hands over for it? The burst's header symbol 1 is made to say so first. */
+static int g_hops;
+static void hop_comes_through(struct fpvos_cp_mrc_state *cp, fpvos_cp_ci16 y[3][4][AR8030_BURST_TONES], const uint32_t *lead, const fpvos_comb_cov *quiet,
+                              uint32_t ants, uint32_t clip, int irc, uint32_t rates) {
+    static fpvos_cp_ci16 h[3][4][AR8030_BURST_TONES], w[4][AR8030_BURST_TONES], said[3][AR8030_BURST_TONES];
+    static int16_t power[AR8030_BURST_TONES];
+    const uint32_t mhz = 5u * cp->m;
+    const uint16_t (*at)[4] = fpvos_hop_places(mhz);
+    const fpvos_cp_ci16 *yp[3][4];
+    fpvos_cp_ci16 *wp[4], *sp[3] = { said[0], said[1], said[2] };
+    struct fpvos_cp_header_out out;
+    uint8_t m[7] = { 0u, 4u | 9u << 4, 3u << 1, 0x70u, 24u, 0u, 5u };
+    m[0] = fpvos_hop_check(m);
+    memcpy(h, y, sizeof h);
+    for (int a = 0; a < 4; a++) wp[a] = w[a];
+    for (int s = 0; s < 3; s++) for (int a = 0; a < 4; a++) yp[s][a] = h[s][a];
+    memset(said, 0, sizeof said);
+    fpvos_cp_mrc_header_ex(cp, yp, lead, quiet, ants, clip, irc, 0u, rates, FPVOS_CP_SAID_HOP, wp, power, sp, &out);
+    uint32_t bursts = 0u;
+    CHECK(fpvos_hop_read(mhz, (const uint32_t *)(const void *)said[1], &bursts) <= 0); /* (these headers are random: one in 16 names the command) */
+    /* What each tone says now, the antennas combined by hand, turned over where the hop has it the other way */
+    for (uint32_t b = 0u; b < FPVOS_HOP_BITS; b++) for (uint32_t c = 0u; c < FPVOS_HOP_COPIES; c++) {
+        const uint32_t i = at[b][c] & 0x7fffu;
+        int32_t sum = 0;
+        for (uint32_t a = 0u; a < ants; a++) sum += fpvos_cp_mulc16(fpvos_cp_mulc16(h[1][a][i], *(const fpvos_cp_ci16 *)(const void *)&lead[1]), w[a][i]).i;
+        const int is = (sum < 0) ^ (at[b][c] >> 15 & 1);
+        if (is != (m[b >> 3] >> (b & 7u) & 1)) for (uint32_t a = 0u; a < ants; a++) h[1][a][i].i = (int16_t)-h[1][a][i].i, h[1][a][i].q = (int16_t)-h[1][a][i].q;
+    }
+    memset(said, 0, sizeof said);
+    fpvos_cp_mrc_header_ex(cp, yp, lead, quiet, ants, clip, irc, 0u, rates, FPVOS_CP_SAID_HOP, wp, power, sp, &out);
+    CHECK(fpvos_hop_read(mhz, (const uint32_t *)(const void *)said[1], &bursts) == 5770 && bursts == 9u);
+    if (ants == 4u) { /* the command alone first, and the rest after the header: the same */
+        static fpvos_cp_ci16 all[AR8030_BURST_TONES];
+        const fpvos_cp_ci16 *const wc[4] = { w[0], w[1], w[2], w[3] };
+        memcpy(all, said[1], sizeof all);
+        memset(said, 0, sizeof said);
+        fpvos_cp_mrc_header_ex(cp, yp, lead, quiet, ants, clip, irc, 0u, rates, FPVOS_CP_SAID_HOP | FPVOS_CP_SAID_HOP_LATER, wp, power, sp, &out);
+        CHECK(fpvos_hop_command(mhz, (const uint32_t *)(const void *)said[1]) == FPVOS_HOP_COMMAND);
+        CHECK(memcmp(all, said[1], sizeof all) != 0);
+        fpvos_cp_said_hop(cp->m, yp[1], wc, lead[1], (uint32_t *)(void *)said[1], 0u, FPVOS_HOP_BITS);
+        CHECK(memcmp(all, said[1], sizeof all) == 0);
+    }
+    g_hops++;
+}
+
+/* The hint for symbol 0's signs is wrong: with four antennas they are found all the same, in the one estimate that there is time for */
+static int g_hints;
+static void hint_does_not_matter(struct fpvos_cp_mrc_state *cp, const fpvos_cp_ci16 *const yp[3][4], const uint32_t *lead, const fpvos_comb_cov *quiet,
+                                 uint32_t clip, uint32_t rates) {
+    static fpvos_cp_ci16 w[4][AR8030_BURST_TONES];
+    static int16_t power[AR8030_BURST_TONES];
+    fpvos_cp_ci16 *wp[4] = { w[0], w[1], w[2], w[3] };
+    struct fpvos_cp_header_out out[2];
+    for (uint32_t h = 0u; h < 2u; h++) {
+        cp->sure = 0u;
+        fpvos_cp_mrc_header(cp, yp, lead, quiet, 4u, clip, 1, h, rates, wp, power, NULL, &out[h]);
+        CHECK(FPVOS_SYM0_SURE(out[h].along, out[h].all));
+    }
+    CHECK(out[0].signs == out[1].signs && out[0].rate == out[1].rate);
+    CHECK(abs(out[0].along - out[1].along) <= out[0].along / 100 && abs(out[0].all - out[1].all) <= out[0].all / 100);
+    g_hints++;
+}
+
 /* Verify fpvos_cp_mrc_init_tables matches ar8030_burst_tables_make bit-for-bit (m=2 & m=4). */
 static void test_tables_match(void) {
     static ar8030_burst_tables bt;
@@ -204,6 +267,8 @@ static int decode_burst_per_tone(const ar8030_burst_tables *bt,
     for (int s = 0; s < 3; s++) for (int a = 0; a < 4; a++) yh_ptr[s][a] = y_head[s][a];
     for (int a = 0; a < 4; a++) w_ptr[a] = w_buf[a];
 
+    hop_comes_through(&cp, y_head, &turns[FPVOS_BURST_LEAD], quiet, ants, clip_mask, irc_en, bt->rates);
+    if (irc_en && follow_en && ants == 4u) hint_does_not_matter(&cp, yh_ptr, &turns[FPVOS_BURST_LEAD], quiet, clip_mask, bt->rates);
     struct fpvos_cp_header_out hout;
     fpvos_cp_mrc_header(&cp, yh_ptr, &turns[FPVOS_BURST_LEAD], quiet, ants, clip_mask, irc_en,
                         0u, bt->rates, w_ptr, st.power, NULL, &hout);
@@ -437,6 +502,8 @@ int main(void) {
     test_tables_match();
     test_precision_matrix();
     test_end_to_end_multipath_and_irc();
+    printf("cp_mrc_test: %d hops read, %d headers with either hint\n", g_hops, g_hints);
+    CHECK(g_hints > 0);
     if (g_fail) {
         fprintf(stderr, "fpvos_cp_mrc_test: %d failure(s)\n", g_fail);
         return 1;

@@ -33,6 +33,7 @@
 
 #include "fpvos_burst.h"
 #include "fpvos_combine.h"
+#include "fpvos_hop.h"
 
 #define FPVOS_CP_MRC_MAGIC        0x4d435046u /* 'FPCM' */
 #define FPVOS_CP_MRC_VERSION      1u
@@ -55,12 +56,15 @@
 #define FPVOS_CP_F_NEED_HALF      (1u << 18) /* populate said[1] half-symbol check tones (first burst after width switch) */
 #define FPVOS_CP_F_NEED_SAYS      (1u << 19) /* populate said[1] width-change says tones (width switch pending) */
 #define FPVOS_CP_F_SKIP_SWAY      (1u << 20) /* skip said[0..2] 96-tone sway bins (sway disabled) */
+#define FPVOS_CP_F_HOP_LATER      (1u << 21) /* of a hop's message only the command, the rest once the header is acknowledged: `said_seq` */
 
 /* Bitmask of optional `said_out` tone sets computed by fpvos_cp_mrc_header_ex(). */
 #define FPVOS_CP_SAID_SWAY        (1u << 0)
 #define FPVOS_CP_SAID_HALF        (1u << 1)
 #define FPVOS_CP_SAID_SAYS        (1u << 2)
-#define FPVOS_CP_SAID_ALL         (FPVOS_CP_SAID_SWAY | FPVOS_CP_SAID_HALF | FPVOS_CP_SAID_SAYS)
+#define FPVOS_CP_SAID_HOP         (1u << 3) /* said[1]: the control message's command, and all of it if that is a hop */
+#define FPVOS_CP_SAID_HOP_LATER   (1u << 4) /* with it: the command only, fpvos_cp_said_hop() does the rest */
+#define FPVOS_CP_SAID_ALL         (FPVOS_CP_SAID_SWAY | FPVOS_CP_SAID_HALF | FPVOS_CP_SAID_SAYS | FPVOS_CP_SAID_HOP)
 
 /* Complex int16 matching ar8030_ci16 / CEVA-XC Q15 packing {int16 i, int16 q}. */
 typedef struct {
@@ -128,6 +132,7 @@ struct fpvos_cp_ctrl {
     int32_t  out_due;                   /* expected pilot sum / (16 * m) */
     uint32_t out_share_q8[4];           /* per-antenna average combining share (sum ~256) */
     uint32_t out_irc_active;            /* 1 if 4x4 MMSE-IRC off-diag whitening was active */
+    volatile uint32_t said_seq;         /* FPVOS_CP_F_HOP_LATER: the header whose hop message is in said[1] in full */
 };
 
 /*
@@ -151,6 +156,7 @@ struct fpvos_cp_mrc_state {
     uint32_t n_pilots;
     uint32_t ants;
     uint32_t signs;
+    uint32_t sure;                      /* the last header was the air unit's, by these signs */
     uint32_t air_id;
     uint32_t valid_tables;
     uint32_t cur_slot;
@@ -1280,6 +1286,64 @@ static const uint16_t k_fpvos_cp_says20_idx[32] = {
     1359, 1361, 1405, 1409, 1430, 1434, 1461, 1469, 1479, 1486, 1495, 1620, 1628, 1644, 1680, 1710,
 };
 
+typedef uint32_t __attribute__((may_alias)) fpvos_cp_word; /* two int16 read as one word */
+
+/* Which of the two symbols 0 is it? `first` has symbol 0 at the anchors by the signs `is`. By the right ones an anchor and the next one turn alike all over
+ * the band, whatever the channel; by the wrong ones, or without a burst, they do not. Takes the other ones only if they clearly fit, and turns `first`
+ * and `sum` over for them. Only after a burst that was not surely the air unit's: the data's symbols come as fast as they are taken, so what the header
+ * takes longer is never made up for, and at 40 MHz there are some 0.2 ms to spare. (Until 2026-12-28 the whole estimate was made anew for the other
+ * signs, and for the first ones again: 0.85 and 1.35 ms in place of 0.5, so a single lost burst cost four and a search.) */
+static inline uint32_t fpvos_cp_pick_signs(const struct fpvos_cp_mrc_state *st, fpvos_cp_ci16 (*first)[FPVOS_CP_MRC_MAX_TONES],
+                                           fpvos_cp_ci16 (*sum)[FPVOS_CP_MRC_MAX_TONES], uint32_t is, uint32_t stp) {
+    const uint32_t n = st->tones, half = n >> 1;
+    const int8_t *s = st->sym0[is], *o = st->sym0[is ^ 1u];
+    int32_t re[2] = { 0, 0 }, im[2] = { 0, 0 }, all = 0; /* of the pairs that the other signs leave as they are, and of those that they turn over */
+    uint32_t was[4] = { 0u, 0u, 0u, 0u };
+    int turned = 0;
+    for (uint32_t i = 0u; i < n; i += stp) {
+        const uint32_t j = i + (i >= half ? 1u : 0u);
+        const int turns = s[j] != o[j], k = turns != turned;
+        int32_t r = 0, q = 0, p = 0;
+        for (uint32_t a = 0u; a < 4u; a++) {
+            const uint32_t v = *(const fpvos_cp_word *)(const void *)&first[a][j];
+            r += fpvos_cp_smuad(was[a], v) >> 10;
+            q += fpvos_cp_smusdx(was[a], v) >> 10;
+            p += fpvos_cp_smuad(v, v) >> 10;
+            was[a] = v;
+        }
+        re[k] += r, im[k] += q, all += p;
+        turned = turns;
+    }
+    const float r0 = (float)(re[0] + re[1]), q0 = (float)(im[0] + im[1]), r1 = (float)(re[0] - re[1]), q1 = (float)(im[0] - im[1]), whole = (float)all;
+    const float by_is = r0 * r0 + q0 * q0, by_other = r1 * r1 + q1 * q1;
+    if (!(by_other > 1.5f * by_is && by_other > 0.06f * whole * whole)) return is; /* a quarter of it: noise alone gets to a twentieth */
+    for (uint32_t a = 0u; a < 4u; a++) {
+        for (uint32_t i = 0u; i < n; i += stp) {
+            const uint32_t j = i + (i >= half ? 1u : 0u);
+            if (s[j] == o[j]) continue;
+            fpvos_cp_word *f = (fpvos_cp_word *)(void *)&first[a][j];
+            *f = fpvos_cp_qsub16(0u, *f);
+            *(fpvos_cp_word *)(void *)&sum[a][j] = *f;
+        }
+    }
+    return is ^ 1u;
+}
+
+/* Bits `from` to `to` of a hop's message, the antennas combined: to said[1] */
+static inline void fpvos_cp_said_hop(uint32_t m, const fpvos_cp_ci16 *const y1[4], const fpvos_cp_ci16 *const w[4], uint32_t lead1, uint32_t *so1, uint32_t from, uint32_t to) {
+    const uint32_t *y1_0 = (const uint32_t *)(const void *)y1[0], *y1_1 = (const uint32_t *)(const void *)y1[1];
+    const uint32_t *y1_2 = (const uint32_t *)(const void *)y1[2], *y1_3 = (const uint32_t *)(const void *)y1[3];
+    const uint32_t *w0 = (const uint32_t *)(const void *)w[0], *w1 = (const uint32_t *)(const void *)w[1];
+    const uint32_t *w2 = (const uint32_t *)(const void *)w[2], *w3 = (const uint32_t *)(const void *)w[3];
+    const uint16_t (*at)[4] = fpvos_hop_places(5u * m);
+    for (uint32_t b = from; b < to; b++) {
+        for (uint32_t c = 0u; c < FPVOS_HOP_COPIES; c++) {
+            const uint32_t idx = at[b][c] & 0x7fffu;
+            so1[idx] = fpvos_cp_combine_lead4(y1_0, y1_1, y1_2, y1_3, w0, w1, w2, w3, idx, lead1);
+        }
+    }
+}
+
 /* Internal helper: run channel estimation for one sym0 sign table (0 or 1).
  * For ants==4, operates strictly on the 864 active sym0 tones (even below DC, odd above DC)
  * for LEAD[0..2], BPSK voting, and 3-tap step-4 channel smoothing (~1.0 ms total on 416 MHz CP). */
@@ -1323,8 +1387,12 @@ static inline void fpvos_cp_est_header_once(struct fpvos_cp_mrc_state *st,
                 fa[i] = v;
                 sa[i] = v;
             }
-            fpvos_cp_smooth3_active_step(first[a], h0[a], n, stp, 0);
         }
+        if (!st->sure || st->signs != signs) {
+            signs = fpvos_cp_pick_signs(st, first, sum, signs, stp);
+            s0 = st->sym0[signs];
+        }
+        for (uint32_t a = 0u; a < 4u; a++) fpvos_cp_smooth3_active_step(first[a], h0[a], n, stp, 0);
     } else {
         for (uint32_t a = 0u; a < ants; a++) {
             const uint32_t *h0in = (const uint32_t *)(const void *)y_raw[0][a];
@@ -1566,6 +1634,12 @@ static inline void fpvos_cp_est_header_once(struct fpvos_cp_mrc_state *st,
                     so1[idx] = fpvos_cp_combine_lead4(y1_0, y1_1, y1_2, y1_3, w0, w1, w2, w3, idx, ld1);
                 }
             }
+            if (said_mask & FPVOS_CP_SAID_HOP) {
+                const fpvos_cp_ci16 *const w[4] = { w_out[0], w_out[1], w_out[2], w_out[3] };
+                fpvos_cp_said_hop(st->m, y_raw[1], w, ld1, so1, 8u, 12u);
+                if (!(said_mask & FPVOS_CP_SAID_HOP_LATER) && fpvos_hop_command(5u * st->m, so1) == FPVOS_HOP_COMMAND)
+                    fpvos_cp_said_hop(st->m, y_raw[1], w, ld1, so1, 0u, FPVOS_HOP_BITS);
+            }
         }
     } else {
         for (uint32_t i = 0u; i < n; i++) {
@@ -1597,6 +1671,7 @@ static inline void fpvos_cp_est_header_once(struct fpvos_cp_mrc_state *st,
             all += (z0.i < 0 ? -z0.i : z0.i) + (z0.q < 0 ? -z0.q : z0.q);
         }
     }
+    res->signs = (int32_t)signs;
     res->slope[0] = slope_r;
     res->slope[1] = slope_i;
     res->along = along;
@@ -1651,7 +1726,8 @@ static inline void fpvos_cp_mrc_header_ex(struct fpvos_cp_mrc_state *st,
 
     uint32_t sg = signs_hint & 1u;
     fpvos_cp_est_header_once(st, y_head, lead, head12, sg, said_mask, w_out, power_out, sp, res);
-    if (!FPVOS_SYM0_SURE(res->along, res->all)) {
+    sg = (uint32_t)res->signs;
+    if (!fast4 && !FPVOS_SYM0_SURE(res->along, res->all)) { /* (four antennas have picked them: fpvos_cp_pick_signs()) */
         int32_t along0 = res->along, all0 = res->all;
         sg ^= 1u;
         fpvos_cp_est_header_once(st, y_head, lead, head12, sg, said_mask, w_out, power_out, sp, res);
@@ -1662,6 +1738,7 @@ static inline void fpvos_cp_mrc_header_ex(struct fpvos_cp_mrc_state *st,
         }
     }
     st->signs = sg;
+    st->sure = FPVOS_SYM0_SURE(res->along, res->all) ? 1u : 0u;
     res->signs = (int32_t)sg;
 
     /* Rate detection from header marks (exact match to ar8030_burst.c header()). */

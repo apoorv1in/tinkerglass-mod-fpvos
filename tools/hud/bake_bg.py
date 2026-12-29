@@ -8,6 +8,7 @@ The picture is br-external/board/ascent-vrx-pro/rootfs-overlay/etc/kestrel/backg
 (hud/osd_images.cpp, hud/hud_idle.cpp): the largest whose ink fits 1024 x 133 of a 2048 x 256 texture drawn
 0.3315 of the screen high.
 """
+import gzip
 import struct
 import sys
 
@@ -31,6 +32,6 @@ for text, x in (("fpv", 0), ("OS", font.getlength("fpv"))):
     mask = Image.new("L", (r - l, b - t))
     ImageDraw.Draw(mask).text((x - l, -t), text, 255, font)
     masks.append(mask.tobytes())
-with open(sys.argv[3], "wb") as out:
+with gzip.GzipFile(sys.argv[3], "wb", mtime=0) as out:  # read through zlib
     out.write(struct.pack("<4sHH", b"FPBG", W, H) + colours + paletted.tobytes())
     out.write(struct.pack("<HH", r - l, b - t) + masks[0] + masks[1])
