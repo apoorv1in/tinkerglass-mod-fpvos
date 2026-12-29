@@ -36,7 +36,7 @@ static uint32_t g_tx_seen_in_ms;
 static void tx_force_safe_off(void) {}
 static void tx_poll_completion(volatile struct fpvos_l1c_mbox *mb) { (void)mb; }
 static void tx_poll_oneshot(volatile struct fpvos_l1c_mbox *mb) { (void)mb; }
-static void tx_poll_sched(volatile struct fpvos_l1c_mbox *mb) { (void)mb; }
+static void tx_poll_sched(volatile struct fpvos_l1c_mbox *mb, volatile struct fpvos_l1c_hop *hop) { (void)mb; (void)hop; }
 /* The 1 kHz telemetry counters the diagnostics watch. */
 static void tx_on_1khz_tick(volatile struct fpvos_l1c_mbox *mb)
 {
@@ -56,6 +56,9 @@ static void tx_on_1khz_tick(volatile struct fpvos_l1c_mbox *mb)
 __attribute__((section(".mailbox")))
 static volatile struct fpvos_l1c_mbox g_mbox;
 
+__attribute__((section(".hop")))
+static volatile struct fpvos_l1c_hop g_hop;
+
 static uint32_t g_prev_sf;
 static uint32_t g_cur_lpf_mult;
 static int      g_has_tuned;
@@ -69,6 +72,8 @@ static void clear_mbox(void)
 {
     volatile uint8_t *p = (volatile uint8_t *)&g_mbox;
     for (size_t i = 0u; i < sizeof(g_mbox); i++) p[i] = 0u;
+    volatile uint8_t *h = (volatile uint8_t *)&g_hop;
+    for (size_t i = 0u; i < sizeof(g_hop); i++) h[i] = 0u;
 }
 
 static void sync_gain_mbox(void)
@@ -167,13 +172,13 @@ static enum fpvos_l1c_status handle_tune(uint32_t freq_arg, uint32_t mode_arg, i
 #endif
     }
 
-    int auto_gain = (gain_arg == FPVOS_L1C_GAIN_KEEP || gain_arg == FPVOS_L1C_GAIN_DB_MAX);
+    int auto_gain = (gain_arg == FPVOS_L1C_GAIN_KEEP || gain_arg == FPVOS_L1C_GAIN_STAY || gain_arg == FPVOS_L1C_GAIN_DB_MAX);
     uint8_t steps[4];
     /* An antenna that was off has no step of its own: it takes the least gain of those that were on, not the most there is */
     uint8_t was_on = 0u;
     for (unsigned a = 0u; a < 4u; a++) if ((g_mbox.ant_mask >> a & 1u) && g_gain_idx[a] > was_on) was_on = g_gain_idx[a];
     for (unsigned a = 0u; a < 4u; a++) {
-        if (gain_arg == FPVOS_L1C_GAIN_KEEP && g_has_tuned) {
+        if ((gain_arg == FPVOS_L1C_GAIN_KEEP || gain_arg == FPVOS_L1C_GAIN_STAY) && g_has_tuned) {
             steps[a] = (g_mbox.ant_mask >> a & 1u) ? g_gain_idx[a] : was_on;
         } else {
             /* Start mid-range (+25 dB) under pre-lock AGC so near-field never clips on ms 0. */
@@ -238,7 +243,7 @@ static enum fpvos_l1c_status handle_tune(uint32_t freq_arg, uint32_t mode_arg, i
     g_mbox.door2_ring_words  = g_rx_door2_en ? DOOR2_RING_WORDS : 0u;
     g_mbox.door2_wr0         = g_rx_door2_en ? g_rx_door2_wr0 : 0u;
     g_mbox.state             = FPVOS_L1C_STATE_RUNNING;
-    agc_reset(auto_gain);
+    if (gain_arg != FPVOS_L1C_GAIN_STAY) agc_reset(auto_gain);
     sync_gain_mbox();
 
     /* Mirror into SHARERAM L1C_SHM telemetry so existing diagnostics work identically. */
@@ -250,6 +255,22 @@ static enum fpvos_l1c_status handle_tune(uint32_t freq_arg, uint32_t mode_arg, i
     shm[33]++; /* rxdfe_forced */
     cm7_dsb();
     return FPVOS_L1C_OK;
+}
+
+/* The link goes to another channel: some 1.4 ms, between two bursts. Samples keep coming meanwhile. */
+static void hop_poll(void)
+{
+    const uint32_t seq = g_hop.seq;
+    if (seq == g_hop.done || g_tx_active) return;
+    cm7_dmb();
+    const uint32_t from = fpvos_sched_lin(bb_timer_read()), late = fpvos_sched_sub(from, g_hop.at);
+    if (late >= FPVOS_SCHED_WRAP / 2u) return;
+    g_hop.status = handle_tune(g_hop.nf, g_mbox.ant_mask | g_mbox.rate_mode << 8 | (g_mbox.door2_en ? FPVOS_L1C_FLAG_DOOR2 : 0u), FPVOS_L1C_GAIN_STAY);
+    g_hop.took = fpvos_sched_sub(fpvos_sched_lin(bb_timer_read()), from);
+    g_hop.late = late;
+    cm7_dmb();
+    g_hop.done = seq;
+    cm7_dsb();
 }
 
 static uint32_t dispatch_cmd(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2)
@@ -507,7 +528,8 @@ int main(void)
 
             /* 4. Timed TDD TX bursts (one-shot RFC1 or autonomous fpvos_sched). */
             tx_poll_oneshot(&g_mbox);
-            tx_poll_sched(&g_mbox);
+            hop_poll();
+            tx_poll_sched(&g_mbox, &g_hop);
         }
 
         /* 5. Poll AP -> L1C control mailbox (defer RF/sequencer ops while a TX burst is in flight). */

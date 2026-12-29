@@ -275,11 +275,25 @@ static void test_txdfe_flush_rfc_and_safety(void) {
     }
 }
 
+/* A reply that would still be on the air when the radio goes to another channel is left out; one before that is not, also over the wrap */
+static void test_hop_cuts(void) {
+    const uint32_t burst = 202000u, wrap = FPVOS_SCHED_WRAP;
+    const uint32_t from[3] = { 1000000u, wrap - 100000u, wrap - burst };
+    for (int i = 0; i < 3; i++) {
+        const uint32_t tx = from[i];
+        CHECK(!fpvos_l1c_hop_cuts((tx + burst) % wrap, tx, burst));
+        CHECK(!fpvos_l1c_hop_cuts((tx + burst + 600000u) % wrap, tx, burst));
+        CHECK(fpvos_l1c_hop_cuts((tx + burst - 1u) % wrap, tx, burst));
+        CHECK(fpvos_l1c_hop_cuts((tx + wrap - 43008u) % wrap, tx, burst));
+    }
+}
+
 int main(void) {
     test_band4_pll_all_channels();
     test_gain_and_amt_trims();
     test_rxdfe_rates_and_tags();
     test_txdfe_flush_rfc_and_safety();
+    test_hop_cuts();
     if (g_fail) {
         fprintf(stderr, "fpvos_l1c_lite_test: %d failure(s)\n", g_fail);
         return 1;

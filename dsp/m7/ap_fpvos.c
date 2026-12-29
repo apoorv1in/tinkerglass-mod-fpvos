@@ -327,9 +327,57 @@ static int is_valid_nf(uint32_t nf) {
     return 0;
 }
 
+/* ---- Another channel on a running link: the L1C goes there at a given time ---- */
+#define HOP ((volatile struct fpvos_l1c_hop *)(uintptr_t)FPVOS_L1C_HOP_GLOBAL)
+#define HOP_AHEAD   43008u      /* 350 us before the reply: the last burst is over, and the reply does not go out. New in 1.4 ms, 1 ms before the next */
+static uint32_t         g_hop_on, g_hop_done, g_hop_was, g_hops; /* the order; the last one seen done; the channel before; how many */
+static fpvos_hop_told   g_hop_told;
+static fpvos_hop_search g_hop_look;
+static uint32_t g_hop_search;         /* a lost air unit is looked for on the other channels */
+
+static uint32_t hop_mhz(void) {
+    const volatile struct fpvos_l1c_mbox *mb = (const volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
+    return (mb->cur_nf & 0xffffu) + 3186u;
+}
+/* Where the link is: not where a lost one is being looked for */
+static uint32_t hop_link_mhz(void) { return g_hop_look.home && g_hop_look.look ? g_hop_look.home : hop_mhz(); }
+static void hop_to(uint32_t mhz, uint32_t at) {
+    HOP->nf = mhz - 3186u;
+    HOP->at = at;
+    cm7_dsb();
+    HOP->seq = HOP->seq + 1u ? HOP->seq + 1u : 1u;
+    cm7_dsb();
+}
+static void hop_none(void) {
+    HOP->seq = HOP->done;
+    cm7_dsb();
+    g_hop_done = HOP->done;
+    g_hop_told.mhz = 0u;
+}
+/* A burst's header: does the air unit say that it goes to another channel? `said`: as fpvos_hop_read() takes it; `tx`: this burst's reply;
+ * `period`: ticks. Returns 0 if it says nothing of that kind: it may then be a change of width. */
+static int hop_heard(uint32_t width, const volatile uint32_t *said, uint32_t tx, uint32_t period) {
+    uint32_t bursts = 0u;
+    const int32_t to = fpvos_hop_read(width, said, &bursts);
+    if (to <= 0) return to != FPVOS_HOP_NO;
+    const uint32_t due = HOP->seq != HOP->done; /* (first: the L1C sets the channel before that) */
+    cm7_dmb();
+    const uint32_t is = hop_mhz(), at = (tx + (bursts - 1u) * period + FPVOS_SCHED_WRAP - HOP_AHEAD) % FPVOS_SCHED_WRAP;
+    if (!g_hop_on || (uint32_t)to == is) return 1;
+    if (!fpvos_hop_agrees(&g_hop_told, (uint32_t)to, at, period / 4u, FPVOS_SCHED_WRAP)) return 1;
+    if (due && HOP->nf == (uint32_t)to - 3186u) { /* ordered already for then, and the radio can be at it */
+        const uint32_t apart = fpvos_sched_sub(at, HOP->at);
+        if (apart <= period / 4u || FPVOS_SCHED_WRAP - apart <= period / 4u) return 1;
+    }
+    g_hop_was = is;
+    hop_to((uint32_t)to, at);
+    return 1;
+}
+
 static uint32_t tune_5g(uint32_t nf, uint32_t bw_arg, uint32_t *out_ms) {
     uint32_t bw = bw_arg & 0xffu;
     REG32(L1C_CTRL_BASE + 0x90u) = 0u;
+    hop_none();
     uint32_t t0 = ap_now_ms();
     uint32_t rate = (bw == 5u) ? FPVOS_L1C_RATE_22M4 : FPVOS_L1C_RATE_15M36;
     uint32_t mask = (bw_arg & 0x1000u) ? 0x0fu : 0x03u;
@@ -477,7 +525,6 @@ static void sched_tlm(volatile uint32_t *out) {
 static uint32_t g_dx_addr, g_dx_left, g_dx_sink;
 static uint32_t g_dx_hold, g_dx_hold_addr, g_dx_hold_len, g_dx_hold_inline;
 static uint32_t g_dx_next_cmd;
-static uint32_t g_dx_prof[8];
 static fpvos_bins_sched g_bins;
 static fpvos_bins_step  g_bins_step;
 static uint32_t         g_bins_words;
@@ -515,7 +562,6 @@ static void duplex_reset(void) {
     g_burst_go = g_carry = g_says = g_rate_seq = 0u;
     g_seek.good = 0;
     g_lite_pwr[0] = g_lite_pwr[1] = g_lite_pwr[2] = g_lite_pwr[3] = 0u;
-    for (uint32_t i = 0u; i < 8u; i++) g_dx_prof[i] = 0u;
 }
 
 /* ---- RX gain, set by the L1C ---- */
@@ -600,6 +646,8 @@ static void rxgain_keep(void) {
 #define STREAM_F_DDC        0x800u
 #define STREAM_F_BOTH       0x1000u
 #define STREAM_F_QUAD       0x2000u
+#define STREAM_F_HOP_SEARCH 0x8000u
+#define STREAM_F_HOPS       0x4000u
 #define DDC_BYTES           22400u
 #define RX_RATE2            REG32(L1C_CTRL_BASE + 0x90u)
 #define RING_BLOCK          (g_rr_fast ? 89600u : IQ_RING_SUBFRAME)
@@ -1095,6 +1143,9 @@ static void track_head(void) {
     const int32_t *h = g_track.b.head;
     const volatile uint32_t *said = (const volatile uint32_t *)(uintptr_t)((uint32_t)TG_S2DSP_DSP_DMEM_AXI + FPVOS_AT_SAID + FPVOS_ROW); /* header symbol 1 */
     const int fits = FPVOS_SYM0_FITS(h[FPVOS_NUM_ALONG - FPVOS_NUM_HEAD], h[FPVOS_NUM_ALL - FPVOS_NUM_HEAD]);
+    uint32_t hop_frac;
+    const int hops = fits && g_seek_on && g_seek.state == FPVOS_SEEK_HAS && g_ul_known && !g_muted && g_carry != CARRY_REPLY &&
+                     hop_heard(5u, said, track_reply_now(&hop_frac), (uint32_t)fpvos_track_ticks(g_bins.period) >> 8);
     if (g_carry == CARRY_REPLY && g_aside < TRACK_PLACED) {
         const int half = fits && g_halves < 5u && fpvos_wide_half(said, 1u);
         const int32_t by = fits ? fpvos_track_late(h) - (g_bins.pos & (FPVOS_BINS_ONE - 1)) + (half ? FPVOS_BINS_WINDOW / 2 * FPVOS_BINS_ONE : 0)
@@ -1120,7 +1171,7 @@ static void track_head(void) {
         g_carry = CARRY_NOT;
     } else if (g_carry == CARRY_NOT && (g_burst_go & (FPVOS_BURST_ORDER | FPVOS_BURST_ORDER_LEAVE)) == FPVOS_BURST_ORDER &&
                g_seek_on && g_seek.state == FPVOS_SEEK_HAS && g_ul_known && !g_muted && g_track.taken >= TRACK_SURE && g_track.missed == 0u) {
-        g_says = fits && fpvos_wide_says(5u, said) ? g_says + 1u : 0u;
+        g_says = fits && !hops && fpvos_wide_says(5u, said) ? g_says + 1u : 0u;
         if (fits && g_says < 2u) return;
         sched_stop(); /* the last one gets no reply either: that would be on the air when the radio has to change over */
         g_carry_tx = track_reply_now(&g_carry_frac);
@@ -1373,8 +1424,6 @@ static uint32_t wide_fill(uint32_t b0, uint32_t b1, uint32_t src, uint32_t ant, 
 static void stream_tlm(uint32_t at) {
     volatile uint32_t *tw = (volatile uint32_t *)(uintptr_t)at;
     sched_tlm(tw);
-    g_dx_prof[7]++;
-    for (uint32_t i = 0u; i < 8u; i++) tw[16u + i] = g_dx_prof[i];
     tw[16] = FPVOS_RATE_REPORT(g_loop.rate.target, g_loop.rate.received, g_loop.rate.requests, g_loop.policy);
     tw[17] = !g_loop.width.steps ? 0u : FPVOS_WIDTH_REPORT(g_loop.width.at[g_loop.width.step], g_loop.width.at[g_loop.width.from],
                                                             g_loop.width.waits, g_loop.width.mcs, g_loop.moves & 0xffu);
@@ -1383,6 +1432,7 @@ static void stream_tlm(uint32_t at) {
     tw[19] = g_correct_bb;          /* how long a pass of the correction takes: the jobs' ticks, */
     tw[20] = (g_correct_passes & 0xfffffu) | g_correct_jobs << 20; /* their passes and how many they were */
     tw[18] = FPVOS_KEYS_REPORT(g_loop.keys, g_loop.lost.mended, g_loop.lost.gone, g_loop.lost.spared);
+    tw[23] = !g_loop.pwr.on ? 0u : FPVOS_PWR_REPORT(g_loop.pwr.is, g_loop.pwr.asked, g_loop.pwr.why, g_loop.pwr.requests, g_loop.pwr.last > 0 ? g_loop.pwr.last / 10 : 0);
     tw[24] = g_rxg_tlm[0];
     tw[25] = g_rxg_tlm[1];
     tw[26] = g_comb_tlm;
@@ -1390,7 +1440,7 @@ static void stream_tlm(uint32_t at) {
     tw[28] = g_rxg_tlm[2];
     tw[29] = g_rxg_tlm[3];
     tw[30] = g_comb_tlm2;
-    tw[31] = g_comb.excl;
+    tw[31] = g_comb.excl | hop_link_mhz() << 8 | (g_hops & 0xffu) << 24;
 }
 
 static void apply_turn_words(const volatile uint32_t *v, uint32_t nwords, uint32_t *off_bytes, uint32_t done) {
@@ -1745,9 +1795,10 @@ static struct {
     uint32_t swayed, again_head, times; /* its header showed it; the header is read for the second time; the samples' shift */
     uint32_t loud, eased, curve;        /* that shift as the burst began; so much less now; and the curve for samples so much larger: fpvos_ease.h */
     uint32_t bend_up, bend_limit;       /* the curve as it began */
+    int32_t  snr;                       /* the bursts' over the noise ahead of them, 1/10 dB, some 8 bursts' */
     uint32_t jumped, jumps_after;       /* a jump's samples are in g_jump; none before so many slots */
     uint32_t was, was_bb;               /* the width before this one while no burst has shown that the air unit is here; since when */
-    uint32_t cp_mrc, cp_seq, cp_pil_busy, cp_w_gen, cp_w_slot; /* CP M7 per-subcarrier 4-ant MRC/IRC state */
+    uint32_t cp_mrc, cp_seq, cp_pil_busy, cp_w_gen, cp_w_slot, hop_due, hop_seq; /* CP M7 per-subcarrier 4-ant MRC/IRC state */
 } g_b;
 
 #define CP_CTRL ((volatile struct fpvos_cp_ctrl *)(uintptr_t)TG_S2DSP_CP_CTRL_GLOBAL)
@@ -1802,6 +1853,7 @@ static void cp_kick_pilots(uint32_t sym_k) {
 
 static uint32_t burst_to(void);
 
+static uint32_t burst_keeps_all(void);
 static int cp_run_header(void) {
     if (!g_b.cp_mrc) return 0;
     if (g_b.cp_pil_busy) {
@@ -1812,7 +1864,8 @@ static int cp_run_header(void) {
     const uint32_t half_f = (g_b.carried && !g_b.anchored) ? FPVOS_CP_F_NEED_HALF : 0u;
     const uint32_t says_f = (burst_to() && g_b.anchored) ? FPVOS_CP_F_NEED_SAYS : 0u;
     const uint32_t sway_f = (g_bench & FPVOS_RXGAIN_NO_SWAY) ? FPVOS_CP_F_SKIP_SWAY : 0u;
-    CP_CTRL->req_flags = FPVOS_CP_REQ_HEADER | irc_f | FPVOS_CP_F_FOLLOW | half_f | says_f | sway_f;
+    const uint32_t hop_f  = burst_keeps_all() ? FPVOS_CP_F_HOP_LATER : 0u;
+    CP_CTRL->req_flags = FPVOS_CP_REQ_HEADER | irc_f | FPVOS_CP_F_FOLLOW | half_f | says_f | sway_f | hop_f;
     CP_CTRL->req_m = g_b.t.s.m;
     CP_CTRL->req_ants = g_b.ants;
     CP_CTRL->req_signs_hint = BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_SIGNS);
@@ -1835,7 +1888,7 @@ static int cp_run_header(void) {
         CP_CTRL->req_quiet.x[k][1] = g_b.quiet.x[k][1];
     }
     cm7_dsb();
-    CP_CTRL->req_seq = ++g_b.cp_seq;
+    CP_CTRL->req_seq = g_b.hop_seq = ++g_b.cp_seq;
     cm7_dsb();
     if (!cp_wait_ack(g_b.cp_seq, CP_MRC_TIMEOUT_BB)) return 0;
 
@@ -2244,7 +2297,8 @@ static void burst_unread(uint32_t half) {
     if (!(g_bench & FPVOS_RXGAIN_NO_AGAIN)) fpvos_again_bad(&g_b.again, half, t->at, fpvos_wide_add(&t->s, t->at, (int32_t)t->period));
 }
 
-/* The burst is done or given up: when the next one comes, when its reply is due */
+/* The burst is done or given up: when the next one comes, when its reply is due. `looked`: 1: it was read; 0: its header was not the air unit's;
+ * -1: we were too late for it, which says nothing about it */
 static void burst_next(int looked) {
     fpvos_wide_track *t = &g_b.t;
     int sure = 0;
@@ -2255,11 +2309,11 @@ static void burst_next(int looked) {
     if (g_b.aside_by) t->at = fpvos_wide_add(&t->s, t->at, -g_b.aside_by); /* found nowhere: the next one is due at the place again */
     g_b.aside_by = 0;
     g_b.aside = 0u;
-    for (uint32_t i = g_b.k >= 15u && g_b.keep != 1u; !looked && i < 2u; i++) { /* from symbol 15 on the first has been read */
+    for (uint32_t i = g_b.k >= 15u && g_b.keep != 1u; looked <= 0 && i < 2u; i++) { /* from symbol 15 on the first has been read */
         (void)fpvos_loop_block(&g_loop, 0, 0u, 0);
         burst_unread(i);
     }
-    if (looked) {
+    if (looked > 0) {
         const fpvos_wide_found f = fpvos_wide_look(t, &BURST_DSP(FPVOS_BURST_AT_NUM), g_b.swayed ? &g_b.sway : 0);
         fpvos_wide_next(t, &f);
         t->step = fpvos_wide_near(&t->s, g_b.good, t->step);
@@ -2326,7 +2380,7 @@ static uint32_t burst_head_sways(void) {
     if (g_bench & FPVOS_RXGAIN_NO_SWAY) return 0u;
     g_b.sway.points = 0u;
     g_b.swayed = (uint32_t)fpvos_sway_head(&g_b.sway, &g_b.t.s, burst_said_ptr());
-    if (!g_b.swayed || g_b.again_head) return 0u;
+    if (!g_b.swayed || g_b.again_head || burst_keeps_all()) return 0u; /* (that one's ring does not wait for a second time: the data's symbols are turned right) */
     const int32_t step = fpvos_sway_due(&g_b.sway, 0u, 3u), off = step - g_b.turned;
     if (off < BURST_SWAY_HEAD && off > -BURST_SWAY_HEAD) return 0u;
     g_b.again_head = 1u;
@@ -2378,6 +2432,11 @@ static void burst_begin(void) {
     g_comb.least[0] = g_b.quiet_p;
     fpvos_comb_cov_copy(&g_comb.quiet[0], &g_b.quiet);
     fpvos_comb_weigh(&g_comb, &g_b.cov, 3);
+    if (g_b.quiet_p) {
+        const int32_t snr = fpvos_pwr_snr10(g_b.cov.p, g_b.quiet.p, g_b.ants, g_comb.excl);
+        g_b.snr += (snr - g_b.snr) / 8;
+        fpvos_pwr_burst(&g_loop.pwr, 1000u * (uint64_t)ap_now_ms(), snr);
+    }
     uint32_t times = fpvos_burst_times(loud);
     for (uint32_t i = 0u; i < 2u * g_b.ants; i++) {
         const int32_t v = g_b.quiet_sum[i] < 0 ? -g_b.quiet_sum[i] : g_b.quiet_sum[i];
@@ -2402,7 +2461,7 @@ static void burst_begin(void) {
     fpvos_sway_begin(&g_b.sway, g_b.t.step);
     g_comb_tlm = (uint32_t)fpvos_comb_size_n((const int32_t (*)[2])&g_comb.w[0], 1u) | (uint32_t)fpvos_comb_size_n((const int32_t (*)[2])&g_comb.w[1], 1u) << 16;
     g_comb_tlm2 = g_b.ants < 4u ? 0u : (uint32_t)fpvos_comb_size_n((const int32_t (*)[2])&g_comb.w[2], 1u) | (uint32_t)fpvos_comb_size_n((const int32_t (*)[2])&g_comb.w[3], 1u) << 16;
-    g_b.k = g_b.unread = g_b.swayed = g_b.again_head = g_b.keep = 0u;
+    g_b.k = g_b.unread = g_b.swayed = g_b.again_head = g_b.keep = g_b.hop_due = 0u;
     g_b.state = BURST_SYMBOLS;
 }
 static void burst_measured(void) {
@@ -2470,7 +2529,7 @@ static void burst_tell(uint32_t whole) {
     h[12] = g_lite_pwr[0];
     h[13] = g_lite_pwr[1];
     h[14] = g_b.overruns | g_b.state << 24 | (g_b.gap ? 0x80000000u : 0u) | (g_b.gap ? g_b.only5 & 7u : 0u) << 28;
-    h[15] = g_b.longest;
+    h[15] = (g_b.longest & 0xffffffu) | (uint32_t)(g_b.snr > 10 ? g_b.snr / 10 : 1) << 24;
     REG32(b0 + FPVOS_BURST_SLOT - 4u) = g_rr_seq;
     cm7_dmb();
     g_b.made++;
@@ -2539,6 +2598,19 @@ static void burst_gain_set(void) {
     g_b.gain_seq = l1c_lite_post(FPVOS_L1C_CMD_SET_GAIN_STEPS, burst_mask(), rxgain_lite_steps(g_b.ants), 0u);
 }
 
+/* The header is the air unit's: does it say that it goes to another channel? At 40 MHz only that here: the data's symbols have to be taken first, and
+ * the message is read once they are (cp_fpvos.c, hop_rest()) */
+static int burst_hop_heard(void) {
+    const fpvos_wide_track *t = &g_b.t;
+    uint32_t frac;
+    return hop_heard(g_burst_mhz, burst_said_ptr() + FPVOS_BURST_TONES * t->s.m, fpvos_wide_reply(t, g_b.after, &frac), fpvos_wide_period_ticks(t) >> 8);
+}
+static int burst_hops(void) {
+    if (!burst_keeps_all()) return burst_hop_heard();
+    g_b.hop_due = fpvos_hop_command(g_burst_mhz, burst_said_ptr() + FPVOS_BURST_TONES * g_b.t.s.m) == FPVOS_HOP_COMMAND;
+    return (int)g_b.hop_due;
+}
+
 /* The next step, if there is one. Never waits. 1: the DSP is gone, or the air unit; 2: burst_change() is due */
 static uint32_t burst_step(void) {
     fpvos_wide_track *t = &g_b.t;
@@ -2569,6 +2641,8 @@ static uint32_t burst_step(void) {
         }
         if (g_b.kk == FPVOS_WIDE_SYMS) {
             g_b.keep = 2u;
+            if (g_b.hop_due && CP_CTRL->said_seq == g_b.hop_seq) (void)burst_hop_heard();
+            g_b.hop_due = 0u;
             if (g_b.k == 15u) {
                 g_b.half = g_b.pair = 0u;
                 g_b.state = BURST_PAIRS;
@@ -2606,8 +2680,9 @@ static uint32_t burst_step(void) {
                 g_b.k = 0u;
                 return 0u;
             }
+            const int hops = FPVOS_SYM0_FITS(along, all) && g_b.anchored && burst_hops();
             if (FPVOS_SYM0_FITS(along, all) && burst_to() && g_b.anchored) {
-                g_b.says = fpvos_wide_says(g_burst_mhz, burst_said_ptr() + FPVOS_BURST_TONES * t->s.m) ? g_b.says + 1u : 0u;
+                g_b.says = !hops && fpvos_wide_says(g_burst_mhz, burst_said_ptr() + FPVOS_BURST_TONES * t->s.m) ? g_b.says + 1u : 0u;
                 if (g_b.says >= 2u) sched_stop(); /* the last one here gets no reply: that would be on the air when the radio has to change over */
             }
             if (!FPVOS_SYM0_FITS(along, all)) { /* not the air unit's, or not here */
@@ -2732,7 +2807,7 @@ static uint32_t burst_step(void) {
         const uint32_t most = g_b.keep ? (FPVOS_WIDE_SYMS - k) : (k < 3u ? 3u - k : k < 15u ? 15u - k : FPVOS_WIDE_SYMS - k);
         if (burst_from(burst_now(), first) > (int32_t)(g_b.ring - 1024u - 4u * t->s.symbol)) { /* the ring has gone over them */
             g_b.overruns++;
-            burst_next(0);
+            burst_next(-1);
             break;
         }
         uint32_t n = 0u;
@@ -2777,6 +2852,25 @@ static uint32_t burst_step(void) {
     if (g_b.anchored && reply_step()) return 0u;
     if (g_b.state == BURST_PAIRS && BURST_DSP(DSP_MB + 4u) == 0u) burst_pairs();
     return 0u;
+}
+
+/* Once a round: what is to be learnt anew on another channel; and where to look for an air unit that is gone. */
+static void hop_step(void) {
+    if (HOP->done != g_hop_done) {
+        g_hop_done = HOP->done;
+        g_hops++;
+        g_b.quiet_p = 0u; /* another noise */
+        g_comb_new = 4u;
+    }
+    if (g_burst_mhz || !g_hop_on || !g_hop_search || !g_seek_on) return;
+    if (g_seek.state == FPVOS_SEEK_HAS) {
+        fpvos_hop_search_at(&g_hop_look, hop_mhz(), ap_now_ms());
+    } else if (g_seek.state == FPVOS_SEEK_ING && HOP->seq == HOP->done) {
+        const uint32_t to = fpvos_hop_search_next(&g_hop_look, FPVOS_HOP_ALL, g_hop_was, ap_now_ms());
+        if (!to) return;
+        hop_to(to, bb_now());
+        fpvos_seek_reset(&g_seek, &g_bins);
+    }
 }
 
 /* ---- Main FPVS command dispatcher ---- */
@@ -3092,6 +3186,10 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
         uint32_t max_ms = continuous ? 0u : (n_frames * 4u + 500u);
         g_duplex_end = 0u;
         duplex_reset();
+        hop_none();
+        g_hop_on = duplex && (req->a0 & STREAM_F_HOPS) != 0u;
+        g_hop_search = req->a0 & STREAM_F_HOP_SEARCH;
+        g_hop_was = g_hop_look.home = 0u;
 
         /* Pre-arm EP1 OUT immediately for zero-latency full-duplex control */
         if (duplex && !g_usb.ep1_out_busy && !g_usb.ep1_out_done) {
@@ -3105,6 +3203,7 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
             if (duplex) (void)duplex_poll(8u);
             if (g_duplex_end || g_dx_next_cmd || !g_usb.configured) break;
             if (duplex) reply_policy();
+            hop_step();
 
             uint32_t best_seq = 0u, best_base = 0u;
             cm7_dmb();
@@ -3163,7 +3262,6 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
                 if (dt > 0u) {
                     idle_ms += dt;
                     idle_t0 = now;
-                    g_dx_prof[6] += dt;
                     if (idle_ms == dt) SCHED->rsv0[1] = l1c[6u];
                     SCHED->rsv0[0] = l1c[0u];
                     SCHED->rsv0[2] = l1c[6u];
@@ -3253,6 +3351,7 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
         if (g_burst_mhz) burst_off(dump, ant_sel); /* (another stream may follow) */
         l1c[0u] = 0u;
         cm7_dsb();
+        hop_none();
         if (ring) iq_ring_stop(dump);
         (void)usb_tx_wait(200u);
         sched_stop();

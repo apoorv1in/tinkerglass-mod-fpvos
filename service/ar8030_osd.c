@@ -201,7 +201,7 @@ static void take_info(ar8030_osd_parser *p) {
         const char *eol = memchr(s, '\n', (size_t)(end - s));
         if (!eol) eol = end;
         if ((v = value_of(s, eol, "modes")) || (v = value_of(s, eol, "4x3"))) add_modes(a, v, eol);
-        else if ((v = value_of(s, eol, "model"))) copy_value(a->model, sizeof a->model, v, eol, NULL);
+        else if ((v = value_of(s, eol, "model"))) copy_value(a->model, sizeof a->model, v, eol, NULL), a->models++;
         else if ((v = value_of(s, eol, "os"))) copy_value(a->os, sizeof a->os, v, eol, NULL);
         else if ((v = value_of(s, eol, "ver"))) copy_value(a->version, sizeof a->version, v, eol, NULL);
         else if ((v = value_of(s, eol, "radiofw"))) copy_value(a->radio_fw, sizeof a->radio_fw, v, eol, NULL);
@@ -301,6 +301,7 @@ int ar8030_osd_push(ar8030_osd_parser *p, const uint8_t *d, size_t n) {
             p->air.power = (uint16_t)((uint16_t)d[i + 15u] | ((uint16_t)d[i + 16u] << 8));
             if (len >= 31u && i + 37u <= n && d[i + 36u] != 0u) {
                 float cur = (float)d[i + 36u] / 4.0f;
+                p->air.dbm4 = d[i + 36u];
                 p->air.dbm = (p->air.dbm != 0.0f) ? (p->air.dbm + (cur - p->air.dbm) / 4.0f) : cur;
             }
             p->air.low_power = (len >= 30u && i + 36u <= n) ? (int8_t)(d[i + 35u] & 1u) : (int8_t)-1;

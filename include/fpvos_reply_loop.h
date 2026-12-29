@@ -14,6 +14,11 @@
  * So is the link's width, by fpvos_width.h: the host says how wide it may get (FPVOS_SAY_WIDTHS) and gives the four packets that ask
  * the air unit for a width (FPVOS_SAY_WIDTH). fpvos_loop_policy() says what the bridge has to change over to (`go`).
  *
+ * And how strong it sends, by fpvos_air_pwr.h: the host says the highest level it may be asked for and what it says it sends at
+ * (FPVOS_SAY_AIR_*). That request stands in the same place of a reply as the rate's, which has only one: it goes into replies that would
+ * have nothing there, never into one that asks for or names the rate. Its patterns are a request for 0 dBm, and what each bit of the
+ * level turns over (FPVOS_SAY_PWR_AT()).
+ *
  * Pure logic with no I/O, shared with the host test.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -23,6 +28,7 @@
 
 #include <stdint.h>
 
+#include "fpvos_air_pwr.h"
 #include "fpvos_bins_sched.h"
 #include "fpvos_burst.h"
 #include "fpvos_lost.h"
@@ -35,6 +41,7 @@
 #endif
 
 #define FPVOS_LOOP_WORDS    (FPVOS_SLOT_MSG_WORDS * FPVOS_SLOT_SYMBOLS)
+#define FPVOS_LOOP_HEAD     (FPVOS_SLOT_MSG_WORDS * 2u) /* a reply's header: its first two symbols */
 #define FPVOS_LOOP_QUEUE    4u
 /* Kinds of orders: 0..7 what a set bit of the packet number turns over, 8..15 the same in a packet with a command */
 #define FPVOS_SAY_BITS      16u
@@ -53,6 +60,12 @@
 /* The pattern for rate `rate`. `tell`: it names the rate, else it asks for it. `command`: for a packet with a command */
 #define FPVOS_SAY_RATE_AT(rate, tell, command) ((rate) | (uint32_t)(tell) << 3 | (uint32_t)(command) << 4)
 #define FPVOS_SAY_RATE_SETS 4u
+/* The same kind: a request for the air unit's power. `part` 0: for 0 dBm, i: what bit i - 1 of the level turns over */
+#define FPVOS_SAY_PWR_AT(part, command) (0x20u | (uint32_t)(part) | (uint32_t)(command) << 4)
+#define FPVOS_SAY_PWR_PARTS 7u
+#define FPVOS_SAY_AIR_MOST  25u     /* `count` = the highest level the air unit may be asked for, dBm; 0: it takes no requests now. No message */
+#define FPVOS_SAY_AIR_FIXED 26u     /* `count` = that level and no other (bench); 0: as it suits */
+#define FPVOS_SAY_AIR_SAID  27u     /* `count` = the level it says it sends at, 1/4 dBm */
 /* `automatic`: up to rate `max`, else always that one. `linked`: the handshake is over. */
 #define FPVOS_POLICY(on, automatic, max, linked) ((uint32_t)(on) | (uint32_t)(automatic) << 1 | (uint32_t)(max) << 2 | (uint32_t)(linked) << 5)
 #define FPVOS_POLICY_WHO    0x03u   /* on, automatic: another one begins anew. `max` and the profile apply as the link runs */
@@ -79,6 +92,11 @@
     (((uint32_t)(keys) & 0xffu) | ((uint32_t)(mended) & 0xffu) << 8 | ((uint32_t)(gone) & 0xffu) << 16 | ((uint32_t)(spared) & 0xffu) << 24)
 #define FPVOS_WIDTH_REPORT(want, from, waits, mcs, moves) \
     ((uint32_t)(want) | (uint32_t)(from) << 8 | (uint32_t)(waits) << 16 | (uint32_t)((mcs) < -1 ? 0 : (mcs) + 2) << 17 | (uint32_t)(moves) << 24)
+
+/* And of the air unit's power: the level we take it to have, the one last asked for (dBm, 6 bits each), why (FPVOS_PWR_*, 4 bits), how many
+ * requests (8 bits), and the signal over the noise before the last one, dB (6 bits, 0: none) */
+#define FPVOS_PWR_REPORT(is, asked, why, requests, snr) \
+    (((uint32_t)(is) & 63u) | ((uint32_t)(asked) & 63u) << 6 | ((uint32_t)(why) & 15u) << 12 | ((uint32_t)(requests) & 0xffu) << 16 | ((uint32_t)(snr) & 63u) << 24)
 
 /* Too weak: the average of about 8 half bursts. Measured with noise added to recordings: at MCS 3, 6 and 8 alike the first half
  * burst fails where a pair of code words takes a bit more than 3 passes, 0.5 to 1 dB below the limit. A failed one counts
@@ -118,8 +136,12 @@ typedef struct {
     uint64_t blocks[FPVOS_RATE_STATS], failed[FPVOS_RATE_STATS], passes; /* half bursts so far, as fpvos_rx_stats counts them */
     uint64_t blocks1, failed1, passes1; /* the first halves of 5 MHz bursts */
     fpvos_rate rate;
+    fpvos_air_pwr pwr;
+    uint32_t pwr_left, pwr_level;   /* replies its last request still goes into */
+    uint32_t have_pwr[2];           /* bit i: part i has come */
     uint32_t bit[FPVOS_SAY_BITS][FPVOS_LOOP_WORDS], always[FPVOS_LOOP_WORDS], queue[FPVOS_LOOP_QUEUE][FPVOS_LOOP_WORDS];
     uint32_t turn[FPVOS_SAY_RATE_SETS][FPVOS_RATES][FPVOS_LOOP_WORDS];
+    uint32_t pwrs[2][FPVOS_SAY_PWR_PARTS][FPVOS_LOOP_HEAD]; /* a request for the power is in the header's symbols alone */
     uint32_t asks[5][FPVOS_LOOP_WORDS]; /* for 5, 10, 20, 40 MHz, for the next keyframe */
     uint32_t key_msg[FPVOS_LOOP_WORDS]; /* for the keyframe that is being asked for */
 } fpvos_reply_loop;
@@ -142,6 +164,9 @@ static inline void fpvos_loop_reset(fpvos_reply_loop *l) {
     l->key_left = l->key_owed = l->key_down = 0u;
     l->have_width &= 15u;           /* (a packet for a keyframe is the old link's) */
     fpvos_lost_init(&l->lost);
+    l->pwr_left = 0u;
+    l->pwr.on = 0u;
+    l->pwr.most = l->pwr.fixed = 0; /* the host says them again */
     fpvos_loop_policy_off(l);
 }
 
@@ -195,7 +220,10 @@ FPVOS_LOOP_FN uint32_t fpvos_loop_order(fpvos_reply_loop *l, uint32_t head) {
         fpvos_loop_copy(l->always, l->in);
     } else if (kind == FPVOS_SAY_RATE) {
         const uint32_t rate = count & 7u, set = count >> 3 & 3u;
-        if (rate < FPVOS_RATES) {
+        if (count & FPVOS_SAY_PWR_AT(0u, 0u)) {
+            for (uint32_t i = 0u; rate < FPVOS_SAY_PWR_PARTS && i < FPVOS_LOOP_HEAD; i++) l->pwrs[set >> 1][rate][i] = l->in[i];
+            if (rate < FPVOS_SAY_PWR_PARTS) l->have_pwr[set >> 1] |= 1u << rate;
+        } else if (rate < FPVOS_RATES) {
             fpvos_loop_copy(l->turn[set][rate], l->in);
             l->have[set] |= 1u << rate;
         }
@@ -213,7 +241,7 @@ FPVOS_LOOP_FN uint32_t fpvos_loop_order(fpvos_reply_loop *l, uint32_t head) {
             if (count == FPVOS_SAY_KEY && l->key_owed) fpvos_loop_ask_key(l);
         }
     } else if (kind == FPVOS_SAY_STOP) {
-        l->on = l->ask_left = l->width_left = l->key_left = l->key_owed = 0u;
+        l->on = l->ask_left = l->width_left = l->key_left = l->key_owed = l->pwr_left = 0u;
         l->tail = l->head;
         l->policy &= ~(1u << 5);        /* a login: the host says when it is over */
     } else if (kind == FPVOS_SAY_GO) {
@@ -233,6 +261,12 @@ FPVOS_LOOP_FN uint32_t fpvos_loop_order(fpvos_reply_loop *l, uint32_t head) {
         l->width.fixed = (int)(count >> 3 & 1u);
         fpvos_width_most(&l->width, count & 1u ? 5 << (count >> 1 & 3u) : 5); /* (a narrower one is left at the next look) */
         l->widths = count;
+    } else if (kind == FPVOS_SAY_AIR_MOST) {
+        fpvos_pwr_set(&l->pwr, (int32_t)count, l->pwr.fixed);
+    } else if (kind == FPVOS_SAY_AIR_FIXED) {
+        fpvos_pwr_set(&l->pwr, l->pwr.most, (int32_t)count);
+    } else if (kind == FPVOS_SAY_AIR_SAID) {
+        fpvos_pwr_said(&l->pwr, l->now, (int32_t)count);
     }
     l->last = no;
     return 1u;
@@ -353,6 +387,16 @@ static inline uint32_t fpvos_loop_wide(fpvos_reply_loop *l, uint64_t now, uint32
     return w->step && !w->waits ? (want == 10 ? 2u : 4u) : 1u;
 }
 
+/* fpvos_loop_policy()'s look at the air unit's power, after the others: `mhz` as there, `bad`: half bursts lost so far */
+static inline void fpvos_loop_power(fpvos_reply_loop *l, uint64_t now, uint32_t mhz, uint64_t bad) {
+    const fpvos_pwr_seen seen = { .linked = (int)fpvos_loop_linked(l), .mhz = (int)mhz, .changes = (int)fpvos_loop_changes(l), .rate = l->rate.target, .halves_bad = bad };
+    const int32_t level = fpvos_pwr_step(&l->pwr, now, &seen);
+    if (!l->pwr.on) l->pwr_left = 0u;
+    if (level <= 0) return;
+    l->pwr_level = (uint32_t)level;
+    l->pwr_left = l->pwr.why == FPVOS_PWR_STRONG ? FPVOS_PWR_DOWN_TIMES : FPVOS_PWR_UP_TIMES;
+}
+
 /* Every 50 ms or so, at `now` us: the width and the rate we want, by the blocks that came. They are asked for in the next replies;
  * `go_new` says that the bridge has another order. `mhz`: the link's width now; `state`: FPVOS_LOOP_SURE, _SEEKS */
 FPVOS_LOOP_FN void fpvos_loop_policy(fpvos_reply_loop *l, uint64_t now, uint32_t mhz, uint32_t state) {
@@ -364,6 +408,7 @@ FPVOS_LOOP_FN void fpvos_loop_policy(fpvos_reply_loop *l, uint64_t now, uint32_t
     }
     if (fpvos_gap_over(&l->gap, halves, bad)) fpvos_loop_ask_key(l);
     const uint32_t wide = fpvos_loop_wide(l, now, mhz, state);
+    fpvos_loop_power(l, now, mhz, bad);
     if (!l->rate.on) return;
     l->rate.forty = wide > 1u && l->width.at[l->width.step] == 40;
     fpvos_rate_width(&l->rate, now, wide, l->passes);
@@ -387,6 +432,14 @@ static inline const uint32_t *fpvos_loop_turn(fpvos_reply_loop *l, uint32_t n, u
     return l->turn[set][t];
 }
 
+/* The parts of a request for the power that the next reply can take, bit i: part i; 0: none. Only where nothing is said of the rate (`rate`) */
+static inline uint32_t fpvos_loop_pwr_parts(fpvos_reply_loop *l, const uint32_t *rate, uint32_t command) {
+    const uint32_t parts = 1u | l->pwr_level << 1;
+    if (!l->pwr_left || rate || l->have_pwr[command] != (1u << FPVOS_SAY_PWR_PARTS) - 1u) return 0u;
+    l->pwr_left--;
+    return parts;
+}
+
 /* The next reply's message */
 static inline void fpvos_loop_next(fpvos_reply_loop *l, volatile uint32_t *msg) {
     const uint32_t n = l->packet, k = l->tail % FPVOS_LOOP_QUEUE;
@@ -396,12 +449,14 @@ static inline void fpvos_loop_next(fpvos_reply_loop *l, volatile uint32_t *msg) 
     const uint32_t *from = ours ? l->asks[l->width_code - 2u] : key ? l->key_msg : some ? l->queue[k] : l->always;
     const uint32_t set = ours || key ? 8u : some ? l->set[k] : 0u;
     const uint32_t *turn = fpvos_loop_turn(l, n, set != 0u);
+    const uint32_t parts = fpvos_loop_pwr_parts(l, turn, set != 0u);
     l->packet = (n + 1u) & 0xffu;
     for (uint32_t i = 0u; i < FPVOS_LOOP_WORDS; i++) {
         uint32_t v = from[i];
         if (i % FPVOS_SLOT_MSG_WORDS >= 2u) {   /* the first two are values, not bits */
             for (uint32_t b = 0u; b < 8u; b++) if (n >> b & 1u) v ^= l->bit[set + b][i];
             if (turn) v ^= turn[i];
+            for (uint32_t b = 0u; i < FPVOS_LOOP_HEAD && b < FPVOS_SAY_PWR_PARTS; b++) if (parts >> b & 1u) v ^= l->pwrs[set != 0u][b][i];
         }
         msg[i] = v;
     }

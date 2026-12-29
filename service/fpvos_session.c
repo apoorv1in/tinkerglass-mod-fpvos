@@ -30,6 +30,7 @@
 #include "tg_contract.h"
 #include "tg_fpvos_contract.h"
 #include "tg_status.h"
+#include "video_dec.h"
 
 #define POLL_MS 100
 #define STOP_MS 45000   /* for the child to put DJI's firmware back */
@@ -366,6 +367,20 @@ static int child_wait(pid_t pid) {
     }
 }
 
+/* The receiver's own programs, the decoder's and the panel's guard, come to us when it is gone. No receiver is started before
+ * they have ended: two decoders at a time can take the goggles down. 0, or -1 if one does not end. */
+#define GONE_MS 10000
+static int leftovers_wait(void) {
+    const int64_t t0 = mono_ms();
+    for (;;) {
+        const pid_t w = waitpid(-1, NULL, WNOHANG);
+        if (w < 0 && errno == ECHILD) return 0;
+        if (w > 0) continue;
+        if (mono_ms() - t0 > GONE_MS) return -1;
+        usleep(5000);
+    }
+}
+
 static const char *end_text(int code) {
     switch (code) {
     case FPVOS_END_RADIO:       return "The radio did not start";
@@ -376,8 +391,6 @@ static const char *end_text(int code) {
     case FPVOS_END_SCREEN:      return "The screen is in use";
     case FPVOS_END_SETTING:     return "Settings changed";
     case FPVOS_END_NO_MODE:     return "No such resolution";
-    case FPVOS_END_MOVED:       return "Changing channel";
-    case FPVOS_END_BIND:        return "Pairing changed";
     case FPVOS_END_DECODER:     return "The video decoder did not start";
     default:                    return "The receiver crashed";
     }
@@ -397,11 +410,14 @@ int cmd_session(int argc, char **argv) {
     }
     log_open();
     fpvos_session_status_on();
+#ifdef __linux__
+    (void)prctl(PR_SET_CHILD_SUBREAPER, 1); /* see leftovers_wait() */
+#endif
 
     (void)left(); /* meant for an earlier one */
     fpvos_setting_hud(assets);
     int ch = fpvos_ch_load(assets);
-    int then = ch; /* the goggles' channel when pairing was asked for */
+    const int then = ch; /* the goggles' channel when pairing was asked for */
     ar8030_picture_mode missing;    /* the resolution the air unit does not have */
     memset(&missing, 0, sizeof missing);
     char name[48];
@@ -411,7 +427,6 @@ int cmd_session(int argc, char **argv) {
     const char *detail = name;
     arhome_pause();
     int code = FPVOS_END_STOPPED, again = 1;
-    int back = -1; /* the channel before a move, until the air unit was heard on the new one */
     while (again && !g_stop) {
         fpvos_session_status("amber", "Starting", detail, "Starting", -1);
         const int64_t t0 = mono_ms();
@@ -425,24 +440,21 @@ int cmd_session(int argc, char **argv) {
             break;
         }
         code = child_wait(pid);
-        if (g_stop) break;
-        again = fpvos_session_again(&policy, code, mono_ms() - t0);
-        detail = code == FPVOS_END_MOVED ? name : end_text(code);
-        const int was = ch;
-        ch = fpvos_ch_load(assets); /* the receiver keeps another when it moved the air unit, or found it there */
-        const int unmoved = code == FPVOS_END_NO_AIR_UNIT && back >= 0;
-        if (unmoved) {
-            printf("session: the air unit is not on CH %d: back to CH %d\n", fpvos_ch_number(ch), fpvos_ch_number(back));
-            fpvos_ch_save(assets, ch = back);
+        if (leftovers_wait() != 0) {
+            printf("session: a program of the receiver does not end: no other is started\n");
+            code = FPVOS_END_DECODER;
+            break;
         }
-        if (code == FPVOS_END_MOVED) back = was;
-        else if (code != FPVOS_END_RADIO && code >= 0) back = -1; /* a start that failed or crashed says nothing */
-        if (code == FPVOS_END_LOST) pair = 0; /* it was heard and has had its replies */
+        if (g_stop) break;
+        /* its decoder kept failing as a program of its own: from now on within the receiver, as before there was one */
+        if (code == FPVOS_END_DECODER) (void)setenv(VIDEO_DEC_ENV, "here", 1);
+        again = fpvos_session_again(&policy, code, mono_ms() - t0);
+        detail = end_text(code);
+        ch = fpvos_ch_load(assets); /* the receiver keeps another when the link moved, or the air unit was found there */
+        /* the receiver has the pairing window: only one that never got going is told to pair again */
+        if ((code != FPVOS_END_RADIO && code != FPVOS_END_STREAM) || mono_ms() - t0 >= 30000) pair = 0;
         if (code == FPVOS_END_NO_MODE) missing = mode;
-        if (code == FPVOS_END_BIND) pair = !pair, then = ch;
-        if (code == FPVOS_END_MOVED) pair = 0; /* only a linked air unit moves */
         snprintf(name, sizeof name, "%sCH %d", pair ? "Pairing on " : "", fpvos_ch_number(pair ? TG_FPVOS_PAIRING_CHANNEL : ch));
-        if (code == FPVOS_END_BIND || code == FPVOS_END_MOVED) detail = name;
         printf("session: the receiver ended with %d: %s%s\n", code, code ? detail : "stopped", again ? ", again" : "");
         fpvos_session_log_cap();
     }

@@ -154,10 +154,19 @@ goggles' 2D engine (`fpvos_enlarge.h`), 2.4 ms a picture. Should that fail, the 
 (for tests: `FPVOS_ENLARGE=900` fails after 900 pictures, `0` does not enlarge). The setting "Camera resolution" passes
 `--video` to a session; if the air unit does not have the mode, the session starts again without it.
 
-**Channel move** (not tried on an air unit). While a session is linked, the channel list offers "Move to CH n": the
-receiver sends the air unit the list of that one channel (`0x29`) and a second later the move (`0x21`), then starts again
-there. The air unit forgets a move when it restarts, and the session stays on the last channel: **Find Air Unit** in the
-HUD's Radio tab tries the listed channels.
+**Channels** (from bkleiner 3b70b1e; host tests pass, not tried on an air unit). The channel moves on the running link,
+without a restart. A chosen channel (HUD "Channel", the list's "Move to CH n", pairing) makes the receiver send the air
+unit the list of that channel (`0x29`) and the move (`0x21`); the modem hears the air unit announce it and goes along at
+the same moment. "Channel Mode" in the HUD, and AUTO and AUTO HOP in the channel list, are new and off by default:
+
+- FIXED (default): the last channel. The air unit is told nothing unless a channel is chosen.
+- AUTO: the receiver listens to the four channels before the link and moves the air unit to a clearly quieter one.
+- AUTO HOP: the air unit changes channels by itself and the modem goes along.
+
+The modem looks for a lost air unit on the other channels only in AUTO and AUTO HOP (`S2_STREAM_F_HOP_SEARCH`). In
+FIXED it stays on the last channel; **Find Air Unit** tries the others. Turning AUTO or AUTO HOP on or off starts the
+session again, once the menu is closed. Only our four channels (5740, 5770, 5805, 5839 MHz) are ever chosen or searched.
+Nothing moves while armed. bkleiner's scan of the other channels at start is not taken.
 
 Recording samples: `FPVOS_JOIN_RING=FILE` keeps the last `FPVOS_JOIN_RING_N` slots (64 KB each) and writes them at the end.
 With `FPVOS_JOIN_RING_BAD=10` it waits for a second in which 10 % of the blocks fail, has the DSP send samples again and
@@ -187,7 +196,9 @@ correction passes a half burst at each step. `passes=` in the status line is the
   and GT Pro (up to 4 W). Only the P1 Air with `kestrel-air` has been tried.
 - **TX Power on the HUD** is what the air unit measures, not the setting. A reading up to 1 dB over the level set reads as
   that level (a P1 at 150 mW reads 21.1 to 22.0 dBm, and 22 is 200 mW in fpvOS's table).
-- **Bind** is refused while armed, and for 30 s after a link that was armed is lost. **Record on Arm** asks a start that
+- **Bind** is refused while armed, and for 30 s after a link that was armed is lost. It and most link changes no longer close the
+  screen ("A new link in the running program" in architecture.md). Host tests cover the window and the menu row only; loading
+  the radio a second time in one program has not run on goggles yet, N3 or G3. **Record on Arm** asks a start that
   nothing came of again, four times in all, 2 s apart.
 - **Receive gain.** Next to the air unit the stock gain compresses its bursts. The bridge sets the gain of antennas 0 and 1,
   each by itself, from the radio's own power reading of each ms (`include/fpvos_rx_gain.h`), only between two bursts and
@@ -326,6 +337,21 @@ A new instruction in a kernel is right only once the kernel itself ran on the go
 (337 of 5,178), 5 MHz 1 of 3,562 (9), 20 MHz 5 of 3,932. A pass with its check takes 11.6 us at MCS 8 (some 18 to 20), and about as much at MCS 10. `BURST_PASS_US` is still 20: until it is lowered the time saved is not used for more passes.
 
 ## Open items, in order
+
+**Stripe guard (beta.22, installed on the N3, not yet checked there).** On 2026-12-29 a saved "Strips 3" was not used at
+start: a mark left by one unfinished try on 2026-12-28 blocked it, and nothing on screen said so. 3 strips had worked
+before; the log of the unfinished run was lost. The guard now needs two such tries, ends a try after 10 s at the latest,
+keeps that run's log and says "FAILED, OFF" in the menu (architecture.md). Check: choose 3, leave, open again.
+
+**Smaller files (beta.21).** HUD fonts, OSD font and background picture are stored gzipped and read through zlib, which is
+linked in (tinkerglass does not allow the system's). 3.6 MB to 0.66 MB; the HUD drawn on a PC is unchanged.
+
+**Video restarts without the program restarting (beta.20, not tried in the app on the goggles).** The decoder is a
+process of its own ([architecture.md](architecture.md), "Video Decoder"). Tried on the N3 with a test program
+(`tools/n3_split_test.c`), without a link or our display running: passing buffers, decode times about as in one process,
+and a new decoder 92 to 105 ms after ending the old one. Check in a session: change Video Mode, Strips and Picture Size
+(the picture dims, no program restart, `join: video:` and `video_out: the decoder's program again` in the log), change
+two at once, leave with BACK and Select Aircraft, and that the goggles never restart.
 
 **Dynamic HUD panels go on past the screen's edges (beta.16, not tried on the goggles).** While Dynamic HUD is on, the
 panels are drawn 320 px past each side and 96 rows past the foot (`fpvos_layers.h`), so that a panel moved
@@ -778,6 +804,27 @@ bytes), which then failed its checksum: the last good screen stayed, or none cam
     recordings stay the same within the noise. `test/ar8030_burst_fade.c` is the tool.
     To do: `join --width=20 --mcs=8`, then `--width=40` on the goggles, failed half bursts, passes and overruns (against the build before it, as the switch is gone); then in flight.
     Open: a signal that is weak because of distance, not of our gain. To look at there: hunting between two rates, and the longest DSP job.
+    **Automatic power of the air unit** (2026-12-27, `fpvos_air_pwr.h`; **never on the goggles**). How it works: architecture.md, "Higher layers".
+    *Measured before:* peaks squashed by 0.30 to 0.35 at full power on both P1s, some 0.03 at 13 dBm. Nothing reliable in between.
+    *Tested on the host:* the request's bytes are the same as Open8030's own code makes for 9 to 39 dBm, and its rule gives the level asked for however often it is said. The AP's reply is bit for bit
+    the one made in full. Fade, close range, lost requests, a new link, heat, fixed level, no hunting: `test/fpvos_air_pwr_test.c`.
+    *Simulated:* C model with the recorded channels, MCS 8, 16 s each, one seed. Passes a half burst at 19 dBm / 22 dBm / automatic (that one begins at 22):
+
+    | Way | 20 MHz, now | 20 MHz, tone by tone | 40 MHz, now | 40 MHz, tone by tone |
+    |---|---|---|---|---|
+    | near | 0.03 / 4.2 / 0.9 | 1.2 / 8.9 / 2.5 | 0.06 / 1.9 / 0.5 | 0.2 / 3.2 / 0.7 |
+    | middle | 0.4 / 5.6 / 1.6 | 2.8 / 11.2 / 5.0 | 14.0 / 11.3 / 11.5 | 1.6 / 6.2 / 2.5 |
+    | far | 20.2 / 16.9 / 16.9 | 18.2 / 16.5 / 16.5 | 39.4 / 27.9 / 27.9 | 26.5 / 17.3 / 17.3 |
+    | fades | 5.1 / 7.2 / 5.9 | 5.7 / 11.2 / 8.8 | 11.1 / 8.9 / 8.4 | 6.6 / 7.2 / 6.2 |
+    | 17 dB less at once | 13.0 / 10.6 / 9.0 | 12.5 / 13.3 / 10.1 | 34.3 / 15.1 / 14.4 | 15.6 / 11.9 / 10.8 |
+
+    "Now" is main's combining with the squashing undone, "tone by tone" is PR 13's. Half bursts lost: none, but in the last row. There 19 dBm loses 18.9 % at 40 MHz (now), and **automatic loses some too**:
+    0.42 % at 40 MHz both ways, 0.05 % at 20 MHz (now), where 22 dBm loses none. It is one gap of some 45 ms until the air unit is back at full power.
+    *Assumed:* 1 dB less from the air unit is 1 dB less here; the amplifier's curve between 13 and 22 dBm; four recorded channels stand for all at 40 MHz. The thresholds are from the P1, not tried for others.
+    *Its highest level by the model* (2026-12-27, host tests only, nothing live): "Up to 500 mW" on a P1 now counts as 23 dBm, not 26. To see in the log: "air unit: BETAFPV P1 Air, up to 22 dBm" within 2 s of the link.
+    To do, on both P1s (they differ), with a fan and short runs: `FPVOS_AIR=1 join --air-power=DBM` (bench: holds one level; the setting must be "Up to" a higher one) at 13, 16, 18, 20, 22: does it take
+    the request, squashing and passes at each; then automatic with a fade and a recovery. Before any install the transmitter checks of PR 11.
+    1, 2 and 4 W air units are not in the menu: the model has to be read first, and someone has to test it.
 
 ## Bench rules
 

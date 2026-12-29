@@ -37,7 +37,7 @@ extern "C" {
 #define AR8030_CMD_CAM_LOCK   0x46u /* u8 on, u32 frame (us x 256), u32 capture time on the grid (us), its own clock */
 #define AR8030_CMD_CONFIG    0x10u /* payload: AR8030_CONFIG_LEN bytes, ar8030_build_config() */
 #define AR8030_CMD_KEYFRAME  0x20u
-#define AR8030_CMD_MOVE      0x21u /* payload: 0, 0, u32 LE kHz. It is not kept over a restart */
+#define AR8030_CMD_MOVE      0x21u /* payload: 1: it hops by itself, else 0; 0; u32 LE kHz. It is not kept over a restart */
 #define AR8030_CMD_CHAN_LIST 0x29u /* payload: u32 LE kHz each, the channels it may move to */
 #define AR8030_CMD_POWER     0x22u /* payload: u16 LE mW, one of its levels. It is kept there */
 #define AR8030_CMD_STANDBY   0x23u /* payload: 1 = low power while disarmed, 0 = not. It is kept there */
@@ -84,6 +84,7 @@ typedef struct {
     int      temp_c;    /* AR8030_NO_TEMP if invalid */
     uint16_t power;     /* configured power setting */
     float    dbm;       /* smoothed TSSI dBm, 0 if unreported */
+    uint8_t  dbm4;      /* the last one as it came, 1/4 dBm */
     int8_t   low_power; /* 1 = standby/low-power, 0 = normal, -1 = unknown */
     int8_t   camera_off; /* 1: it has switched its camera off for the heat, 0: not, -1 = unknown */
     int8_t   low_setting; /* 1: its setting is low power while disarmed, 0: not, -1 = unknown (type 4, every 2 s) */
@@ -124,6 +125,7 @@ typedef struct {
     uint8_t  serial_live; /* the reader's: frames came since it last looked */
     uint32_t serial_fps, serial_bps; /* the reader's: frames and bytes in its last second */
     uint64_t count;
+    uint32_t models;     /* so often its info named the model */
 } ar8030_air_report;
 
 /* The air unit's project number, as fpvOS has them (kestrel-gnd system/air/power.hpp). The P1 Air has none of its own:

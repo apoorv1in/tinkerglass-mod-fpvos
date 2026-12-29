@@ -31,6 +31,7 @@ Goggles Linux SoC, fpvos_view
   fpvos_reply.c       a reply's coding; fpvos_link.h: what it says
   ar8030_stream.c     H.265 records -> access units
   video_out.c         VC8000D hardware decoder -> video plane
+  video_dec.c         the decoder as a program of its own (`fpvos_view decoder`)
 ```
 
 - `channels.c` is the channel list, opened from the menu. It runs `fpvos_view session`, which runs `fpvos_view join`, the
@@ -46,15 +47,15 @@ Goggles Linux SoC, fpvos_view
 
 ### Session
 
-`fpvos_session.c` is a supervisor with `join --session` as its child. Two processes, because the hardware decoder cannot
-be closed within one, and a crash of the receiver must not leave our firmware on the radio.
+`fpvos_session.c` is a supervisor with `join --session` as its child, because a crash of the receiver must not leave our
+firmware on the radio. `join` in turn starts the hardware decoder as a child of its own (see "Video Decoder"), because a
+decoder cannot be closed within a process.
 
 - **Lock.** `run/fpvos/view.lock` is held by the supervisor and, inherited, by the child. So it is free only when neither
   runs. The bench commands that use the radio take it too. None of them starts while Analog, OpenOFDM or
   Raven (the mod, or the standalone one) holds its own lock, or while `run/fpvos/flying` says that an O4 aircraft is armed.
   None of the three looks at our lock.
-- **Air unit away.** `join` ends after 5 s without a burst, or 30 s without a first one, and is started again, which
-  loads the radio anew. After 4 failures of the radio in a row, or crashes, the session gives up.
+- **Air unit away.** After 5 s without a burst, or 30 s without a first one, `join` loads the radio anew and listens again. After 4 failures of the radio in a row, or crashes, the session gives up.
 - **Start and stop.** The FPVOS row (`aircraft.c`) starts the last channel, or opens the channel list while a session runs;
   it has the tick meanwhile.
   Choosing another aircraft writes `run/fpvos/leave`, on which the supervisor ends the session; so does the list before
@@ -64,6 +65,13 @@ be closed within one, and a crash of the receiver must not leave our firmware on
   pairing mode; from then on as with any paired one. Air units pair on CH 11 (table index 15) only. Its row on the mod's page has
   to stay behind Channels (`priority`): the Select Aircraft row opens the first one. We pair with an address made from the
   goggles' chip serial (`fpvos_ground.h`), so it is the same after our files are gone; a `pair` file from before keeps its own.
+- **A new link in the running program.** Bind and its end, a lost air unit, none heard, another "Max Bandwidth" and another
+  "Channel Mode" start only the link anew (`join_relink`, `fpvos_join.c`): DJI's radio and ours are loaded again as at a
+  start, or only the channel is changed if nothing was sent yet. Screen, decoders, HUD, menu and recorder stay up. If the radio
+  does not come up the program ends and the supervisor starts it again. Another resolution, Strips, Picture Size or a DVR
+  source that changes the strips restarts only the video (see "Video Decoder"). **Bind** in the HUD's menu (RADIO, with no air unit linked) opens a window of 120 s (`fpvos_bind.h`), as
+  kestrel-gnd does: it counts down, a second press closes it, and the result shows for 6 s. If nothing is found the goggles
+  go back to their channel and air unit.
 - **Screen.** DJI's UI stays, without what it shows of an O4 link, and the goggles stay awake (`stock_osd.c`). All
   buttons are DJI's, BACK too, as with Analog: a session ends from Select Aircraft only.
 - **Camera stream recorder** (`service/fpvos_streamrec.c`), the other choice of the Recorder setting: the air unit's
@@ -236,23 +244,44 @@ for a reply's data takes up to 2.7 ms, so it has to count back over blocks it di
 must look again at once. It must not sleep: a tick is as long as a block and locked to it, so the pointer is at the same
 place each time.
 
+### Video Decoder
+
+The decoder is a process of its own (`video_dec.c`). The picture and stream buffers are `join`'s, passed to it once
+(`SCM_RIGHTS`); what goes over the socket (`SOCK_SEQPACKET`) afterwards says which buffer to decode or to show.
+
+- **Restart of the video** (`join_video_again`). Another Video Mode, Strips, Picture Size or DVR source, pictures of a new
+  size, and a decoder that failed end only this process. Screen, link, HUD, menu and recorder go on. The last picture
+  stays, slightly dimmed with "Applying..." (`fpvos_apply.h`), and the new video comes out of the dark. Settings changed
+  in the menu are applied together when it is closed, and not while armed.
+- **Never two at once.** The old process is gone before the new one starts, and the supervisor, as subreaper, waits for
+  a decoder left behind by a `join` that ended before it starts another: DJI's `vc_decoder` has panicked the kernel when
+  decoders overlapped.
+- **If it fails.** More than 3 failures, each within 60 s of the one before, end the run. The supervisor then starts `join`
+  with `FPVOS_DECODER=here`: the decoder within `join`, as before, where every change above starts the program again. The
+  same happens on a system without the calls for passing buffers.
+
 ### Stripes and Refresh Sync
 
 **Stripes.** The air unit can send a picture as several strips, each decoded by a decoder of its own, so decoding starts
 before the whole picture is here. A session feeds one kind of decoder only (`fpvos_strips_gate.h`): DJI's `vc_decoder`
 has panicked the kernel when a decoder began its first picture while another had already decoded. With strips chosen,
-whole pictures are held back for up to 5 s until strips come; if they stop coming, the session starts anew.
-The camera stream recorder takes whole pictures only, so a change of the DVR source also starts anew when strips are
-chosen.
+whole pictures are held back for up to 5 s until strips come; if they stop coming, the video starts anew.
+The camera stream recorder takes whole pictures only, so a change of the DVR source also restarts the video when strips
+are chosen.
 
 **Armed.** Nothing chosen takes the video or the air unit away: the menu greys out Video Mode, Aspect Ratio, Channel,
 Max Bandwidth and the DVR source, and a restart asked for elsewhere (tinkerglass's settings, the channel list) waits
 for disarming. A link lost while armed counts as armed.
 
-**When something goes wrong.** A decoder that does not start ends the run, and after four such runs the session gives
-up and says so. Pictures of another size than the decoders were set up for start it anew. Strips that did not end well
-stay off until another number is chosen. An air unit not heard for 30 s on the channel it was told to move to is looked
-for on the one before.
+**When something goes wrong.** A decoder that does not start, or ends, is started again ("Video Decoder"); after four
+runs ended by the decoder the session gives up and says so. Pictures of another size than the decoders were set up for
+restart the video. A number of strips is marked while it is tried: until the
+first joined picture, or 10 s. A mark left behind keeps the log of that run as `fpvos.log.strips`. After two such tries in
+a row (a crash, or the goggles switched off in that time), or a decoder failure that was seen, it stays off until another number
+is chosen, and the menu shows it as "FAILED, OFF".
+
+**Changing channel** (`join_place`, `fpvos_channels.h`, `fpvos_hop.h`). The air unit announces a change in its burst
+headers; the modem sets the radio to it at the same burst and the service takes the new channel from the slot's report.
 
 **Refresh Sync** (`fpvos_lead.h`). The screen's timing is left alone. From each picture's capture time and the time it was
 ready, the goggles work out a frame length and a capture time and ask the air unit to hold its camera to them
@@ -491,3 +520,21 @@ is too high (45 in the first session, with 3 damaged pictures).
   setting (`0x23`) is off, and disarmed and hot (from 95 C until under 87 C) also then. Type 5 says about 4 times a second whether it does,
   type 4 every 2 s what is set. In a session we ask for the mod's settings when the reports name others, 3 times at most. Going to low
   power or leaving it is shown in DJI's own message box (`stock_osd_say()`), below any message of DJI's.
+  The setting is a fixed 25 mW or "Up to" 100, 200 or 500 mW (kestrel-air's levels 101, 201, 501), 200 if nothing is set. The air unit
+  keeps it, so **the first link can change what the air unit had**. The control loop never sends `0x22`.
+  How far that goes depends on the model, which kestrel-air says every 2 s in type 0x50 (text, `model=BETAFPV P1 Air`; up to 1 kB, gathered from several packets, CRC-32C): Ascent Lite 19 dBm, P1 23, Lite+ 26, Draco 28. The GT Pro
+  has 2 dB less by the same name (two antennas). The lower of that and the setting is the highest level we count on (`fpvos_air_most()`). A model we do not know counts as having the setting, and the readings show if not.
+- **How strong it sends within that** (`fpvos_air_pwr.h`, on the AP, every 50 ms, after rate and width). At full power the amplifier
+  squashes the signal's peaks. While the signal is strong we ask for less, at most 2 dB at once, down to 16 dBm; when it gets
+  weaker, or three half bursts are lost within 0.5 s, for the highest level at once. The measure is the signal over the noise before the burst, all antennas
+  together. How squashed it arrives is not used.
+  - The request is control message 8 with TTL 1, sub-type 6: `6 | dBm << 4 | direction << 12`. Direction "up" to a level the air unit already has makes it go 1 dB
+    further, so a repeated one would climb. "Down" takes the level as it is, also a higher one, so all of ours say that.
+  - It stands in the header where the rate request stands, and only in replies that say nothing of the rate. So it never delays that one. A request for less goes
+    into 3 replies, one for more into 6. The host sends 14 patterns once (`FPVOS_SAY_PWR_AT`), the AP puts the level together itself.
+  - No less within 3 s of asking for more (longer each time if half bursts got lost within 10 s of a step down), nor within 1 s of another rate or width. None at 5 MHz: full power there.
+  - The air unit announces its level in a control message we cannot read. The host passes on the reading in type 5 (1/4 dBm, up to 1.5 dB off on a P1). If it is more than 2 dB from what we
+    asked for, it is taken as right. Three short answers in a row: it has no more, or is hot (kestrel-air allows 20 dBm then). That counts as its highest level until it says more, and we ask for all of it every 10 s only.
+    "All of it" is always said a second time 0.8 s later: with 2 dB missing the reading would not show that it got lost. Three times no change at all: we stop asking.
+  - None while it is in low power, or when its reports name another setting than ours. After a lost link both sides are at the highest level again.
+  - Each request is in the log ("air unit's power:") with the reason, both levels, the signal, the passes since the last change and the reading.

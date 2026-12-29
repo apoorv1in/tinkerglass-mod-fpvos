@@ -172,6 +172,22 @@ static void test_rate(void) {
         assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_RATE, FPVOS_SAY_RATE_AT(rate, set & 1u, set >> 1), ++no)) == 1u);
     }
     for (uint32_t i = 0u; i < FPVOS_SAY_RATE_SETS; i++) assert(l.have[i] == (1u << FPVOS_RATES) - 1u);
+    for (uint32_t at = 0u; at < 2u * FPVOS_SAY_PWR_PARTS; at++) { /* and for the air unit's power */
+        const uint32_t part = at % FPVOS_SAY_PWR_PARTS, command = at / FPVOS_SAY_PWR_PARTS;
+        fpvos_link a = k, b;
+        if (command) a.key_left = 1u;
+        b = a;
+        a.dbm = part ? 1 : 0;
+        b.dbm = part ? 1 + (1 << (part - 1u)) : 1;
+        assert(fpvos_link_message(&a, 1u, -493312.5, 500.0f, want) == 0);
+        assert(fpvos_link_message(&b, 1u, -493312.5, 500.0f, l.in) == 0);
+        for (uint32_t i = 0u; i < FPVOS_LOOP_WORDS; i++) {
+            l.in[i] ^= want[i];
+            assert(i < FPVOS_LOOP_HEAD || !l.in[i]); /* all of it is in the header */
+        }
+        assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_RATE, FPVOS_SAY_PWR_AT(part, command), ++no)) == 1u);
+    }
+    assert(l.have_pwr[0] == 127u && l.have_pwr[1] == 127u && l.have[0] == (1u << FPVOS_RATES) - 1u);
 
     uint32_t w[FPVOS_WORDS_HEAD / 4u] = { 4u, 0u, 4u }; /* MCS 8 */
 #define HALF(passes, fails) do { \
@@ -469,8 +485,59 @@ static void test_rate(void) {
     for (int j = 0; j < 20; j++) HALF(0u, 500u);
     LOOK();
     assert(l.rate.target == fpvos_rate_index(5) && l.ask_left == FPVOS_RATE_RUN && l.falls == falls);
+    /* The air unit's power, as we would ask for it: never in a reply that asks for the rate or names it, nor in place of one */
+    for (int command = 0; command < 2; command++) {
+        fpvos_link q = k;
+        q.mcs = 5;
+        if (command) { /* and next to a command */
+            fpvos_link y = q;
+            y.mcs = FPVOS_LINK_NO_MCS;
+            q.key_left = y.key_left = 100u;
+            assert(fpvos_link_message(&y, 0u, -493312.5, 500.0f, l.in) == 0);
+            assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_COMMAND, 20u, ++no)) == 1u);
+        }
+        l.ask_left = FPVOS_RATE_RUN;
+        l.pwr_level = command ? 16u : 22u;
+        l.pwr_left = 4u;
+        int asked = 0, powers = 0;
+        for (int i = 0; i < 20; i++) {
+            const uint32_t left = l.pwr_left, tells = l.packet & 1u;
+            q.mcs_left = l.ask_left;
+            q.dbm = left ? 1 + (int)l.pwr_level : 0;
+            asked += l.ask_left != 0u;
+            const int free = !l.ask_left && !tells;
+            SAYS(q);
+            assert(l.pwr_left == left - (left && free));
+            powers += l.pwr_left != left;
+        }
+        assert(asked == (int)FPVOS_RATE_RUN && powers == 4 && !l.pwr_left);
+    }
+    l.have_pwr[0] = 63u; /* a part has not come: nothing is asked */
+    l.pwr_left = 4u;
+    for (uint32_t i = 0u; i < 4u; i++) fpvos_loop_next(&l, got);
+    assert(l.pwr_left == 4u);
+    l.have_pwr[0] = 127u;
+    l.pwr_left = 0u;
+    /* It is the loop that decides, once the host has said how far it may go; a login ends it */
+    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_AIR_MOST, 22u, ++no)) == 1u);
+    LOOK();
+    assert(l.pwr.on && l.pwr.is == 22 && !l.pwr_left);
+    for (n = 0; !l.pwr_left; n++) {
+        assert(n < 200);
+        for (uint64_t t = l.now; t < l.now + 50000u; t += 5600u) fpvos_pwr_burst(&l.pwr, t, 320);
+        mhz = 20u;
+        LOOK();
+    }
+    assert(l.pwr_level == 20u && l.pwr_left == FPVOS_PWR_DOWN_TIMES);
+    assert(FPVOS_PWR_REPORT(l.pwr.is, l.pwr.asked, l.pwr.why, l.pwr.requests, l.pwr.last / 10) == (20u | 20u << 6 | 1u << 12 | 1u << 16 | 32u << 24));
+    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_AIR_FIXED, 17u, ++no)) == 1u);
+    LOOK();
+    for (n = 0; n < 40; n++) LOOK();
+    assert(l.pwr_level == 17u && l.pwr_left == FPVOS_PWR_UP_TIMES);
+    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_AIR_SAID, 91u, ++no)) == 1u && l.pwr.is == 22); /* it says 22.75 dBm: it has not heard us */
+    mhz = 5u;
     /* a login: no rate is spoken of until the host says that it is over */
-    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_STOP, 0u, ++no)) == 1u && !l.ask_left);
+    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_STOP, 0u, ++no)) == 1u && !l.ask_left && !l.pwr_left);
     assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_GO, 1u, ++no)) == 1u);
     for (uint32_t i = 0u; i < 4u; i++) SAYS(k);
     LOOK();
@@ -648,8 +715,9 @@ static void test_link(void) {
 
     /* a move: the list of the one channel, then the move, 5805 MHz */
     for (int move = 0; move < 2; move++) {
-        if (move) fpvos_link_ask_move(&l);
-        else fpvos_link_ask_list(&l, 5805000u);
+        const int khz[1] = { 5805000 };
+        if (move) fpvos_link_ask_move(&l, 5805000u, 0);
+        else fpvos_link_ask_channels(&l, khz, 1);
         for (int i = 0; i < 9; i++) {
             const size_t n = fpvos_link_next(&l, &seq, packet, ctl);
             assert(n && open8030_mac_parse(packet, n, &p) == 0 && p.payload_count == (i < 8));

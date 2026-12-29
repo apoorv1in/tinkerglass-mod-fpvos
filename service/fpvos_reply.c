@@ -106,6 +106,14 @@ void fpvos_reply_ctl_rate(uint8_t msg[7], int mcs, int ask) {
     msg[0] = open8030_phy_ctrl_check(msg);
 }
 
+/* Command 8, sub-type 6, to be done at once (time to live 1), for slot 0. "Down" (2) takes the level as it is: fpvos_air_pwr.h */
+void fpvos_reply_ctl_power(uint8_t msg[7], int dbm) {
+    const uint32_t word = 6u | (uint32_t)dbm << 4 | 2u << 12;
+    const uint8_t m[7] = { 0u, 0x18u, 0x08u, (uint8_t)word, (uint8_t)(word >> 8), 0u, 0u };
+    memcpy(msg, m, 7u);
+    msg[0] = open8030_phy_ctrl_check(msg);
+}
+
 /* 28 PHY bits, the control message, CRC-16; then 0, 1, 0, 1, ... instead of zeros, which are not sent */
 static void header_info(uint8_t seq, const uint8_t ctl[7], uint8_t info[12 * HDR_Z]) {
     for (int i = 0; i < 12 * HDR_Z; i++) info[i] = i >= HDR_SENT ? i & 1 : 0;

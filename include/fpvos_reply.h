@@ -38,6 +38,8 @@ void fpvos_reply_gold(uint8_t identity, uint32_t at, uint8_t *bits, size_t n);
 void fpvos_reply_ctl_none(uint8_t msg[7]);
 /* `ask`: request MCS `mcs` from the air unit; else what stays there after it is given. */
 void fpvos_reply_ctl_rate(uint8_t msg[7], int mcs, int ask);
+/* Ask the air unit to send at `dbm` from now on, 0..63 (it takes 9 to 39). It does not keep that (fpvos_air_pwr.h). */
+void fpvos_reply_ctl_power(uint8_t msg[7], int dbm);
 
 /* Code bits as sent, 1 = turned over. `seq` is the packet's number, also in `packet` (open8030_encode_dev_packet).
  * Returns 0, or -1 if the packet is too long. Makes its tables on first use, as fpvos_reply_wave() does. */

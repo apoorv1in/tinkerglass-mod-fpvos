@@ -28,7 +28,7 @@
 #define STOP_WAIT_S 60
 #define NOTE_WAIT_S 5
 
-enum { DO_NOTHING = 0, DO_WATCH, DO_PAIR, DO_MOVE };
+enum { DO_NOTHING = 0, DO_WATCH, DO_PAIR, DO_MOVE, DO_MODE };
 
 static char g_data[256], g_lock[320], g_leave[320], g_status[320];
 
@@ -45,7 +45,7 @@ static const char *status_text(int on) {
     return text;
 }
 
-/* Pick something: DO_*, and the channel in *ch. The status, the readings and "on air" are as in the Analog mod's list. */
+/* Pick something: DO_*, and the channel (DO_MODE: FPVOS_CH_AUTO or FPVOS_CH_HOP) in *ch. The status, the readings and "on air" are as in the Analog mod's list. */
 static int list(tg_ui *ui, int *ch) {
     int sel = 1 + fpvos_ch_row(*ch);
     for (;;) {
@@ -53,8 +53,10 @@ static int list(tg_ui *ui, int *ch) {
         if (on) *ch = fpvos_ch_load(g_data);    /* the session may have found the air unit on another */
         char label[FPVOS_NCH][32], now[16];
         char mlabel[FPVOS_NCH][40];
-        int move[2 * FPVOS_NCH + 2];                /* by row: the channel to move the air unit to, 0: none */
-        tg_ui_item it[2 * FPVOS_NCH + 2];
+        int move[2 * FPVOS_NCH + 6];                /* by row: the channel to move the air unit to, 0: none */
+        tg_ui_item it[2 * FPVOS_NCH + 6];
+        const int chosen = fpvos_ch_chosen(g_data);
+        int auto_row = -1;                          /* AUTO's row; AUTO HOP's is the next */
         int n = 0;
         memset(it, 0, sizeof it);
         memset(move, 0, sizeof move);
@@ -64,6 +66,12 @@ static int list(tg_ui *ui, int *ch) {
             const int last = FPVOS_CH[i].index == *ch;
             it[n++] = (tg_ui_item){ .label = label[i], .kind = TG_ITEM_ACTION,
                                     .tag = !last ? NULL : on ? "on air" : "last" };
+        }
+        if (TG_S2DSP_TX_LIVE) {                 /* both tell the air unit */
+            it[n++] = (tg_ui_item){ .label = "Or have it chosen", .kind = TG_ITEM_HEADER };
+            auto_row = n;
+            it[n++] = (tg_ui_item){ .label = "AUTO   a quiet channel", .kind = TG_ITEM_ACTION, .tag = chosen == FPVOS_CH_AUTO ? "on" : NULL };
+            it[n++] = (tg_ui_item){ .label = "AUTO HOP   the air unit hops", .kind = TG_ITEM_ACTION, .tag = chosen == FPVOS_CH_HOP ? "on" : NULL };
         }
         if (on && TG_S2DSP_TX_LIVE) {           /* telling the air unit takes a link, and transmit */
             it[n++] = (tg_ui_item){ .label = "Move the air unit and follow it", .kind = TG_ITEM_HEADER };
@@ -95,6 +103,10 @@ static int list(tg_ui *ui, int *ch) {
         if (sel >= 1 && sel <= FPVOS_NCH) {
             *ch = FPVOS_CH[sel - 1].index;
             return DO_WATCH;
+        }
+        if (auto_row >= 0 && (sel == auto_row || sel == auto_row + 1)) {
+            *ch = sel == auto_row ? FPVOS_CH_AUTO : FPVOS_CH_HOP;
+            return DO_MODE;
         }
         if (sel > 0 && sel < n && move[sel]) {
             *ch = move[sel];
@@ -159,8 +171,11 @@ int main(int argc, char **argv) {
             return tgc_write_str(path, text) != 0;
         }
         snprintf(path, sizeof path, "%s/" TG_FPVOS_CONF_FILE, g_data);
-        snprintf(text, sizeof text, "channel=%d\n", ch);
-        if (tgc_write_str(path, text) != 0) return 1;
+        if (what == DO_MODE) fpvos_ch_choose(g_data, ch); /* the last channel stays */
+        else {                                  /* a channel that was picked is stayed on */
+            snprintf(text, sizeof text, "channel=%d\n", ch);
+            if (tgc_write_str(path, text) != 0) return 1;
+        }
     }
     char mod[256], bin[300];
     snprintf(mod, sizeof mod, "%s/mods/fpvos", fpvos_current_dir());

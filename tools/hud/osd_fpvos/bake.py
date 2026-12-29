@@ -5,6 +5,7 @@ with pycairo; letters come from the outlines of Chakra Petch SemiBold.
     g++ -std=c++17 -I. -I<kestrel-gnd> -include cmath -o glyphs main.cpp <kestrel-gnd>/msp/betaflight_glyphs.cpp
     python bake.py glyphs        (with --wsl <distro> before it when glyphs is a WSL program)
 """
+import gzip
 import os, struct, subprocess, sys, cairo
 TTF = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'service', 'hud_font', 'ChakraPetch-SemiBold.ttf')
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'assets', 'osd_fpvos.bin')
@@ -77,5 +78,5 @@ for code in range(256):
                 r, g, b = (min(255, c * 255 // a) for c in (r, g, b))
             q = [(c * 15 + 127) // 255 for c in (a, r, g, b)]
             pixels += struct.pack('<H', q[0] << 12 | q[1] << 8 | q[2] << 4 | q[3] if q[0] else 0)
-open(OUT, 'wb').write(b'FOSD' + struct.pack('<I', 54) + b''.join(index) + pixels)
+open(OUT, 'wb').write(gzip.compress(b'FOSD' + struct.pack('<I', 54) + b''.join(index) + pixels, 9, mtime=0))  # read through zlib
 print(len(cells), 'cells,', os.path.getsize(OUT), 'bytes')

@@ -92,7 +92,9 @@ static void test_say(void) {
     step(on, 1);
     assert(say == FPVOS_AIR_SAY_LOW);
     quiet(on, 5);
-    r.temp_c = 97;                                                      /* hot: it was at low power before */
+    r.temp_c = 97;                                                      /* hot: it was at low power before, so only that */
+    step(on, 1);
+    assert(say == FPVOS_AIR_SAY_WARM && value == 97);
     quiet(on, 5);
     r.low_power = 0;                                                    /* armed */
     step(on, 1);
@@ -130,6 +132,41 @@ static void test_say(void) {
     quiet(on, 5);
     fresh(-1, -1, 200, 50);
     quiet(on, 10);
+}
+
+/* The setting, and how far the modem may go with it */
+static void test_most(void) {
+    assert(fpvos_air_parse("25 mW", 7) == 25 && fpvos_air_parse("Up to 100 mW", 7) == 101 && fpvos_air_parse("Up to 200 mW", 7) == 201);
+    assert(fpvos_air_parse("Up to 500 mW", 7) == 501 && fpvos_air_parse("200 mW", 7) == 201 && fpvos_air_parse("Keep", 7) == 7 && fpvos_air_parse("", 7) == 7);
+    const fpvos_air_want w201 = { 201, 1 }, w25 = { 25, 1 }, keep = { 0, 1 };
+    fresh(0, 1, 201, 50);
+    assert(fpvos_air_most(&a, &w201, &r) == 22 && !fpvos_air_most(&a, &w25, &r) && !fpvos_air_most(&a, &keep, &r));
+    r.power = 200;                                                      /* a fixed one: it has not taken ours */
+    assert(!fpvos_air_most(&a, &w201, &r));
+    r.power = 25;
+    assert(!fpvos_air_most(&a, &w25, &r));
+    fresh(1, 1, 201, 50);                                               /* low power, or it does not say */
+    assert(!fpvos_air_most(&a, &w201, &r));
+    r.low_power = -1;
+    assert(!fpvos_air_most(&a, &w201, &r));
+    /* By its model, once it has said that in this link */
+    static const struct { const char *model; int m101, m201, m501; } k[] = { { "BETAFPV P1 Air", 19, 22, 23 }, { "Ascent Lite", 19, 19, 19 },
+        { "Ascent Lite+", 19, 22, 26 }, { "Ascent GT Pro 4W", 17, 20, 24 }, { "HGLRC Draco A2 Pro Air", 19, 22, 26 }, { "Something new", 19, 22, 26 } };
+    const fpvos_air_want w101 = { 101, 1 }, w501 = { 501, 1 };
+    for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) {
+        fresh(0, 1, 501, 50);
+        a.models = r.models = 3u;
+        snprintf(r.model, sizeof r.model, "%s", k[i].model);
+        assert(fpvos_air_most(&a, &w501, &r) == 26);                    /* that was the last link's */
+        r.models++;
+        assert(fpvos_air_most(&a, &w501, &r) == k[i].m501);
+        r.power = 201;
+        assert(fpvos_air_most(&a, &w201, &r) == k[i].m201);
+        r.power = 101;
+        assert(fpvos_air_most(&a, &w101, &r) == k[i].m101);
+        step(w101, 0);                                                  /* no link: forgotten */
+        assert(a.models == r.models && fpvos_air_most(&a, &w101, &r) == 19);
+    }
 }
 
 static void test_text(void) {
@@ -175,6 +212,7 @@ int main(void) {
     test_warm();
     test_ask();
     test_say();
+    test_most();
     test_text();
     test_link();
     printf("fpvos_air_test: OK\n");

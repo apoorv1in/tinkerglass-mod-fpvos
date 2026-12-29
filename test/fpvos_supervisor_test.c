@@ -64,7 +64,7 @@ static int receiver(void) {
         snprintf(p, sizeof p, "%s/" TG_FPVOS_CONF_FILE, getenv("TG_DATA_DIR"));
         FILE *f = fopen(p, "w");
         assert(f && fputs("channel=24\n", f) >= 0 && fclose(f) == 0);
-        return FPVOS_END_MOVED;
+        return FPVOS_END_SETTING;
     }
     if (step == 'N') return FPVOS_END_NO_AIR_UNIT;
     return step == 'L' ? FPVOS_END_LOST : FPVOS_END_STOPPED;
@@ -154,19 +154,13 @@ int main(int argc, char **argv) {
     g_pair = 0;
     f = fopen(p, "w"); /* a channel the list does not have: the default */
     assert(f && fputs("channel=3\n", f) >= 0 && fclose(f) == 0);
-    /* moved to CH 24, then the air unit goes away: the last channel stays */
+    /* the receiver keeps CH 24 (the link moved), then the air unit goes away: the last channel stays */
     setenv("TEST_CHANNEL", "15,24", 1);
     pid = start("MLLS");
     until("jlsjlsjlsjl");
     kill(pid, SIGTERM);
     assert(end(pid) == 0 && !strcmp(events(), "jlsjlsjlsjls"));
-    assert(remove(p) == 0); /* the move left its channel there */
-    /* moved, but the air unit is not heard there: back to the channel before */
-    setenv("TEST_CHANNEL", "15,24,15", 1);
-    pid = start("MNS");
-    until("jlsjlsjl");
-    kill(pid, SIGTERM);
-    assert(end(pid) == 0 && !strcmp(events(), "jlsjlsjls"));
+    assert(access(p, F_OK) == 0); /* the move left its channel there */
     (void)remove(p);
     setenv("TEST_CHANNEL", "15", 1);
 

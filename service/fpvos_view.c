@@ -38,6 +38,7 @@
 #include "s2_loader.h"
 #include "tg_contract.h"
 #include "tg_fpvos_contract.h"
+#include "video_dec.h"
 #include "video_out.h"
 #include "panel_out.h"
 
@@ -350,6 +351,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "self-test")) return cmd_self_test();
     if (!strcmp(cmd, "session")) return cmd_session(argc, argv);
     if (!strcmp(cmd, "replay")) return cmd_replay(argc, argv);
+    if (!strcmp(cmd, "decoder")) return argc > 3 ? video_dec_main(atoi(argv[2]), atoi(argv[3])) : 1;
     if (!strcmp(cmd, "panel-guard")) return panel_out_guard_main(fpvos_video_panel_reset);
     if (!strcmp(cmd, "osd-test")) return cmd_osd_test(argc, argv);
 

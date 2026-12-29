@@ -9,7 +9,7 @@ redact() { sed -E 's/[0-9A-Z]{14,}/<id>/g; s/(ground|peer=?|air unit|air) ?[0-9a
 export MSYS_NO_PATHCONV=1
 # an old adb (1.0.32) lists no device and says nothing about it: point ADB at a newer one then
 "$adb" -d get-state >/dev/null 2>&1 || { echo "no goggles seen by $adb (see docs/n3-debug.md)" >&2; rmdir "$out"; exit 1; }
-for f in fpvos.log fpvos.log.1 fpvos.log.prev fpvos.log.prev.1; do
+for f in fpvos.log fpvos.log.1 fpvos.log.prev fpvos.log.prev.1 fpvos.log.strips; do
     "$adb" -d shell "cat /data/tinkerglass/run/fpvos/$f 2>/dev/null" | redact > "$out/$f"
     [ -s "$out/$f" ] || rm -f "$out/$f"
 done

@@ -142,8 +142,28 @@ static void handle_reset(void)
         g_mrc.valid_tables = 0u;
     }
     g_mrc.cur_slot = 0u;
+    g_mrc.sure     = 0u;
     g_ctrl.w_slot  = 0u;
     g_ctrl.w_gen   = 0u;
+}
+
+/* A hop's message in full is 208 tones, 0.09 ms: at 40 MHz more than there is to spare before the data's symbols have to be taken. So there the header says
+ * only that it is one, and this comes after it. The samples and the weights are still the header's: nothing else is done in between. (Until 2026-12-28 it
+ * was done in the header, and every burst was late from the first announcement to the move: 75 ms without a picture) */
+static struct { uint32_t due, y1, said1, lead1; } g_hop_rest;
+static void hop_rest(uint32_t seq)
+{
+    if (!g_hop_rest.due) return;
+    g_hop_rest.due = 0u;
+    const uint32_t row_bytes = g_mrc.tones * (uint32_t)sizeof(fpvos_cp_ci16);
+    const fpvos_cp_ci16 *y1[4], *w[4];
+    for (uint32_t a = 0u; a < 4u; a++) {
+        y1[a] = (const fpvos_cp_ci16 *)(uintptr_t)(g_hop_rest.y1 + a * row_bytes);
+        w[a]  = g_mrc.w_local[a];
+    }
+    fpvos_cp_said_hop(g_mrc.m, y1, w, g_hop_rest.lead1, (uint32_t *)(uintptr_t)g_hop_rest.said1, 0u, FPVOS_HOP_BITS);
+    cm7_dsb();
+    g_ctrl.said_seq = seq;
 }
 
 static void handle_header(uint32_t flags)
@@ -217,15 +237,17 @@ static void handle_header(uint32_t flags)
 
     int write_said = (said_addr != 0u && shm_range_ok(said_addr, said_bytes));
 
-    uint32_t said_mask = 0u;
+    uint32_t said_mask = FPVOS_CP_SAID_HOP;
     if (!(flags & FPVOS_CP_F_SKIP_SWAY)) said_mask |= FPVOS_CP_SAID_SWAY;
     if (flags & FPVOS_CP_F_NEED_HALF)    said_mask |= FPVOS_CP_SAID_HALF;
     if (flags & FPVOS_CP_F_NEED_SAYS)    said_mask |= FPVOS_CP_SAID_SAYS;
+    const int later = (flags & FPVOS_CP_F_HOP_LATER) && ants == 4u && write_said;
+    if (later)                           said_mask |= FPVOS_CP_SAID_HOP_LATER;
 
     /* Write sparse SAID tones directly to SHARERAM (skips 20.7 KiB bulk copy when ants==4). */
     fpvos_cp_ci16 *said_dst[3];
     for (uint32_t s = 0u; s < 3u; s++) {
-        said_dst[s] = (write_said && said_mask != 0u)
+        said_dst[s] = write_said
                     ? (fpvos_cp_ci16 *)(uintptr_t)(said_addr + s * row_bytes)
                     : g_mrc.scratch_said[s];
     }
@@ -235,6 +257,13 @@ static void handle_header(uint32_t flags)
                            (flags & FPVOS_CP_F_IRC) ? 1 : 0,
                            signs_hint, rates_mask, said_mask, w_local, g_pwr16,
                            said_dst, &hout);
+
+    if (later && fpvos_hop_command(5u * m, (const volatile uint32_t *)(const void *)said_dst[1]) == FPVOS_HOP_COMMAND) {
+        g_hop_rest.y1    = y_addr + ants * row_bytes;
+        g_hop_rest.said1 = said_addr + row_bytes;
+        g_hop_rest.lead1 = lead[1];
+        g_hop_rest.due   = 1u;
+    }
 
     /* Burst-copy finished W_BUF[0] sequentially to SHARERAM (32B STMIA bursts + DSB). */
     publish_wbuf(w_addr0, ants, tones);
@@ -342,6 +371,7 @@ int main(void)
             cm7_dsb();
             g_ctrl.ack_seq = seen_seq;
             cm7_dsb();
+            hop_rest(seen_seq);
         }
         if ((++spin & 0x3fffu) == 0u) {
             g_ctrl.heartbeat = g_ctrl.heartbeat + 1u;
