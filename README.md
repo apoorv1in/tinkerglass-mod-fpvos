@@ -1,5 +1,9 @@
 # fpvOS (`fpvos`)
 
+> [!IMPORTANT]
+> **This repository has been merged into [bkleiner/tinkerglass-mod-fpvos](https://github.com/bkleiner/tinkerglass-mod-fpvos).**
+> All future changes and releases will be there. Please use that repository.
+
 A standalone [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) mod for
 the **DJI Goggles 3 (`zv902`, firmware `01.00.1600`)** to receive
 [fpvOS](https://github.com/gehee/fpvOS) / [Open8030](https://github.com/gehee/Open8030)
